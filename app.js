@@ -3,6 +3,14 @@ var PDFJS_WORKER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pd
 var SHEETJS_SCRIPT_URL = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
 var _clientLibraryLoads = {};
 
+function _onDocumentReady(callback) {
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', callback, { once: true });
+    } else {
+        setTimeout(callback, 0);
+    }
+}
+
 function _loadClientLibrary(url) {
     if (_clientLibraryLoads[url]) return _clientLibraryLoads[url];
     _clientLibraryLoads[url] = new Promise(function(resolve, reject) {
@@ -646,7 +654,7 @@ function enterAdminMode() {
     }
 }
 
-document.addEventListener('DOMContentLoaded', function() {
+_onDocumentReady(function() {
     var savedKey = localStorage.getItem('deepseek_api_key_pro') || '';
     document.getElementById('apiKey').value = savedKey;
 
@@ -668,8 +676,12 @@ document.addEventListener('DOMContentLoaded', function() {
     if (_pageLockIsVisible()) _currentTab = 'current';
     else switchTab('current');
 
-    if (hasRemoteUrl) {
+    if (hasRemoteUrl && _pageLockIsVisible()) {
         _pendingStartupSyncUrl = savedGdrive;
+    } else if (hasRemoteUrl) {
+        setSyncStatus('fetching');
+        updateSyncBadge();
+        autoSyncFromGdrive(savedGdrive);
     } else if (records.length > 0) {
         setSyncStatus('draft');
         updateSyncBadge();
@@ -697,6 +709,10 @@ document.addEventListener('DOMContentLoaded', function() {
             panel.classList.add('hidden');
         }
     });
+
+    if (typeof window.__postgldAppInitComplete === 'function') {
+        window.__postgldAppInitComplete();
+    }
 });
 
 function toggleMenuDropdown(event) {
@@ -1009,9 +1025,13 @@ async function saveAllToSheets(manualSave) {
     if (!isAdmin()) return;
     revalidateAll();
     if (_validationCache && _validationCache.errorsBlocking > 0) {
-        openIssuePanel();
-        showToast('已阻止儲存：先處理或正式覆核阻斷級驗證問題。', 'error', 7000);
-        return;
+        var blockingCount = _validationCache.errorsBlocking;
+        if (!manualSave || !window.confirm('有 ' + blockingCount + ' 項阻斷級驗證問題。若繼續，這些資料仍會同步至雲端。要確認儲存嗎？')) {
+            openIssuePanel();
+            if (!manualSave) showToast('自動儲存已暫停；請檢視問題，或手動按「儲存」並確認後繼續。', 'warning', 7000);
+            return;
+        }
+        showToast('已確認略過阻斷級驗證；正在儲存本機資料。', 'warning', 7000);
     }
     if (manualSave && _prepareLocalConflictOverwrite()) {
         setGdriveStatus('按你的儲存要求，系統會以本機完整快照取代雲端；不會逐筆合併。', 'text-amber-600');
@@ -2817,7 +2837,7 @@ function clearAllRecords() {
     }
 }
 
-document.addEventListener('DOMContentLoaded', function() {
+_onDocumentReady(function() {
     const el = document.getElementById('gdriveLink');
     if (el && !el.value) el.value = "https://docs.google.com/spreadsheets/d/1peldK8LUPpjXtJy0jzfp_xy7kaPaPKcY4nAcd92JKjQ/edit?usp=sharing";
 });
@@ -3243,7 +3263,7 @@ function unlockPage() {
     }
 }
 
-window.addEventListener('DOMContentLoaded', () => {
+_onDocumentReady(() => {
     if (!localStorage.getItem('sys_page_pwd')) {
         localStorage.setItem('sys_page_pwd', '1234');
     }

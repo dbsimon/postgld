@@ -5,7 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Posting Manager</title>
     <link rel="preconnect" href="https://cdn.tailwindcss.com" crossorigin>
-    <script async src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="styles.css">
 </head>
 <body class="bg-slate-50 min-h-screen" style="overflow:hidden">
@@ -18,9 +17,10 @@
             </div>
             <h2 class="page-lock-title text-2xl font-bold text-slate-800 mb-2">系統登入</h2>
             <p class="page-lock-help text-xs text-slate-500 mb-6">請輸入網頁解鎖密碼</p>
-            <input type="password" id="pagePasswordInput" class="page-lock-input w-full px-4 py-3 border border-slate-200 rounded-xl mb-4 text-center tracking-widest focus:ring-2 focus:ring-blue-500 outline-none transition-all" placeholder="••••••••" onkeyup="if(event.key === 'Enter') unlockPage()">
+            <input type="password" id="pagePasswordInput" class="page-lock-input w-full px-4 py-3 border border-slate-200 rounded-xl mb-4 text-center tracking-widest focus:ring-2 focus:ring-blue-500 outline-none transition-all" placeholder="••••••••" autofocus onkeyup="if(event.key === 'Enter') unlockPage()">
             <button onclick="unlockPage()" class="page-lock-button w-full bg-slate-800 hover:bg-slate-900 text-white font-bold py-3 rounded-xl shadow-lg transition-all mb-2">解鎖</button>
             <p id="passwordError" class="page-lock-error text-xs text-red-500 font-bold hidden">密碼錯誤，請重試</p>
+            <p id="loginStatus" class="page-lock-help hidden" aria-live="polite"></p>
         </div>
     </div>
 
@@ -569,12 +569,7 @@
         </div>
     </div>
 
-    <script src="remark-parser.js"></script>
-    <script src="data-model.js"></script>
-    <script src="validation-engine.js"></script>
-    <script src="as-of-date-engine.js"></script>
-    <script src="audit-trail.js"></script>
-    <script src="app.js"></script>
+    <script src="login-bootstrap.js"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
