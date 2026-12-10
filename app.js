@@ -1,4 +1,23 @@
-pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.worker.min.js';
+var PDFJS_SCRIPT_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.min.js';
+var PDFJS_WORKER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.worker.min.js';
+var SHEETJS_SCRIPT_URL = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
+var _clientLibraryLoads = {};
+
+function _loadClientLibrary(url) {
+    if (_clientLibraryLoads[url]) return _clientLibraryLoads[url];
+    _clientLibraryLoads[url] = new Promise(function(resolve, reject) {
+        var script = document.createElement('script');
+        script.src = url;
+        script.async = true;
+        script.onload = resolve;
+        script.onerror = function() {
+            delete _clientLibraryLoads[url];
+            reject(new Error('無法載入功能套件：' + url));
+        };
+        document.head.appendChild(script);
+    });
+    return _clientLibraryLoads[url];
+}
 
 let records = JSON.parse(localStorage.getItem('sys_posting_records_pro')) || [];
 
@@ -36,6 +55,7 @@ var _pendingSyncConflict = null;
 
 let _remoteSyncInProgress = false;
 let _startupSyncComplete = false;
+var _pendingStartupSyncUrl = '';
 
 let _validationCache = null;
 let _adminOverrides = (function() { try { return JSON.parse(localStorage.getItem('sys_admin_overrides_pro') || '{}'); } catch(e) { return {}; } })();
@@ -422,6 +442,18 @@ function isAdmin() {
     return document.body.classList.contains('admin-mode');
 }
 
+function _pageLockIsVisible() {
+    var overlay = document.getElementById('passwordOverlay');
+    return !!overlay && overlay.style.display !== 'none' && !overlay.classList.contains('hidden');
+}
+
+function _scheduleAdminValidation() {
+    if (!isAdmin() || _validationCache) return;
+    _scheduleIdle(function() {
+        if (isAdmin() && !_validationCache) revalidateAll();
+    });
+}
+
 function updateValidationBadge() {
     if (!_validationCache || !_validationCache.summary) {
         revalidateAll();
@@ -556,11 +588,15 @@ function applyAdminMode() {
     addLog('已進入管理員模式。', 'info');
     // Reveal diagnostic badges for admin
     updateSyncBadge();
-    updateValidationBadge();
-    switchTab('current');
-    renderCurrentTable();
-    renderDatabaseTable();
-    if (typeof _renderSupersessionChain === 'function') _renderSupersessionChain();
+    if (_validationCache) updateValidationBadge();
+    else if (!_pageLockIsVisible()) _scheduleAdminValidation();
+    if (_pageLockIsVisible()) {
+        _currentTab = 'current';
+    } else {
+        switchTab('current');
+        _scheduleRender('cur', renderCurrentTable);
+        if (typeof _renderSupersessionChain === 'function') _scheduleIdle(_renderSupersessionChain);
+    }
 }
 
 function exitAdminMode() {
@@ -610,7 +646,7 @@ function enterAdminMode() {
     }
 }
 
-window.onload = function() {
+document.addEventListener('DOMContentLoaded', function() {
     var savedKey = localStorage.getItem('deepseek_api_key_pro') || '';
     document.getElementById('apiKey').value = savedKey;
 
@@ -628,15 +664,12 @@ window.onload = function() {
     if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
     if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
 
-    renderDatabaseTable();
     toggleDbSearchClearBtn();
-    switchTab('current');
+    if (_pageLockIsVisible()) _currentTab = 'current';
+    else switchTab('current');
 
-    if (_remoteSyncInProgress) {
-    } else if (hasRemoteUrl) {
-        setSyncStatus('fetching');
-        updateSyncBadge();
-        autoSyncFromGdrive(savedGdrive);
+    if (hasRemoteUrl) {
+        _pendingStartupSyncUrl = savedGdrive;
     } else if (records.length > 0) {
         setSyncStatus('draft');
         updateSyncBadge();
@@ -645,11 +678,7 @@ window.onload = function() {
         updateSyncBadge();
     }
 
-    _scheduleIdle(function() {
-        if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
-        if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
-        if (typeof validateAllRecords === 'function') revalidateAll();
-    });
+    if (!_pageLockIsVisible()) _scheduleAdminValidation();
 
     if (typeof initializeAuditSystem === 'function') {
         initializeAuditSystem();
@@ -668,7 +697,7 @@ window.onload = function() {
             panel.classList.add('hidden');
         }
     });
-};
+});
 
 function toggleMenuDropdown(event) {
     if (!isAdmin()) return;
@@ -1765,6 +1794,8 @@ async function processPDF() {
     let totalAffected = 0;
 
     try {
+        await _loadClientLibrary(PDFJS_SCRIPT_URL);
+        pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
         for (let f = 0; f < files.length; f++) {
             const file = files[f];
             addLog(`[${f + 1}/${files.length}] 正在讀取 PDF 內容: ${file.name}...`);
@@ -2400,10 +2431,18 @@ function triggerImport() {
     document.getElementById('excelImport').click();
 }
 
-function importFromExcel(e) {
+async function importFromExcel(e) {
     if (!isAdmin()) return;
     const file = e.target.files[0];
     if (!file) return;
+
+    try {
+        await _loadClientLibrary(SHEETJS_SCRIPT_URL);
+    } catch (err) {
+        showToast('無法載入 Excel 匯入功能，請檢查網絡後重試。', 'error', 6000);
+        e.target.value = '';
+        return;
+    }
 
     const reader = new FileReader();
     reader.onload = function(e) {
@@ -2498,9 +2537,10 @@ function importFromExcel(e) {
     reader.readAsArrayBuffer(file);
 }
 
-function exportToExcel() {
+async function exportToExcel() {
     if (!isAdmin()) return;
     try {
+        await _loadClientLibrary(SHEETJS_SCRIPT_URL);
         const normalizedRecords = (records || []).map(r => ({
             name: r.name || '',
             from_post: r.from_post || '',
@@ -3187,12 +3227,17 @@ function unlockPage() {
         ov.classList.add('pointer-events-none');
         ov.style.display = 'none';
         document.body.style.overflow = '';
-        var activeSection = document.getElementById('section-' + _currentTab);
-        if (activeSection && activeSection.classList.contains('hidden')) {
-            activeSection.classList.remove('hidden');
+        var initialTab = _currentTab || 'current';
+        _currentTab = null;
+        switchTab(initialTab);
+        if (isAdmin()) _scheduleAdminValidation();
+        if (_pendingStartupSyncUrl) {
+            var startupSyncUrl = _pendingStartupSyncUrl;
+            _pendingStartupSyncUrl = '';
+            setSyncStatus('fetching');
+            updateSyncBadge();
+            autoSyncFromGdrive(startupSyncUrl);
         }
-        if (_currentTab === 'current') _scheduleRender('cur', renderCurrentTable);
-        if (_currentTab === 'database') _scheduleRender('db', renderDatabaseTable);
     } else {
         document.getElementById('passwordError').classList.remove('hidden');
     }
@@ -3214,13 +3259,6 @@ window.addEventListener('DOMContentLoaded', () => {
     if (savedApiPwd) document.getElementById('settingApiPwd').value = savedApiPwd;
     if (savedAdminPwd) document.getElementById('settingAdminPwd').value = savedAdminPwd;
 
-    if (savedPagePwd) {
-        const ov = document.getElementById('passwordOverlay');
-        ov.classList.remove('hidden');
-        ov.classList.remove('pointer-events-none');
-        ov.style.display = 'flex';
-        document.body.style.overflow = 'hidden';
-    }
 });
 
 function getAsOfDateKey() {

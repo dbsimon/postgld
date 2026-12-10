@@ -4,24 +4,23 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Posting Manager</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.min.js"></script>
-    <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+    <link rel="preconnect" href="https://cdn.tailwindcss.com" crossorigin>
+    <script async src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="styles.css">
 </head>
-<body class="bg-slate-50 min-h-screen">
+<body class="bg-slate-50 min-h-screen" style="overflow:hidden">
 
     <!-- Global Password Overlay -->
-    <div id="passwordOverlay" class="fixed inset-0 bg-slate-900 z-[9999] flex items-center justify-center hidden pointer-events-none">
-        <div class="bg-white p-8 rounded-2xl shadow-2xl w-full max-w-sm text-center pointer-events-auto">
-            <div class="w-16 h-16 bg-slate-100 text-slate-600 rounded-full flex items-center justify-center mx-auto mb-6">
+    <div id="passwordOverlay" class="page-lock-overlay fixed inset-0 bg-slate-900 z-[9999] flex items-center justify-center">
+        <div class="page-lock-card bg-white p-8 rounded-2xl shadow-2xl w-full max-w-sm text-center pointer-events-auto">
+            <div class="page-lock-icon w-16 h-16 bg-slate-100 text-slate-600 rounded-full flex items-center justify-center mx-auto mb-6">
                 <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
             </div>
-            <h2 class="text-2xl font-bold text-slate-800 mb-2">系統登入</h2>
-            <p class="text-xs text-slate-500 mb-6">請輸入網頁解鎖密碼</p>
-            <input type="password" id="pagePasswordInput" class="w-full px-4 py-3 border border-slate-200 rounded-xl mb-4 text-center tracking-widest focus:ring-2 focus:ring-blue-500 outline-none transition-all" placeholder="••••••••" onkeyup="if(event.key === 'Enter') unlockPage()">
-            <button onclick="unlockPage()" class="w-full bg-slate-800 hover:bg-slate-900 text-white font-bold py-3 rounded-xl shadow-lg transition-all mb-2">解鎖</button>
-            <p id="passwordError" class="text-xs text-red-500 font-bold hidden">密碼錯誤，請重試</p>
+            <h2 class="page-lock-title text-2xl font-bold text-slate-800 mb-2">系統登入</h2>
+            <p class="page-lock-help text-xs text-slate-500 mb-6">請輸入網頁解鎖密碼</p>
+            <input type="password" id="pagePasswordInput" class="page-lock-input w-full px-4 py-3 border border-slate-200 rounded-xl mb-4 text-center tracking-widest focus:ring-2 focus:ring-blue-500 outline-none transition-all" placeholder="••••••••" onkeyup="if(event.key === 'Enter') unlockPage()">
+            <button onclick="unlockPage()" class="page-lock-button w-full bg-slate-800 hover:bg-slate-900 text-white font-bold py-3 rounded-xl shadow-lg transition-all mb-2">解鎖</button>
+            <p id="passwordError" class="page-lock-error text-xs text-red-500 font-bold hidden">密碼錯誤，請重試</p>
         </div>
     </div>
 
