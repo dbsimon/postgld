@@ -123,18 +123,27 @@ function validatePassword(pwd) {
   return String(pwd) === String(stored);
 }
 
-function getConfigValue(key) {
+var _configCache = null;
+
+function getConfigMap() {
+  if (_configCache !== null) return _configCache;
+  _configCache = {};
   try {
     var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Config');
-    if (!sheet || sheet.getLastRow() <= 1) return null;
-    var data = sheet.getDataRange().getValues();
-    for (var r = 1; r < data.length; r++) {
-      if (data[r][0] === key) return String(data[r][1] || '');
+    if (!sheet || sheet.getLastRow() <= 1) return _configCache;
+    var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues();
+    for (var r = 0; r < data.length; r++) {
+      if (data[r][0]) _configCache[String(data[r][0])] = String(data[r][1] || '');
     }
-  } catch(e) {
-    Logger.log('getConfigValue error for key=' + key + ': ' + e);
+  } catch (e) {
+    Logger.log('getConfigMap error: ' + e);
   }
-  return null;
+  return _configCache;
+}
+
+function getConfigValue(key) {
+  var map = getConfigMap();
+  return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
 }
 
 /**
@@ -193,32 +202,29 @@ function validateSchemaVersion(payload) {
 // ---- workbook revision and persisted link metadata -----------------------
 
 function getWorkbookRevision() {
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Config');
-  if (!sheet || sheet.getLastRow() <= 1) return 0;
-  var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues();
-  for (var i = 0; i < data.length; i++) {
-    if (data[i][0] === 'WORKBOOK_REVISION') {
-      var revision = parseInt(data[i][1], 10);
-      return isNaN(revision) || revision < 0 ? 0 : revision;
-    }
-  }
-  return 0;
+  var raw = getConfigValue('WORKBOOK_REVISION');
+  var revision = parseInt(raw, 10);
+  return isNaN(revision) || revision < 0 ? 0 : revision;
 }
 
 function setConfigValue(key, value, description) {
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Config');
   if (!sheet) sheet = ensureSheet('Config', SCHEMAS.Config);
+  var strVal = String(value);
+  var nowIso = new Date().toISOString();
   if (sheet.getLastRow() > 1) {
     var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues();
     for (var i = 0; i < data.length; i++) {
       if (data[i][0] === key) {
-        sheet.getRange(i + 2, 2).setValue(String(value));
-        sheet.getRange(i + 2, 4).setValue(new Date().toISOString());
+        sheet.getRange(i + 2, 2).setValue(strVal);
+        sheet.getRange(i + 2, 4).setValue(nowIso);
+        if (_configCache !== null) _configCache[key] = strVal;
         return;
       }
     }
   }
-  sheet.appendRow([key, String(value), description || '', new Date().toISOString()]);
+  sheet.appendRow([key, strVal, description || '', nowIso]);
+  if (_configCache !== null) _configCache[key] = strVal;
 }
 
 function readPersistedJsonConfig(key) {
@@ -302,11 +308,16 @@ function formatSheet(sheet, schema, rowCount) {
 }
 
 function applyAlternatingColors(sheet, rowCount, colCount, altColor) {
-  if (rowCount <= 1) return;
+  if (rowCount <= 1 || colCount < 1) return;
   altColor = altColor || COLORS.ALT_ROW;
+  var bgs = [];
   for (var r = 2; r <= rowCount; r++) {
-    sheet.getRange(r, 1, 1, colCount).setBackground(r % 2 === 0 ? altColor : COLORS.WHITE);
+    var color = (r % 2 === 0) ? altColor : COLORS.WHITE;
+    var rowColors = [];
+    for (var c = 0; c < colCount; c++) rowColors.push(color);
+    bgs.push(rowColors);
   }
+  sheet.getRange(2, 1, rowCount - 1, colCount).setBackgrounds(bgs);
 }
 
 // ---- readable sheet refresh -----------------------------------------------
@@ -538,7 +549,10 @@ function appendClientAuditEvent(event, eventId, sheet) {
 function readSheetData(name) {
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
   if (!sheet || sheet.getLastRow() <= 1) return [];
-  var data = sheet.getDataRange().getValues();
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  var readCols = (name === 'Colleagues') ? Math.min(lastCol, 5) : lastCol;
+  var data = sheet.getRange(1, 1, lastRow, readCols).getValues();
   var headers = data[0];
 
   // column index lookup
