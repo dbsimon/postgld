@@ -6,6 +6,17 @@ body {
     display: none !important;
 }
 
+/* Preserve responsive display utilities while Tailwind's runtime stylesheet loads. */
+@media (min-width: 640px) {
+    .hidden.sm\:block { display: block !important; }
+}
+
+@media (min-width: 768px) {
+    .hidden.md\:block { display: block !important; }
+    .hidden.md\:flex { display: flex !important; }
+    .md\:hidden { display: none !important; }
+}
+
 .page-lock-overlay {
     position: fixed;
     inset: 0;
