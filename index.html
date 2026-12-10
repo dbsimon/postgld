@@ -255,8 +255,8 @@
             <div class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
                 <div class="px-6 py-5 border-b border-slate-100 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-white/50">
                     <div>
-                        <h3 class="text-xl font-bold text-slate-800">現任紀錄庫</h3>
-                        <p class="text-xs text-slate-500 mt-1">每個職位現時的在任人員（按最新調動日期計算）</p>
+                        <h3 class="text-xl font-bold text-slate-800">現任編制總覽</h3>
+                        <p class="text-xs text-slate-500 mt-1">按生效日期逐筆重播調動，還原每個職位的現任狀態</p>
                     </div>
                     <div class="flex gap-4 w-full md:w-auto items-center">
                         <input type="date" id="asOfDatePicker" onchange="onAsOfDateChange()" class="px-3 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none" title="As-of date for occupancy calculation">
@@ -267,6 +267,28 @@
                             <button id="currentSearchClearBtn" type="button" onclick="document.getElementById('currentSearch').value=''; _onCurrentSearchInput()"
                                 class="hidden absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-sm font-bold leading-none">✕</button>
                         </div>
+                    </div>
+                </div>
+                <div class="current-overview px-4 md:px-6 py-5">
+                    <div class="current-overview-copy">
+                        <div class="current-eyebrow">POSTING REGISTER · AS-OF SNAPSHOT</div>
+                        <h4>一眼掌握編制與空缺</h4>
+                        <p id="currentAsOfCaption">現任狀態依據已生效調動重播，並排除已取消或被取代的紀錄。</p>
+                    </div>
+                    <div class="current-rule-note"><strong>計算規則</strong><span>無薪假本身不會令原職懸空；借調人員自生效日起列為目的地職位持有人，直至下一次調動。</span></div>
+                </div>
+                <div class="current-stats-grid px-4 md:px-6 pb-5">
+                    <article class="current-stat-card stat-total"><span>職位總數</span><strong id="currentStatTotal">—</strong><small>所選日期已知職位</small></article>
+                    <article class="current-stat-card stat-occupied"><span>有人在任</span><strong id="currentStatOccupied">—</strong><small>包括署任持有人</small></article>
+                    <article class="current-stat-card stat-vacant"><span>懸空職位</span><strong id="currentStatVacant">—</strong><small>不包括已撤銷職位</small></article>
+                    <article class="current-stat-card stat-review"><span>待覆核紀錄</span><strong id="currentStatReview">—</strong><small>驗證警告及阻斷錯誤</small></article>
+                </div>
+                <div id="syncConflictPanel" class="sync-conflict-panel hidden mx-4 md:mx-6 mb-5" role="alert" aria-live="assertive">
+                    <div class="sync-conflict-mark">!</div>
+                    <div class="sync-conflict-content"><strong>同步衝突：資料尚未合併</strong><p id="syncConflictMessage">本機與雲端資料不同；選擇保留哪一方前不會覆蓋任何資料。</p></div>
+                    <div class="sync-conflict-actions">
+                        <button type="button" onclick="resolveSyncConflict('cloud')" class="conflict-cloud-btn">採用雲端版本</button>
+                        <button type="button" onclick="resolveSyncConflict('local')" class="conflict-local-btn">保留本機並取代雲端</button>
                     </div>
                 </div>
                 <!-- Desktop table -->

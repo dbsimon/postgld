@@ -4,10 +4,10 @@
 //  Deploy as Web App (Execute as: Me, Access: Anyone).
 //
 //  GET  ?pwd=... [&mode=full]
-//       → { Records:[[…]], Colleagues:[[…]], Posts:[[…]] }
+//       → { revision, Records:[[…]], Colleagues:[[…]], Posts:[[…]] }
 //       → mode=full adds readables: { CurrentView, FutureMovements, … }
 //
-//  POST { pwd, schemaVersion, action, sheets }
+//  POST { pwd, schemaVersion, baseRevision, action, sheets, auditEvents? }
 //       action=overwrite     → legacy payload accepted, mapped to masters
 //       action=syncWorkbook  → full master-sheet payload with header validation
 //
@@ -98,8 +98,8 @@ SCHEMAS.Config = {
 };
 
 SCHEMAS['Audit Log'] = {
-  headers: ['Timestamp','Action','Entity Type','Entity ID','Summary','Details'],
-  widths:  [160,100,120,100,300,400],
+  headers: ['Timestamp','Action','Entity Type','Entity ID','Summary','Details','Client Event ID'],
+  widths:  [160,100,120,100,300,400,180],
   hidden:  [],
   textCols: []
 };
@@ -153,7 +153,10 @@ function ensureConfigDefaults() {
     'PAGE_PASSWORD':    ['XXXX',      'Page lock password (front-end)'],
     'MIGRATION_MODE':   ['dual',      'legacy | dual | canonical'],
     'COMPAT_WARNINGS':  ['true',      'Include deprecation warnings in legacy responses'],
-    'DEPRECATION_NOTICE': [DEPRECATION_MESSAGE, 'Shown to legacy clients']
+    'DEPRECATION_NOTICE': [DEPRECATION_MESSAGE, 'Shown to legacy clients'],
+    'WORKBOOK_REVISION': ['0', 'Monotonically increasing server-side write revision'],
+    'SUPERSESSION_LINKS': ['{}', 'Persisted notice supersession links JSON'],
+    'MOVEMENT_SUPERSESSION_LINKS': ['{}', 'Persisted movement supersession links JSON']
   };
 
   // ensure headers
@@ -185,6 +188,53 @@ function validateSchemaVersion(payload) {
   if (isNaN(v)) return 'schemaVersion must be a number';
   if (v !== REQUIRED_SCHEMA_VERSION) return 'schemaVersion mismatch: expected ' + REQUIRED_SCHEMA_VERSION + ', got ' + v;
   return '';
+}
+
+// ---- workbook revision and persisted link metadata -----------------------
+
+function getWorkbookRevision() {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Config');
+  if (!sheet || sheet.getLastRow() <= 1) return 0;
+  var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues();
+  for (var i = 0; i < data.length; i++) {
+    if (data[i][0] === 'WORKBOOK_REVISION') {
+      var revision = parseInt(data[i][1], 10);
+      return isNaN(revision) || revision < 0 ? 0 : revision;
+    }
+  }
+  return 0;
+}
+
+function setConfigValue(key, value, description) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Config');
+  if (!sheet) sheet = ensureSheet('Config', SCHEMAS.Config);
+  if (sheet.getLastRow() > 1) {
+    var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues();
+    for (var i = 0; i < data.length; i++) {
+      if (data[i][0] === key) {
+        sheet.getRange(i + 2, 2).setValue(String(value));
+        sheet.getRange(i + 2, 4).setValue(new Date().toISOString());
+        return;
+      }
+    }
+  }
+  sheet.appendRow([key, String(value), description || '', new Date().toISOString()]);
+}
+
+function readPersistedJsonConfig(key) {
+  var raw = getConfigValue(key);
+  if (!raw) return {};
+  try {
+    var value = JSON.parse(raw);
+    return value && typeof value === 'object' ? value : {};
+  } catch (e) { return {}; }
+}
+
+function addWorkbookMetadata(result) {
+  result.revision = getWorkbookRevision();
+  result.supersessionLinks = readPersistedJsonConfig('SUPERSESSION_LINKS');
+  result.movementSupersessionLinks = readPersistedJsonConfig('MOVEMENT_SUPERSESSION_LINKS');
+  return result;
 }
 
 // ---- sheet management helpers ---------------------------------------------
@@ -226,7 +276,8 @@ function writeSheetWithHeaders(name, schema, rows) {
 
   // clear existing data (keep header)
   if (sheet.getLastRow() > 1) {
-    sheet.getRange(2, 1, sheet.getLastRow() - 1, schema.headers.length).clear();
+    var clearWidth = Math.max(sheet.getLastColumn(), schema.headers.length);
+    sheet.getRange(2, 1, sheet.getLastRow() - 1, clearWidth).clear();
   }
 
   if (rows && rows.length > 0) {
@@ -454,6 +505,34 @@ function appendAuditLog(action, entityType, entityId, summary, details) {
   ]);
 }
 
+function getStoredAuditEventIds(sheet) {
+  var ids = {};
+  if (!sheet || sheet.getLastRow() <= 1) return ids;
+  var lastColumn = Math.max(sheet.getLastColumn(), 7);
+  var headers = sheet.getRange(1, 1, 1, lastColumn).getValues()[0];
+  var idColumn = headers.indexOf('Client Event ID') + 1;
+  if (idColumn < 1) idColumn = 7;
+  var values = sheet.getRange(2, idColumn, sheet.getLastRow() - 1, 1).getValues();
+  for (var i = 0; i < values.length; i++) {
+    if (values[i][0] !== '') ids[String(values[i][0])] = true;
+  }
+  return ids;
+}
+
+function appendClientAuditEvent(event, eventId, sheet) {
+  var details = event.details;
+  if (details && typeof details === 'object') details = JSON.stringify(details);
+  else if (details === undefined || details === null) details = '';
+  if (event.changeReason && String(details).indexOf('changeReason') === -1) {
+    details = String(details) + (details ? '; ' : '') + 'changeReason=' + event.changeReason;
+  }
+  sheet.appendRow([
+    event.timestamp || new Date().toISOString(), event.action || '',
+    event.entityType || '', event.entityId || event.recordId || '',
+    event.summary || '', String(details).substring(0, 5000), eventId
+  ]);
+}
+
 // ---- master sheet reader (returns array of objects) -----------------------
 
 function readSheetData(name) {
@@ -529,13 +608,17 @@ function computeOccupancy(mov, posts, today) {
     var isPast = dk <= today;
 
     var fromKey = (m.fromPost || '') + '||' + (m.fromDept || '');
+    var toKey = (m.toPost || '') + '||' + (m.toDept || '');
+    var rt = (m.remarkType || '').toLowerCase();
+    // Leave alone does not release a post. A different explicit destination
+    // represents a redeployment and is replayed as a substantive move below.
+    if (rt === 'no-pay-leave' && (toKey === '||' || toKey === fromKey)) continue;
     if (fromKey !== '||' && isPast) {
       if (state[fromKey] && state[fromKey].holder === (m.name || '')) {
         state[fromKey] = { status: 'Vacant', holder: '', since: '', pn: '', holderType: '', onAttachment: '', futureIncoming: '' };
       }
     }
 
-    var toKey = (m.toPost || '') + '||' + (m.toDept || '');
     if (toKey === '||') continue;
     var isFuture = dk > today;
 
@@ -545,10 +628,9 @@ function computeOccupancy(mov, posts, today) {
       continue;
     }
 
-    var rt = (m.remarkType || '').toLowerCase();
     var isAct  = rt === 'acting' || rt === 'continue-acting';
     var isCease = rt === 'cease-acting';
-    var isOut  = rt === 'transfer-out' || rt === 'no-pay-leave';
+    var isOut  = rt === 'transfer-out';
     var isAtt  = rt === 'attachment';
 
     if (isCease || isOut) {
@@ -638,8 +720,8 @@ function formatDateLocal(d) {
 // ---- POST: master sheet writers -------------------------------------------
 
 function writeMovementsFromPayload(rows) {
-  if (!rows || rows.length < 2) return;
-  var hdr = rows[0];
+  rows = Array.isArray(rows) ? rows : [];
+  var hdr = rows.length ? rows[0] : [];
   var map = buildColMap(hdr);
   var out = [];
   for (var r = 1; r < rows.length; r++) {
@@ -667,17 +749,18 @@ function writeMovementsFromPayload(rows) {
       '', '', remark,
       personId, fromPostId, fromDeptId, toPostId, toDeptId, noticeId,
       'gdrive-sync', 'unreviewed', 'ok', '',
-      'FALSE', 'FALSE', 'FALSE',
+      rowVal(row, map['Superseded']) || '', rowVal(row, map['Cancelled']) || '',
+      rowVal(row, map['Acting Flag']) || '',
       new Date().toISOString(), new Date().toISOString()
     ]);
   }
   writeSheetWithHeaders('Movements', SCHEMAS.Movements, out);
-  syncNoticesFromMovements(rows, buildColMap(hdr));
+  syncNoticesFromMovements(rows, map);
 }
 
 function writeColleaguesFromPayload(rows) {
-  if (!rows || rows.length < 2) return;
-  var hdr = rows[0];
+  rows = Array.isArray(rows) ? rows : [];
+  var hdr = rows.length ? rows[0] : [];
   var map = buildColMap(hdr);
   var out = [];
   var seen = {};
@@ -704,8 +787,8 @@ function writeColleaguesFromPayload(rows) {
 }
 
 function writePostsFromPayload(rows) {
-  if (!rows || rows.length < 2) return;
-  var hdr = rows[0];
+  rows = Array.isArray(rows) ? rows : [];
+  var hdr = rows.length ? rows[0] : [];
   var map = buildColMap(hdr);
   var out = [];
   for (var r = 1; r < rows.length; r++) {
@@ -725,6 +808,8 @@ function writePostsFromPayload(rows) {
 }
 
 function syncNoticesFromMovements(rows, map) {
+  rows = Array.isArray(rows) ? rows : [];
+  map = map || {};
   var counts = {};
   for (var r = 1; r < rows.length; r++) {
     var pn = rowVal(rows[r], map['PN No.']) || rowVal(rows[r], map['PN No.']) || '';
@@ -1013,14 +1098,16 @@ function doGet(e) {
   try {
     // ---- diagnostic ping (no auth, no spreadsheet required) ----
     if (e && e.parameter && e.parameter.ping === '1') {
-      return jsonResp({
+      var ping = {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
         version: '2.2',
         schemaVersion: REQUIRED_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
-      });
+      };
+      try { addWorkbookMetadata(ping); } catch (ignore) {}
+      return jsonResp(ping);
     }
 
     // ---- full diagnostics (needs auth) ----
@@ -1029,7 +1116,9 @@ function doGet(e) {
 
     if (mode === 'diag') {
       if (!validatePassword(pwd)) return errorResp('密碼錯誤');
-      return jsonResp(runFullDiagnostics());
+      var diag = runFullDiagnostics();
+      try { addWorkbookMetadata(diag); } catch (ignore) {}
+      return jsonResp(diag);
     }
 
     if (!validatePassword(pwd)) return errorResp('密碼錯誤');
@@ -1055,7 +1144,7 @@ function doGet(e) {
       result = buildLegacyResponse(ss);
     }
 
-    return jsonResp(result);
+    return jsonResp(addWorkbookMetadata(result));
   } catch (err) {
     return errorResp('伺服器錯誤: ' + err.toString());
   }
@@ -1064,70 +1153,135 @@ function doGet(e) {
 // ---- POST handler ---------------------------------------------------------
 
 function doPost(e) {
+  var lock = LockService.getScriptLock();
   try {
-    var raw = e && e.postData && e.postData.contents;
-    if (!raw) return errorResp('請求內容為空');
-
-    var payload;
-    try { payload = JSON.parse(raw); }
-    catch (err) { return errorResp('無法解析請求內容'); }
-
-    var pwd = payload.pwd !== undefined ? String(payload.pwd) : '';
-    if (!validatePassword(pwd)) return errorResp('密碼錯誤');
-
-    var schemaErr = validateSchemaVersion(payload);
-    if (schemaErr) return errorResp(schemaErr);
-
-    var action = (payload.action || '').toString();
-    if (ALLOWED_ACTIONS.indexOf(action) === -1) return errorResp('不支援的操作: ' + action);
-
-    var sheets = payload.sheets || {};
-    var names = Object.keys(sheets);
-    if (names.length === 0) return errorResp('缺少 sheets 資料');
-
-    // validate sheet names
-    for (var i = 0; i < names.length; i++) {
-      if (ALLOWED_WRITE_SHEETS.indexOf(names[i]) === -1) {
-        return errorResp('不允許的工作表名稱: ' + names[i]);
-      }
-    }
-
-    ensureAllMasterSheets();
-
-    // detect legacy payload
-    var legacyWritten = detectLegacyPayload(names);
-
-    // process each sheet
-    for (var j = 0; j < names.length; j++) {
-      var name = names[j];
-      if (name === 'Records')      writeMovementsFromPayload(sheets[name]);
-      else if (name === 'Colleagues') writeColleaguesFromPayload(sheets[name]);
-      else if (name === 'Posts')      writePostsFromPayload(sheets[name]);
-      else if (SCHEMAS[name])         writeSheetWithHeaders(name, SCHEMAS[name], sheets[name]);
-    }
-
-    // refresh readable sheets
-    refreshAllReadableSheets();
-
-    // audit
-    appendAuditLog(action, 'workbook', '', action + ' completed',
-      JSON.stringify({ sheets: names, legacyDetected: legacyWritten.length > 0 }).substring(0, 500));
-
-    var response = {
-      success: true,
-      schemaVersion: REQUIRED_SCHEMA_VERSION,
-      _migrationMode: getMigrationMode()
-    };
-
-    if (legacyWritten.length > 0) {
-      response._compatWarnings = buildCompatWarnings(legacyWritten);
-      response._migrationHint = getDeprecationNotice();
-    }
-
-    return jsonResp(response);
+    lock.waitLock(30000);
+  } catch (lockErr) {
+    return jsonResp({ success: false, code: 'LOCK_TIMEOUT', message: 'Workbook is busy; retry the request.' });
+  }
+  try {
+    return doPostUnderLock(e);
   } catch (err) {
     return errorResp('伺服器錯誤: ' + err.toString());
+  } finally {
+    lock.releaseLock();
   }
+}
+
+function doPostUnderLock(e) {
+  var raw = e && e.postData && e.postData.contents;
+  if (!raw) return errorResp('請求內容為空');
+
+  var payload;
+  try { payload = JSON.parse(raw); }
+  catch (err) { return errorResp('無法解析請求內容'); }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return errorResp('請求內容必須是 JSON 物件');
+
+  var pwd = payload.pwd !== undefined ? String(payload.pwd) : '';
+  if (!validatePassword(pwd)) return errorResp('密碼錯誤');
+  var schemaErr = validateSchemaVersion(payload);
+  if (schemaErr) return errorResp(schemaErr);
+
+  // Read the revision without creating/configuring any sheets: conflict and
+  // missing-revision requests must be rejected before any workbook changes.
+  var currentRevision = getWorkbookRevision();
+  if (payload.baseRevision === undefined || payload.baseRevision === null || payload.baseRevision === '') {
+    return jsonResp({ success: false, code: 'REVISION_REQUIRED', currentRevision: currentRevision,
+      message: 'baseRevision is required; fetch the workbook revision before writing.' });
+  }
+  var baseRevision = Number(payload.baseRevision);
+  if (!isFinite(baseRevision) || baseRevision < 0 || Math.floor(baseRevision) !== baseRevision ||
+      (typeof payload.baseRevision === 'string' && !/^\d+$/.test(payload.baseRevision))) {
+    return jsonResp({ success: false, code: 'INVALID_BASE_REVISION', currentRevision: currentRevision,
+      message: 'baseRevision must be a non-negative integer.' });
+  }
+  if (baseRevision !== currentRevision) {
+    return jsonResp({ success: false, code: 'REVISION_CONFLICT', currentRevision: currentRevision,
+      message: 'Workbook changed since it was read; refresh and resolve the conflict before retrying.' });
+  }
+
+  var action = (payload.action || '').toString();
+  if (ALLOWED_ACTIONS.indexOf(action) === -1) return errorResp('不支援的操作: ' + action);
+  var sheets = payload.sheets;
+  if (!sheets || typeof sheets !== 'object' || Array.isArray(sheets)) return errorResp('缺少 sheets 資料');
+  var names = Object.keys(sheets);
+  if (names.length === 0) return errorResp('缺少 sheets 資料');
+  for (var i = 0; i < names.length; i++) {
+    if (ALLOWED_WRITE_SHEETS.indexOf(names[i]) === -1) return errorResp('不允許的工作表名稱: ' + names[i]);
+    if (!Array.isArray(sheets[names[i]])) return errorResp('工作表 ' + names[i] + ' 必須是二維陣列');
+  }
+
+  var auditEvents = payload.auditEvents === undefined ? [] : payload.auditEvents;
+  if (!Array.isArray(auditEvents)) return errorResp('auditEvents must be an array');
+  var auditIds = [];
+  for (var ae = 0; ae < auditEvents.length; ae++) {
+    var event = auditEvents[ae];
+    var eventId = event && (event.eventId !== undefined ? event.eventId : event.id);
+    eventId = eventId === undefined || eventId === null ? '' : String(eventId).trim();
+    if (!event || typeof event !== 'object' || !eventId) {
+      return errorResp('Every auditEvents item must include a stable id or eventId.');
+    }
+    auditIds.push(eventId);
+  }
+  if (payload.supersessionLinks !== undefined && (!payload.supersessionLinks || typeof payload.supersessionLinks !== 'object' || Array.isArray(payload.supersessionLinks))) {
+    return errorResp('supersessionLinks must be an object');
+  }
+  if (payload.movementSupersessionLinks !== undefined && (!payload.movementSupersessionLinks || typeof payload.movementSupersessionLinks !== 'object' || Array.isArray(payload.movementSupersessionLinks))) {
+    return errorResp('movementSupersessionLinks must be an object');
+  }
+
+  var previousNoticeLinks = getConfigValue('SUPERSESSION_LINKS');
+  var previousMovementLinks = getConfigValue('MOVEMENT_SUPERSESSION_LINKS');
+  var legacyWritten = detectLegacyPayload(names);
+  ensureAllMasterSheets();
+
+  for (var j = 0; j < names.length; j++) {
+    var name = names[j];
+    if (name === 'Records') writeMovementsFromPayload(sheets[name]);
+    else if (name === 'Colleagues') writeColleaguesFromPayload(sheets[name]);
+    else if (name === 'Posts') writePostsFromPayload(sheets[name]);
+    else if (SCHEMAS[name]) writeSheetWithHeaders(name, SCHEMAS[name], sheets[name]);
+  }
+
+  // Config itself can be overwritten by a full-sheet sync; restore server
+  // metadata unless this request intentionally supplied replacement link maps.
+  setConfigValue('SUPERSESSION_LINKS', payload.supersessionLinks !== undefined ? JSON.stringify(payload.supersessionLinks) : (previousNoticeLinks || '{}'), 'Persisted notice supersession links JSON');
+  setConfigValue('MOVEMENT_SUPERSESSION_LINKS', payload.movementSupersessionLinks !== undefined ? JSON.stringify(payload.movementSupersessionLinks) : (previousMovementLinks || '{}'), 'Persisted movement supersession links JSON');
+
+  refreshAllReadableSheets();
+
+  var auditSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Audit Log');
+  if (!auditSheet) auditSheet = ensureSheet('Audit Log', SCHEMAS['Audit Log']);
+  var storedIds = getStoredAuditEventIds(auditSheet);
+  var seenIds = {};
+  var acceptedEventIds = [];
+  for (var k = 0; k < auditEvents.length; k++) {
+    var id = auditIds[k];
+    if (seenIds[id]) continue;
+    seenIds[id] = true;
+    acceptedEventIds.push(id);
+    if (!storedIds[id]) {
+      appendClientAuditEvent(auditEvents[k], id, auditSheet);
+      storedIds[id] = true;
+    }
+  }
+  appendAuditLog(action, 'workbook', '', action + ' completed',
+    JSON.stringify({ sheets: names, legacyDetected: legacyWritten.length > 0 }).substring(0, 500));
+
+  var newRevision = currentRevision + 1;
+  setConfigValue('WORKBOOK_REVISION', String(newRevision), 'Monotonically increasing server-side write revision');
+  var response = {
+    success: true,
+    schemaVersion: REQUIRED_SCHEMA_VERSION,
+    _migrationMode: getMigrationMode(),
+    revision: newRevision,
+    acceptedEventIds: acceptedEventIds
+  };
+  if (legacyWritten.length > 0) {
+    response._compatWarnings = buildCompatWarnings(legacyWritten);
+    response._migrationHint = getDeprecationNotice();
+  }
+  return jsonResp(response);
 }
 
 // ---- initialisation -------------------------------------------------------

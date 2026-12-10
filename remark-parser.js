@@ -122,6 +122,8 @@ var REMARK_PATTERNS = {
   fillVacantPost: [
     /\bto\s+fill\s+(?:a\s+)?vacant\s+post\b/i,
     /\bfill\s+(?:a\s+)?vacant\s+post\b/i,
+    /\bfilling\s+(?:a\s+)?(?:vacant\s+)?post\b/i,
+    /\bfilling\s+(?:a\s+)?vacancy\b/i,
     /\bvacant\s+post\b/i,
     /\bfill\s+(?:a\s+)?vacancy\b/i
   ],
@@ -129,6 +131,8 @@ var REMARK_PATTERNS = {
   fillTemporaryPost: [
     /\bto\s+fill\s+(?:a\s+)?temporary\s+post\b/i,
     /\bfill\s+(?:a\s+)?temporary\s+post\b/i,
+    /\btemporary\s+posting\b/i,
+    /\btemporary\s+vacancy\b/i,
     /\btemporary\s+post\b/i,
     /\btemp\s+post\b/i
   ],
@@ -152,6 +156,7 @@ var REMARK_PATTERNS = {
 
   transfer: [
     /\btransfer\b/i,
+    /\btransferred\b/i,
     /\b調任\b/
   ],
 
@@ -195,10 +200,10 @@ var TYPE_DETECTORS = [
   { type: 'attachment',         pattern: REMARK_PATTERNS.attachment         },
   { type: 'cease-acting',       pattern: REMARK_PATTERNS.ceaseActing        },
   { type: 'continue-acting',    pattern: REMARK_PATTERNS.continueActing     },
-  { type: 'acting',             pattern: REMARK_PATTERNS.acting             },
   { type: 'fill-new-post',      pattern: REMARK_PATTERNS.fillNewPost        },
   { type: 'fill-vacant-post',   pattern: REMARK_PATTERNS.fillVacantPost     },
-  { type: 'fill-temporary-post',pattern: REMARK_PATTERNS.fillTemporaryPost  }
+  { type: 'fill-temporary-post',pattern: REMARK_PATTERNS.fillTemporaryPost  },
+  { type: 'acting',             pattern: REMARK_PATTERNS.acting             }
 ];
 
 // ---- flag detectors (multiple flags can match) ----------------------------
@@ -283,6 +288,12 @@ function parsePostingRemark(rawRemark) {
     }
   }
 
+  // Explicit departures carry the transfer marker even if the source notice
+  // says only "posted out" rather than using the word "transfer".
+  if (result.primaryRemarkType === 'transfer-out' && result.parsedFlags.indexOf('transfer') === -1) {
+    result.parsedFlags.push('transfer');
+  }
+
   // ---- 3. Extract Vice nominee name --------------------------------------
   if (result.parsedFlags.indexOf('vice') !== -1) {
     result.linkedViceName = extractViceName(text);
@@ -303,17 +314,20 @@ function parsePostingRemark(rawRemark) {
 // ---- extraction helpers ---------------------------------------------------
 
 function extractViceName(text) {
-  // "Vice CHAN Tai-man" or "for Vice YAU Ho-yin" or "(Vice LAM Siu-ling)"
+  // Supports title case, all-caps surnames, hyphenated given names, and titles.
+  var marker = /\bvice\s+/i.exec(text);
+  if (!marker) return '';
+  var rest = text.slice(marker.index + marker[0].length).trim();
+  var titleMatch = rest.match(/^(Miss|Ms|Mr\.?|Mrs|Dr\.?|Madam)\s+/i);
+  var title = titleMatch ? titleMatch[1] : '';
+  if (titleMatch) rest = rest.slice(titleMatch[0].length);
   var patterns = [
-    /vice\s+((?:[A-Z][a-z]+(?:[- ][A-Z][a-z]+)*))/,
-    /vice\s+((?:[A-Z]+(?:\s+[A-Z]+)*))/,
-    /vice\s+((?:Miss|Ms|Mr\.?|Mrs|Dr\.?|Madam)\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*(?:[- ][A-Z][a-z]+)*)/i
+    /^([A-Z]{2,}(?:[- ][A-Z]{2,})*\s+[A-Z][a-z]+(?:-[a-z]+)?)/,
+    /^([A-Z][a-z]+(?:-[a-z]+)?(?:\s+[A-Z][a-z]+(?:-[a-z]+)?)*)/
   ];
   for (var i = 0; i < patterns.length; i++) {
-    var m = text.match(patterns[i]);
-    if (m && m[1]) {
-      return m[1].trim().replace(/\s+/g, ' ');
-    }
+    var match = rest.match(patterns[i]);
+    if (match && match[1]) return (title ? title + ' ' : '') + match[1].trim().replace(/\s+/g, ' ');
   }
   return '';
 }

@@ -29,8 +29,10 @@ let syncState = {
     lastSync: null,
     remoteCount: 0,
     localCount: records.length,
-    error: null
+    error: null,
+    revision: Number(localStorage.getItem('sys_sync_revision') || 0)
 };
+var _pendingSyncConflict = null;
 
 let _remoteSyncInProgress = false;
 let _startupSyncComplete = false;
@@ -194,11 +196,7 @@ function _getMemoCurrentRows() {
         if (typeof getOccupancySnapshot === 'function') {
             snapshot = getOccupancySnapshot(asOfDate);
         }
-        var hasSnapshotEntries = false;
-        if (snapshot) {
-            for (var _sk in snapshot) { if (snapshot.hasOwnProperty(_sk)) { hasSnapshotEntries = true; break; } }
-        }
-        if (hasSnapshotEntries && typeof occupancyToRows === 'function') {
+        if (snapshot && typeof occupancyToRows === 'function') {
             rows = occupancyToRows(snapshot, currentSortState.key, currentSortState.direction);
         } else {
             // Fallback: replay movements sorted chronologically for each post,
@@ -526,9 +524,9 @@ function updateSyncBadge() {
         badge.classList.add('hidden');
         return;
     }
-    badge.classList.remove('hidden', 'synced', 'draft', 'failed', 'loading', 'fetching');
+    badge.classList.remove('hidden', 'synced', 'draft', 'failed', 'loading', 'fetching', 'stale');
     badge.classList.add(syncState.status);
-    var labels = { synced: '已同步', draft: '變更未儲存', failed: '同步失敗', loading: '儲存中…', fetching: '擷取雲端…', stale: '遠端較新' };
+    var labels = { synced: '已同步', draft: '變更未儲存', failed: '同步失敗', loading: '儲存中…', fetching: '擷取雲端…', stale: '有衝突待覆核' };
     badge.textContent = labels[syncState.status] || '';
     badge.title = syncState.lastSync ? '上次同步: ' + syncState.lastSync : '';
     if (syncState.localCount) badge.title += ' | 本地: ' + syncState.localCount + ' 筆';
@@ -821,19 +819,177 @@ async function fetchAppsScript(url) {
     return json;
 }
 
+function _syncFingerprint(data) {
+    var source = data || {
+        records: records, nicknames: personNicknames, notes: personNotes,
+        images: personImages, roleNotes: roleNotes, overrides: postOverrides,
+        supersessionLinks: (typeof _supersessionLinks === 'object' ? _supersessionLinks : {}),
+        movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object' ? _movementSupersessionLinks : {})
+    };
+    function nonEmptyObject(value) {
+        var out = {};
+        Object.keys(value || {}).sort().forEach(function(key) {
+            if (value[key] !== '' && value[key] !== null && value[key] !== undefined) out[key] = value[key];
+        });
+        return out;
+    }
+    var normalizedRecords = (source.records || []).map(function(r) {
+        var movement = (!data && typeof _resolveCanonicalMovement === 'function') ? _resolveCanonicalMovement(r) : null;
+        var date = r.date || '';
+        try { date = formatEffectiveDate(date); } catch (e) {}
+        return {
+            name: r.name || '', from_post: r.from_post || '', from_dept: r.from_dept || '',
+            to_post: r.to_post || '', to_dept: r.to_dept || '', date: date,
+            remark: r.remark || '', posting_notice: r.posting_notice || '',
+            supersededFlag: r.supersededFlag !== undefined ? !!r.supersededFlag : !!(movement && movement.supersededFlag),
+            cancelledFlag: r.cancelledFlag !== undefined ? !!r.cancelledFlag : !!(movement && movement.cancelledFlag)
+        };
+    });
+    normalizedRecords.sort(function(a,b) { return JSON.stringify(a).localeCompare(JSON.stringify(b)); });
+    var normalized = {
+        records: normalizedRecords,
+        nicknames: nonEmptyObject(source.nicknames || {}),
+        notes: nonEmptyObject(source.notes || {}),
+        images: nonEmptyObject(source.images || {}),
+        roleNotes: nonEmptyObject(source.roleNotes || {}),
+        overrides: nonEmptyObject(source.overrides || {}),
+        supersessionLinks: source.supersessionLinks || {},
+        movementSupersessionLinks: source.movementSupersessionLinks || {}
+    };
+    var text = JSON.stringify(normalized);
+    var hash = 2166136261;
+    for (var i = 0; i < text.length; i++) { hash ^= text.charCodeAt(i); hash = Math.imul(hash, 16777619); }
+    return (hash >>> 0).toString(36);
+}
+
+function _hasLocalSyncChanges() {
+    var baseline = localStorage.getItem('sys_sync_fingerprint');
+    if (!baseline) {
+        return (records || []).length > 0 || Object.keys(personNotes || {}).length > 0 ||
+            Object.keys(personImages || {}).length > 0 || Object.keys(personNicknames || {}).length > 0 ||
+            Object.keys(roleNotes || {}).length > 0 || Object.keys(postOverrides || {}).length > 0 ||
+            Object.keys(_supersessionLinks || {}).length > 0 || Object.keys(_movementSupersessionLinks || {}).length > 0;
+    }
+    return baseline !== _syncFingerprint();
+}
+
+function _rememberSyncBaseline(revision) {
+    if (revision !== undefined && revision !== null && !isNaN(Number(revision))) {
+        syncState.revision = Number(revision);
+        localStorage.setItem('sys_sync_revision', String(syncState.revision));
+    }
+    localStorage.setItem('sys_sync_fingerprint', _syncFingerprint());
+}
+
+function _renderSyncConflict(message) {
+    var panel = document.getElementById('syncConflictPanel');
+    var detail = document.getElementById('syncConflictMessage');
+    if (detail) detail.textContent = message || '本機與雲端資料不同；選擇保留哪一方前不會覆蓋任何資料。';
+    if (panel) panel.classList.remove('hidden');
+    setSyncStatus('stale');
+}
+
+function _clearSyncConflict() {
+    _pendingSyncConflict = null;
+    var panel = document.getElementById('syncConflictPanel');
+    if (panel) panel.classList.add('hidden');
+}
+
+function resolveSyncConflict(choice) {
+    var pending = _pendingSyncConflict;
+    if (!pending) return;
+    if (choice === 'cloud') {
+        applyRemoteDataToLocal(pending.data);
+        _rememberSyncBaseline(pending.revision);
+        _clearSyncConflict();
+        _finalizeReadSync(records.length);
+        showToast('已採用雲端版本；原有本機版本已由雲端取代。', 'success', 6000);
+        return;
+    }
+    if (choice === 'local') {
+        // Advance only the optimistic-lock token. Keep the existing fingerprint
+        // so the local copy remains visibly dirty until the user intentionally saves it.
+        syncState.revision = Number(pending.revision || 0);
+        localStorage.setItem('sys_sync_revision', String(syncState.revision));
+        _clearSyncConflict();
+        setSyncStatus('draft');
+        setGdriveStatus('本機版本保留。按「儲存」會以本機完整主資料取代雲端版本。', 'text-amber-600');
+        showToast('已保留本機資料；上載前請先確認雲端獨有紀錄不需保留。', 'warning', 8000);
+    }
+}
+
+function _buildCanonicalSyncSheets() {
+    if (typeof syncCanonicalStores === 'function' && (!MovementStore || !MovementStore.length) && records.length) {
+        syncCanonicalStores(records);
+    }
+    var current = typeof getCurrentOccupancy === 'function' ? getCurrentOccupancy() : {};
+    var movHeaders = ['Movement ID','Name','From Post','From Dept','To Post','To Dept','Effective Date','PN No.','Remark Type','Remark Flags','Raw Remark','Person ID','From Post ID','From Dept ID','To Post ID','To Dept ID','Notice ID','Source Type','Review Status','Validation Status','Validation Issues','Superseded','Cancelled','Acting Flag','Created At','Updated At'];
+    var movementRows = (MovementStore || []).map(function(m) {
+        var person = PersonStore[m.personId] || {};
+        var fromPost = PostStore[m.fromPostId] || {};
+        var fromDept = DeptStore[m.fromDeptId] || {};
+        var toPost = PostStore[m.toPostId] || {};
+        var toDept = DeptStore[m.toDeptId] || {};
+        var notice = NoticeStore[m.noticeId] || {};
+        return [m.movementId || '', person.name || '', fromPost.title || '', fromDept.name || '', toPost.title || '', toDept.name || '', m.effectiveDate || '', notice.noticeNumber || '', m.parsedRemarkType || 'general', JSON.stringify(m.parsedFlags || []), m.remark || '', m.personId || '', m.fromPostId || '', m.fromDeptId || '', m.toPostId || '', m.toDeptId || '', m.noticeId || '', m.sourceType || '', m.reviewStatus || 'unreviewed', m.validationStatus || 'ok', JSON.stringify(m.validationIssues || []), m.supersededFlag ? 'TRUE' : 'FALSE', m.cancelledFlag ? 'TRUE' : 'FALSE', m.actingFlag ? 'TRUE' : 'FALSE', m.createdAt || '', m.updatedAt || ''];
+    });
+    var noticeHeaders = ['Notice ID','PN No.','Serial','Issued Month','Issued Year','Status','Review Status','Source File','Movement Count','Superseded By','Created At','Updated At'];
+    var noticeRows = Object.keys(NoticeStore || {}).map(function(id) {
+        var n = NoticeStore[id];
+        return [n.noticeId || id, n.noticeNumber || '', n.serial || '', n.issuedMonth || 0, n.issuedYear || 0, n.status || 'valid', n.reviewStatus || 'unreviewed', n.sourceFile || '', (MovementStore || []).filter(function(m) { return m.noticeId === id; }).length, n.supersededByNoticeId || '', n.createdAt || '', n.updatedAt || ''];
+    });
+    var chunkSize = 45000, chunkCount = 8;
+    var colleagueHeaders = ['Person ID','Name','Nickname','Inferred Rank','Notes','Contact URL','Image Filename','Image Data 1','Image Data 2','Image Data 3','Image Data 4','Image Data 5','Image Data 6','Image Data 7','Image Data 8','Created At','Updated At'];
+    var colleagueRows = Object.keys(PersonStore || {}).map(function(id) {
+        var person = PersonStore[id];
+        var image = person.image || personImages[person.name] || '';
+        var chunks = Array.from({length: chunkCount}, function(_, i) { return image.slice(i * chunkSize, (i + 1) * chunkSize); });
+        return [id, person.name || '', personNicknames[person.name] || person.nickname || '', person.inferredRank || 'Unknown', personNotes[person.name] || person.notes || '', person.contactUrl || '', '', ...chunks, person.createdAt || '', person.updatedAt || ''];
+    });
+    var postHeaders = ['Post ID','Post Title','Department','Rank Group','Status','Role Note','Current Holder','Current Since','Created At','Updated At'];
+    var postPairs = {};
+    Object.keys(current || {}).forEach(function(k) { var e = current[k]; postPairs[k] = { post: e.postTitle, dept: e.deptName, entry: e }; });
+    (MovementStore || []).forEach(function(m) {
+        [[m.fromPostId,m.fromDeptId],[m.toPostId,m.toDeptId]].forEach(function(pair) {
+            var po = PostStore[pair[0]], de = DeptStore[pair[1]];
+            if (po && de) { var key = po.title + '||' + de.name; if (!postPairs[key]) postPairs[key] = {post:po.title,dept:de.name,entry:null}; }
+        });
+    });
+    Object.keys(roleNotes || {}).concat(Object.keys(postOverrides || {})).forEach(function(key) {
+        if (!postPairs[key]) { var parts=key.split('||'); if(parts[0]) postPairs[key]={post:parts[0],dept:parts[1]||'',entry:null}; }
+    });
+    var postRows = Object.keys(postPairs).map(function(key) {
+        var pair = postPairs[key], entry = pair.entry || {};
+        var holder = entry.substantiveHolder || entry.actingHolder || null;
+        var postId = (typeof hashId === 'function') ? hashId((pair.post || '') + '||' + (pair.dept || '')) : '';
+        var sourcePost = Object.keys(PostStore || {}).map(function(id){return PostStore[id];}).find(function(p){return p.title === pair.post;}) || {};
+        return [postId, pair.post || '', pair.dept || '', sourcePost.rankGroup || 'OTHER', postOverrides[key] === 'deleted' ? 'deleted' : 'active', roleNotes[key] || sourcePost.roleNote || '', holder ? holder.name || '' : '', entry.heldSince || '', sourcePost.createdAt || '', sourcePost.updatedAt || ''];
+    });
+    return {
+        Movements: [movHeaders].concat(movementRows),
+        Notices: [noticeHeaders].concat(noticeRows),
+        Colleagues: [colleagueHeaders].concat(colleagueRows),
+        Posts: [postHeaders].concat(postRows)
+    };
+}
+
 async function saveAllToSheets() {
     if (!isAdmin()) return;
-
     revalidateAll();
     if (_validationCache && _validationCache.errorsBlocking > 0) {
-        showToast('⚠ 有 ' + _validationCache.errorsBlocking + ' 筆 ERROR 級別紀錄。數據仍會寫入 Google Sheets，請在 Exceptions 工作表覆核。', 'warning', 8000);
+        openIssuePanel();
+        showToast('已阻止儲存：先處理或正式覆核阻斷級驗證問題。', 'error', 7000);
+        return;
     }
-
+    if (!localStorage.getItem('sys_sync_revision')) {
+        showToast('請先「立即同步」取得雲端版本號；初次上載前需先讀取，避免覆蓋新資料。', 'warning', 8000);
+        return;
+    }
     await doSaveToSheets();
 }
 
 async function doSaveToSheets() {
-  records = normaliseLocalRecordDates(records);
+    records = normaliseLocalRecordDates(records);
     const url = document.getElementById('gdriveLink') ? document.getElementById('gdriveLink').value.trim() : '';
     if (!url || !url.includes('script.google.com')) {
         showToast('請先在「設定」面板設定 Apps Script 連結。', 'warning');
@@ -842,115 +998,57 @@ async function doSaveToSheets() {
     setSyncStatus('loading');
     const btn = document.getElementById('saveToSheetsBtn');
     if (btn) { btn.textContent = '⏳ 儲存中…'; btn.disabled = true; }
-
     try {
-        const recHeaders = ['姓名 (Name)','原職 (From Post)','原部門 (From Dept)','原崗位備註','現職 (To Post)','現部門 (To Dept)','現崗位備註','生效日期','備註 (Remark)','PN No.'];
-        const recRows = [recHeaders, ...records.map(r => [
-            r.name||'', r.from_post||'', r.from_dept||'', r.from_post_remark||'',
-            r.to_post||'', r.to_dept||'', r.to_post_remark||'',
-            r.date||'', r.remark||'', r.posting_notice||''
-        ])];
-
-        const CHUNK = 45000;
-        const NUM_CHUNKS = 8;
-        const colHeaders = ['姓名 (Name)','暱稱 (Nickname)','人物備註','人物相片檔名',
-            ...Array.from({length:NUM_CHUNKS},(_,i)=>`人物相片資料_${i+1}`)];
-        const allNames = new Set([...Object.keys(personNotes||{}), ...Object.keys(personImages||{}), ...Object.keys(personNicknames||{})]);
-        const colRows = [colHeaders, ...[...allNames].map(name => {
-            const imgData = (personImages||{})[name] || '';
-            const chunks = Array.from({length:NUM_CHUNKS},(_,i)=>imgData.slice(i*CHUNK,(i+1)*CHUNK));
-            return [name, (personNicknames||{})[name]||'', (personNotes||{})[name]||'', '', ...chunks];
-        })];
-
-        const postState = new Map();
-        records.forEach(r => {
-            const dateVal = parseDateKey(r.date) || '';
-
-            const fromKey = getRoleKey(r.from_post, r.from_dept);
-            if (fromKey !== '||') {
-                const existing = postState.get(fromKey);
-                if (!existing || dateVal > existing.dateVal) {
-                    postState.set(fromKey, { status: 'vacant', holder: '', dateVal: dateVal });
-                }
-            }
-
-            const toKey = getRoleKey(r.to_post, r.to_dept);
-            if (toKey !== '||') {
-                const existing = postState.get(toKey);
-                if (!existing || dateVal >= existing.dateVal) {
-                    postState.set(toKey, { status: 'occupied', holder: r.name, dateVal: dateVal });
-                }
-            }
-        });
-
-        const postHeaders = ['職位 (Post)', '部門 (Department)', '狀態 (Status)', '現任 (Holder)', '崗位備註 (Remark)'];
-        const allPostKeys = new Set([...postState.keys(), ...Object.keys(roleNotes||{}), ...Object.keys(postOverrides||{})]);
-        allPostKeys.delete('||');
-
-        const postRows = [postHeaders, ...[...allPostKeys].map(key => {
-            const parts = key.split('||');
-            const post = parts[0] || '';
-            const dept = parts[1] || '';
-            const computed = postState.get(key) || { status: 'vacant', holder: '' };
-            let status = computed.status;
-            if (postOverrides[key] === 'deleted') status = 'deleted';
-            return [post, dept, status, status === 'occupied' ? computed.holder : '', (roleNotes||{})[key] || ''];
-        })];
-
-        // Collect recent unsynced audit events to send to server
-        var unsyncedAudit = [];
+        if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
+        const sheets = _buildCanonicalSyncSheets();
+        const unsyncedAudit = [];
         if (typeof _auditLog !== 'undefined') {
-            for (var ai = 0; ai < _auditLog.length; ai++) {
+            for (var ai = 0; ai < _auditLog.length && unsyncedAudit.length < 200; ai++) {
                 var ae = _auditLog[ai];
-                if (ae && !ae._synced) {
-                    unsyncedAudit.push({
-                        action: ae.action,
-                        entityType: ae.entityType,
-                        entityId: ae.entityId,
-                        summary: ae.summary,
-                        details: { changeReason: ae.changeReason, fieldsChanged: ae.fieldsChanged, before: ae.before, after: ae.after },
-                        performedBy: ae.performedBy,
-                        changeReason: ae.changeReason,
-                        recordId: ae.entityId
-                    });
-                    ae._synced = true;
-                }
+                if (ae && !ae._synced) unsyncedAudit.push({ id: ae.id, eventId: ae.id, timestamp: ae.timestamp, action: ae.action, entityType: ae.entityType, entityId: ae.entityId, entityName: ae.entityName, summary: ae.summary, details: { changeReason: ae.changeReason, fieldsChanged: ae.fieldsChanged, before: ae.before, after: ae.after }, performedBy: ae.performedBy, changeReason: ae.changeReason, recordId: ae.entityId });
             }
-            if (typeof _persistAuditLog === 'function') _persistAuditLog();
         }
-
         const payload = JSON.stringify({
-            pwd: localStorage.getItem('sys_api_pwd') || '',
-            action: 'overwrite',
-            sheets: {
-                Records: recRows,
-                Colleagues: colRows,
-                Posts: postRows
-            },
-            auditEvents: unsyncedAudit.slice(0, 200),
+            pwd: localStorage.getItem('sys_api_pwd') || '', schemaVersion: 2, action: 'syncWorkbook',
+            baseRevision: Number(localStorage.getItem('sys_sync_revision')),
+            sheets: sheets, auditEvents: unsyncedAudit,
             supersessionLinks: (typeof _supersessionLinks === 'object') ? _supersessionLinks : {},
             movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object') ? _movementSupersessionLinks : {}
         });
-
-        const resp = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain' },
-            body: payload,
-            redirect: 'follow',
-            signal: AbortSignal.timeout(120000)
-        });
-
+        const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: payload, redirect: 'follow', signal: AbortSignal.timeout(120000) });
         const result = await resp.json().catch(() => ({}));
-        if (result.success === false) throw new Error(result.error || '未知錯誤');
-
+        if (result.success === false) {
+            if (result.code === 'REVISION_CONFLICT') {
+                var conflictRevision = result.currentRevision !== undefined && result.currentRevision !== null
+                    ? result.currentRevision
+                    : (result.revision !== undefined && result.revision !== null ? result.revision : syncState.revision);
+                syncState.revision = Number(conflictRevision);
+                setSyncStatus('stale', undefined, result.message || result.error);
+                setGdriveStatus('雲端已有較新版本；本機資料未被覆蓋，正在載入供你比較。', 'text-amber-600');
+                _renderSyncConflict('雲端版本已前進至 #' + syncState.revision + '。本機資料完整保留；載入雲端快照後可選擇採用雲端，或明確選擇以本機版本取代。');
+                await autoSyncFromGdrive(url);
+                return;
+            }
+            throw new Error(result.message || result.error || '未知錯誤');
+        }
+        const accepted = result.acceptedEventIds || result.acceptedAuditEventIds || result.acceptedAuditIds || [];
+        if (typeof _auditLog !== 'undefined' && accepted.length) {
+            var acceptedSet = new Set(accepted.map(String));
+            _auditLog.forEach(function(ae) { if (ae && acceptedSet.has(String(ae.id))) ae._synced = true; });
+            if (typeof _persistAuditLog === 'function') _persistAuditLog();
+        }
+        _rememberSyncBaseline(result.revision);
         if (btn) { btn.textContent = '✓ 已儲存'; btn.disabled = false; }
         setTimeout(() => { if (btn) btn.textContent = '☁️ 儲存至 Sheets'; }, 3000);
-        addLog(`已儲存 ${records.length} 筆記錄至 Google Sheets`, 'info');
+        addLog(`已儲存 ${records.length} 筆記錄至 Google Sheets（版本 #${syncState.revision}）`, 'info');
         setSyncStatus('synced', records.length);
+        setGdriveStatus('✓ 已同步至版本 #' + syncState.revision, 'text-emerald-600');
     } catch(e) {
         if (btn) { btn.textContent = '⚠ 失敗，重試'; btn.disabled = false; }
         setSyncStatus('failed', undefined, e.message);
         showToast('儲存失敗：' + e.message, 'error', 6000);
+    } finally {
+        if (btn) btn.disabled = false;
     }
 }
 
@@ -969,127 +1067,83 @@ async function fetchFromGdrive() {
     await autoSyncFromGdrive(link);
 }
 
-function readRemoteData(json, rawLink) {
-    var result = { records: [], colleagueData: {}, postData: {} };
+function _remoteColumn(headers, names) {
+    for (var i = 0; i < names.length; i++) {
+        var exact = headers.indexOf(names[i]);
+        if (exact >= 0) return exact;
+    }
+    return -1;
+}
 
+function _remoteValue(row, index) { return index >= 0 && row[index] != null ? row[index] : ''; }
+function _remoteTrue(value) { return value === true || String(value).toUpperCase() === 'TRUE' || String(value) === '1'; }
+function _remoteDate(value) {
+    if (value instanceof Date) return formatEffectiveDate(value);
+    var text = String(value || '').trim();
+    var iso = text.match(/^(\d{4}-\d{2}-\d{2})/);
+    return iso ? formatEffectiveDate(iso[1]) : text;
+}
+
+function readRemoteData(json) {
+    var result = { records: [], colleagueData: {}, postData: {}, nicknames: {}, notes: {}, images: {}, roleNotes: {}, overrides: {}, supersessionLinks: {}, movementSupersessionLinks: {}, revision: Number(json && (json.revision !== undefined ? json.revision : json._revision) || 0) };
     if (!json || typeof json !== 'object') return result;
-
-    var recordsSheet = json.Records;
-    if (Array.isArray(recordsSheet) && recordsSheet.length > 1) {
-        var headers = recordsSheet[0];
-        var colMap = {};
-        for (var hi = 0; hi < headers.length; hi++) {
-            var h = String(headers[hi] || '').trim();
-            if (h.indexOf('姓名') >= 0) colMap.name = hi;
-            else if (h.indexOf('原職') >= 0 || h.indexOf('From Post') >= 0) colMap.from_post = hi;
-            else if (h.indexOf('原部門') >= 0 || h.indexOf('From Dept') >= 0) colMap.from_dept = hi;
-            else if (h.indexOf('現職') >= 0 || h.indexOf('To Post') >= 0) colMap.to_post = hi;
-            else if (h.indexOf('現部門') >= 0 || h.indexOf('To Dept') >= 0) colMap.to_dept = hi;
-            else if (h.indexOf('生效日期') >= 0 || h.indexOf('Date') >= 0) colMap.date = hi;
-            else if (h.indexOf('備註') >= 0 || h.indexOf('Remark') >= 0) colMap.remark = hi;
-            else if (h.indexOf('PN') >= 0 || h.indexOf('Posting') >= 0) colMap.posting_notice = hi;
-            else if (h === 'Superseded' || h.indexOf('Superseded') >= 0) colMap.superseded = hi;
-        }
-        for (var ri = 1; ri < recordsSheet.length; ri++) {
-            var row = recordsSheet[ri];
-            if (!Array.isArray(row)) continue;
-            var rec = {
-                name: (colMap.name !== undefined ? String(row[colMap.name] || '') : ''),
-                from_post: (colMap.from_post !== undefined ? String(row[colMap.from_post] || '') : ''),
-                from_dept: (colMap.from_dept !== undefined ? String(row[colMap.from_dept] || '') : ''),
-                to_post: (colMap.to_post !== undefined ? String(row[colMap.to_post] || '') : ''),
-                to_dept: (colMap.to_dept !== undefined ? String(row[colMap.to_dept] || '') : ''),
-                date: (colMap.date !== undefined ? String(row[colMap.date] || '') : ''),
-                remark: (colMap.remark !== undefined ? String(row[colMap.remark] || '') : ''),
-                posting_notice: (colMap.posting_notice !== undefined ? String(row[colMap.posting_notice] || '') : ''),
-                supersededFlag: colMap.superseded !== undefined ? (String(row[colMap.superseded] || '').toUpperCase() === 'TRUE') : false
-            };
+    var movementSheet = Array.isArray(json.Movements) ? json.Movements : null;
+    if (movementSheet && movementSheet.length) {
+        var mh = movementSheet[0].map(String);
+        var mi = {
+            name:_remoteColumn(mh,['Name','姓名 (Name)']), fromPost:_remoteColumn(mh,['From Post','原職 (From Post)']), fromDept:_remoteColumn(mh,['From Dept','原部門 (From Dept)']),
+            toPost:_remoteColumn(mh,['To Post','現職 (To Post)']), toDept:_remoteColumn(mh,['To Dept','現部門 (To Dept)']), date:_remoteColumn(mh,['Effective Date','生效日期']),
+            pn:_remoteColumn(mh,['PN No.']), remark:_remoteColumn(mh,['Raw Remark','Remark','備註 (Remark)']), id:_remoteColumn(mh,['Movement ID']),
+            superseded:_remoteColumn(mh,['Superseded']), cancelled:_remoteColumn(mh,['Cancelled'])
+        };
+        for (var mr=1; mr<movementSheet.length; mr++) {
+            var row=movementSheet[mr]; if(!Array.isArray(row)) continue;
+            var rec={ name:String(_remoteValue(row,mi.name)||''), from_post:String(_remoteValue(row,mi.fromPost)||''), from_dept:String(_remoteValue(row,mi.fromDept)||''), to_post:String(_remoteValue(row,mi.toPost)||''), to_dept:String(_remoteValue(row,mi.toDept)||''), date:_remoteDate(_remoteValue(row,mi.date)), remark:String(_remoteValue(row,mi.remark)||''), posting_notice:String(_remoteValue(row,mi.pn)||''), _movementId:String(_remoteValue(row,mi.id)||''), supersededFlag:_remoteTrue(_remoteValue(row,mi.superseded)), cancelledFlag:_remoteTrue(_remoteValue(row,mi.cancelled)) };
             if (rec.name) result.records.push(rec);
         }
-    }
-
-    var postsSheet = json.Posts;
-    if (Array.isArray(postsSheet) && postsSheet.length > 1) {
-        for (var pi = 1; pi < postsSheet.length; pi++) {
-            var prow = postsSheet[pi];
-            if (!Array.isArray(prow)) continue;
-            var p = String(prow[0] || '').trim();
-            var d = String(prow[1] || '').trim();
-            var s = String(prow[2] || '').trim();
-            var rm = String(prow[4] || '').trim();
-            if (p || d) {
-                var key = getRoleKey(p, d);
-                result.postData[key] = { post: p, dept: d, status: s, remark: rm };
-            }
+    } else {
+        var recordsSheet=json.Records;
+        if(Array.isArray(recordsSheet)&&recordsSheet.length>1){
+            var rh=recordsSheet[0].map(function(x){return String(x||'').trim();});
+            var ri={name:_remoteColumn(rh,['姓名 (Name)','Name']),fromPost:_remoteColumn(rh,['原職 (From Post)','From Post']),fromDept:_remoteColumn(rh,['原部門 (From Dept)','From Dept']),toPost:_remoteColumn(rh,['現職 (To Post)','To Post']),toDept:_remoteColumn(rh,['現部門 (To Dept)','To Dept']),date:_remoteColumn(rh,['生效日期','Effective Date']),remark:_remoteColumn(rh,['備註 (Remark)','Remark']),pn:_remoteColumn(rh,['PN No.']),superseded:_remoteColumn(rh,['Superseded']),cancelled:_remoteColumn(rh,['Cancelled'])};
+            for(var r=1;r<recordsSheet.length;r++){var rr=recordsSheet[r];if(!Array.isArray(rr))continue;var rec={name:String(_remoteValue(rr,ri.name)||''),from_post:String(_remoteValue(rr,ri.fromPost)||''),from_dept:String(_remoteValue(rr,ri.fromDept)||''),to_post:String(_remoteValue(rr,ri.toPost)||''),to_dept:String(_remoteValue(rr,ri.toDept)||''),date:_remoteDate(_remoteValue(rr,ri.date)),remark:String(_remoteValue(rr,ri.remark)||''),posting_notice:String(_remoteValue(rr,ri.pn)||''),supersededFlag:_remoteTrue(_remoteValue(rr,ri.superseded)),cancelledFlag:_remoteTrue(_remoteValue(rr,ri.cancelled))};if(rec.name)result.records.push(rec);}
         }
     }
-
-    var colleaguesSheet = json.Colleagues;
-    if (Array.isArray(colleaguesSheet) && colleaguesSheet.length > 1) {
-        for (var ci = 1; ci < colleaguesSheet.length; ci++) {
-            var crow = colleaguesSheet[ci];
-            if (!Array.isArray(crow)) continue;
-            var personName = String(crow[0] || '').trim();
-            var nick = String(crow[1] || '').trim();
-            var personRemark = String(crow[2] || '').trim();
-            var imgData = '';
-            for (var chi = 4; chi < crow.length; chi++) {
-                if (crow[chi]) imgData += String(crow[chi]);
-            }
-            if (personName) {
-                result.colleagueData[personName] = { nick: nick, remark: personRemark, image: imgData };
-            }
-        }
+    var colleagueSheet=json.Colleagues;
+    if(Array.isArray(colleagueSheet)&&colleagueSheet.length>1){
+        var ch=colleagueSheet[0].map(String); var ci={name:_remoteColumn(ch,['Name','姓名 (Name)']),nick:_remoteColumn(ch,['Nickname','暱稱 (Nickname)']),notes:_remoteColumn(ch,['Notes','人物備註','Person Remark']),imageFile:_remoteColumn(ch,['Image Filename','人物相片檔名'])};
+        var dataCols=[]; for(var c=0;c<ch.length;c++) if(/Image Data \d+|人物相片資料_\d+/.test(ch[c])) dataCols.push(c);
+        for(var cr=1;cr<colleagueSheet.length;cr++){var crow=colleagueSheet[cr];if(!Array.isArray(crow))continue;var name=String(_remoteValue(crow,ci.name)||'').trim();if(!name)continue;var img='';dataCols.forEach(function(idx){img+=String(crow[idx]||'');});result.nicknames[name]=String(_remoteValue(crow,ci.nick)||'');result.notes[name]=String(_remoteValue(crow,ci.notes)||'');result.images[name]=img;}
     }
-
+    var postsSheet=json.Posts;
+    if(Array.isArray(postsSheet)&&postsSheet.length>1){var ph=postsSheet[0].map(String);var pi={post:_remoteColumn(ph,['Post Title','職位 (Post)']),dept:_remoteColumn(ph,['Department','部門 (Department)']),status:_remoteColumn(ph,['Status','狀態 (Status)']),remark:_remoteColumn(ph,['Role Note','崗位備註 (Remark)'])};for(var pr=1;pr<postsSheet.length;pr++){var prow=postsSheet[pr];if(!Array.isArray(prow))continue;var post=String(_remoteValue(prow,pi.post)||'').trim(),dept=String(_remoteValue(prow,pi.dept)||'').trim(),status=String(_remoteValue(prow,pi.status)||'').trim(),remark=String(_remoteValue(prow,pi.remark)||'').trim();if(post||dept){var key=getRoleKey(post,dept);result.postData[key]={post:post,dept:dept,status:status,remark:remark};result.roleNotes[key]=remark;if(status==='deleted')result.overrides[key]='deleted';}}}
+    var links=json.supersessionLinks||json._supersessionLinks; if(links&&typeof links==='object')result.supersessionLinks=links;
+    var movementLinks=json.movementSupersessionLinks||json._movementSupersessionLinks; if(movementLinks&&typeof movementLinks==='object')result.movementSupersessionLinks=movementLinks;
     return result;
 }
 
 function applyRemoteDataToLocal(data) {
-    if (!data || !data.records) return 0;
-
-    var oldCount = records.length;
-    records = data.records;
-
-    if (typeof ensureRecordMeta === 'function') {
-        for (var sc = 0; sc < records.length; sc++) {
-            records[sc] = ensureRecordMeta(records[sc], 'gdrive-sync');
-        }
-        recordBulkAuditEvent('SYNC_DRIVE', records.length, 'sync', 'gdrive-sync');
-    }
-
-    var colleagueData = data.colleagueData || {};
-    for (var name in colleagueData) {
-        if (colleagueData.hasOwnProperty(name)) {
-            var cd = colleagueData[name];
-            if (cd.nick) personNicknames[name] = cd.nick;
-            if (cd.remark) personNotes[name] = cd.remark;
-            if (cd.image) personImages[name] = cd.image;
-        }
-    }
-
-    var postData = data.postData || {};
-    for (var key in postData) {
-        if (postData.hasOwnProperty(key)) {
-            var pd = postData[key];
-            if (pd.remark) roleNotes[key] = pd.remark;
-            if (pd.status === 'deleted') postOverrides[key] = 'deleted';
-        }
-    }
-
+    if (!data || !Array.isArray(data.records)) return 0;
+    records = normaliseLocalRecordDates(data.records);
+    personNicknames = data.nicknames || {};
+    personNotes = data.notes || {};
+    personImages = data.images || {};
+    roleNotes = data.roleNotes || {};
+    postOverrides = data.overrides || {};
+    if (typeof _supersessionLinks !== 'undefined') _supersessionLinks = data.supersessionLinks || {};
+    if (typeof _movementSupersessionLinks !== 'undefined') _movementSupersessionLinks = data.movementSupersessionLinks || {};
+    if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
+    if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
     localStorage.setItem('sys_posting_records_pro', JSON.stringify(records));
     localStorage.setItem('sys_person_nicknames_pro', JSON.stringify(personNicknames));
     localStorage.setItem('sys_person_notes_pro', JSON.stringify(personNotes));
     localStorage.setItem('sys_person_images_pro', JSON.stringify(personImages));
     localStorage.setItem('sys_role_notes_pro', JSON.stringify(roleNotes));
     localStorage.setItem('sys_post_overrides', JSON.stringify(postOverrides));
-
+    localStorage.setItem('sys_supersession_links_pro', JSON.stringify(_supersessionLinks || {}));
+    localStorage.setItem('sys_movement_supersession_links_pro', JSON.stringify(_movementSupersessionLinks || {}));
     _markAllDirty();
     _invalidateAllCaches();
-
-    if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
-    if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
-
     return records.length;
 }
 
@@ -1124,17 +1178,23 @@ async function autoSyncFromGdrive(rawLink) {
     }, 120000);
 
     try {
-        var json = await fetchAppsScript(parsed.url);
+        var fetchUrl = new URL(parsed.url);
+        fetchUrl.searchParams.set('mode', 'canonical');
+        var json = await fetchAppsScript(fetchUrl.toString());
         clearTimeout(timeoutId);
         var data = readRemoteData(json, rawLink);
-        if (data.records.length === 0) {
+        var localDirty = _hasLocalSyncChanges();
+        var sameSnapshot = _syncFingerprint(data) === _syncFingerprint();
+        if (localDirty && !sameSnapshot) {
+            _pendingSyncConflict = { data: data, revision: data.revision };
+            _renderSyncConflict('本機有尚未上載或未知來源的資料；雲端版本 #' + data.revision + '（' + data.records.length + ' 筆），本機 ' + records.length + ' 筆。請選擇一方，未作選擇前不會覆蓋任何一邊。');
+            setGdriveStatus('⚠ 發現本機／雲端差異，等待你選擇版本。', 'text-amber-600');
             _remoteSyncInProgress = false;
             if (!_startupSyncComplete) _startupSyncComplete = true;
-            setGdriveStatus('⚠ 雲端沒有找到紀錄資料', 'text-amber-600');
-            setSyncStatus('draft');
             return;
         }
         applyRemoteDataToLocal(data);
+        _rememberSyncBaseline(data.revision);
         _finalizeReadSync(data.records.length);
     } catch (err) {
         clearTimeout(timeoutId);
@@ -1916,6 +1976,17 @@ function renderCurrentTable() {
     if (clearBtn) { search ? clearBtn.classList.remove('hidden') : clearBtn.classList.add('hidden'); }
 
     var rows = _getMemoCurrentRows();
+    var asOfKey = getAsOfDateKey();
+    var occupancySummary = typeof getOccupancySummary === 'function'
+        ? getOccupancySummary(asOfKey)
+        : { total: rows.length, occupied: rows.filter(function(r) { return !r.isVacant && !r.isDeleted; }).length, vacant: rows.filter(function(r) { return r.isVacant; }).length };
+    var validationSummary = typeof getValidationSummary === 'function' ? getValidationSummary() : { warning: 0, error: 0 };
+    var asOfCaption = document.getElementById('currentAsOfCaption');
+    if (asOfCaption) asOfCaption.textContent = '截至 ' + (document.getElementById('asOfDatePicker')?.value || '今天') + '，按有效日期逐筆還原；已取消或被取代的調動不會改變持有人。';
+    [['currentStatTotal', occupancySummary.total], ['currentStatOccupied', occupancySummary.occupied], ['currentStatVacant', occupancySummary.vacant], ['currentStatReview', (validationSummary.warning || 0) + (validationSummary.error || 0)]].forEach(function(pair) {
+        var metric = document.getElementById(pair[0]);
+        if (metric) metric.textContent = String(pair[1] || 0);
+    });
 
     if (typeof updateCurrentSortIndicators === 'function') updateCurrentSortIndicators();
 

@@ -509,6 +509,29 @@ function createNotice(pnRaw, sourceFile) {
   return NoticeStore[id];
 }
 
+function movementHasSameCore(existing, core) {
+  return existing.personId === core.personId &&
+    (existing.fromPostId || '') === core.fromPostId &&
+    (existing.fromDeptId || '') === core.fromDeptId &&
+    (existing.toPostId || '') === core.toPostId &&
+    (existing.toDeptId || '') === core.toDeptId &&
+    (existing.effectiveDateKey || '') === core.effectiveDateKey &&
+    (existing.noticeId || '') === core.noticeId;
+}
+
+function createUniqueMovementId(seed) {
+  var movementId = hashId(seed);
+  var suffix = 1;
+
+  while (MovementStore.some(function(movement) {
+    return movement.movementId === movementId;
+  })) {
+    movementId = hashId(seed + '|' + suffix++);
+  }
+
+  return movementId;
+}
+
 function createMovement(flatRec, sourceType) {
   flatRec.dateISO = normaliseEffectiveDate(flatRec.dateISO || flatRec.date);
   flatRec.date = formatEffectiveDate(flatRec.dateISO);
@@ -522,14 +545,44 @@ function createMovement(flatRec, sourceType) {
   var notice     = createNotice(flatRec.posting_notice, '');
 
   var dateKey = parseDateToKey(flatRec.date);
-  var seed = person.personId + (fromPost ? fromPost.postId : '') + (toPost ? toPost.postId : '') + dateKey + notice.noticeId;
-  var movementId = hashId(seed);
+  var core = {
+    personId: person.personId,
+    fromPostId: fromPost ? fromPost.postId : '',
+    fromDeptId: fromDept ? fromDept.deptId : '',
+    toPostId: toPost ? toPost.postId : '',
+    toDeptId: toDept ? toDept.deptId : '',
+    effectiveDateKey: dateKey,
+    noticeId: notice.noticeId
+  };
 
   for (var i = 0; i < MovementStore.length; i++) {
-    if (MovementStore[i].movementId === movementId) {
+    if (movementHasSameCore(MovementStore[i], core)) {
       return updateMovementFromFlat(MovementStore[i], flatRec, sourceType);
     }
   }
+
+  /*
+   * Include both department IDs in the deterministic identity. If an older
+   * record already exists with the same logical core, the duplicate lookup
+   * above preserves its ID; a genuine hash collision instead gets a stable
+   * suffix rather than replacing another movement.
+   */
+  var seed = JSON.stringify([
+    core.personId,
+    core.fromPostId,
+    core.fromDeptId,
+    core.toPostId,
+    core.toDeptId,
+    core.effectiveDateKey,
+    core.noticeId
+  ]);
+  var importedMovementId = String(flatRec._movementId || '').trim();
+  var importedIdIsTaken = importedMovementId && MovementStore.some(function(movement) {
+    return movement.movementId === importedMovementId;
+  });
+  var movementId = importedMovementId && !importedIdIsTaken
+    ? importedMovementId
+    : createUniqueMovementId(seed);
 
   var remarkMeta = typeof parsePostingRemark === 'function'
     ? parsePostingRemark(flatRec.remark || '')
@@ -562,12 +615,12 @@ function createMovement(flatRec, sourceType) {
     temporaryPostFlag:    remarkMeta.temporaryPostFlag    || false,
     redeployedFlag:       remarkMeta.redeployedFlag       || false,
     retitledFlag:         remarkMeta.retitledFlag         || false,
-    supersededFlag:       remarkMeta.supersededFlag       || false,
-    cancelledFlag:        remarkMeta.cancelledFlag        || false,
+    supersededFlag:       flatRec.supersededFlag !== undefined ? !!flatRec.supersededFlag : (remarkMeta.supersededFlag || false),
+    cancelledFlag:        flatRec.cancelledFlag !== undefined ? !!flatRec.cancelledFlag : (remarkMeta.cancelledFlag || false),
     parserConfidence:     remarkMeta.parserConfidence     || 'low',
     needsReview:          remarkMeta.needsReview          || false,
-    supersedesMovementId: '',
-    supersededByMovementId: '',
+    supersedesMovementId: flatRec.supersedesMovementId || '',
+    supersededByMovementId: flatRec.supersededByMovementId || '',
     sourceType:           sourceType,
     reviewStatus:         'unreviewed',
     validationStatus:     valStatus,
@@ -595,8 +648,10 @@ function updateMovementFromFlat(existing, flatRec, sourceType) {
   existing.temporaryPostFlag = meta.temporaryPostFlag || existing.temporaryPostFlag || false;
   existing.redeployedFlag    = meta.redeployedFlag    || existing.redeployedFlag    || false;
   existing.retitledFlag      = meta.retitledFlag      || existing.retitledFlag      || false;
-  existing.supersededFlag    = meta.supersededFlag    || existing.supersededFlag    || false;
-  existing.cancelledFlag     = meta.cancelledFlag     || existing.cancelledFlag     || false;
+  existing.supersededFlag    = flatRec.supersededFlag !== undefined ? !!flatRec.supersededFlag : (meta.supersededFlag || existing.supersededFlag || false);
+  existing.cancelledFlag     = flatRec.cancelledFlag !== undefined ? !!flatRec.cancelledFlag : (meta.cancelledFlag || existing.cancelledFlag || false);
+  existing.supersedesMovementId = flatRec.supersedesMovementId || existing.supersedesMovementId || '';
+  existing.supersededByMovementId = flatRec.supersededByMovementId || existing.supersededByMovementId || '';
   existing.parserConfidence  = meta.parserConfidence  || existing.parserConfidence  || 'low';
   existing.needsReview       = meta.needsReview       || existing.needsReview       || false;
   existing.sourceType = sourceType || existing.sourceType;
@@ -753,9 +808,63 @@ function findMovementsByNotice(pnRaw) {
 }
 
 function getCurrentHolder(post, dept) {
-  var movs = findMovementsByRole(post, dept)
-    .filter(function(m) { return m.toPostId && m.toDeptId; })
-    .sort(function(a, b) { return b.effectiveDateKey.localeCompare(a.effectiveDateKey); });
+  var postTitle = post && typeof post === 'object'
+    ? post.title || ''
+    : post || '';
+  var deptName = dept && typeof dept === 'object'
+    ? dept.name || ''
+    : dept || '';
+
+  if (PostStore[postTitle]) postTitle = PostStore[postTitle].title;
+  if (DeptStore[deptName]) deptName = DeptStore[deptName].name;
+  postTitle = normalisePostTitle(postTitle);
+  deptName = normaliseDeptName(deptName);
+
+  if (typeof getOccupancySnapshot === 'function') {
+    try {
+      var todayKey = typeof formatTodayKey === 'function'
+        ? formatTodayKey()
+        : (new Date().getFullYear() + String(new Date().getMonth() + 1).padStart(2, '0') + String(new Date().getDate()).padStart(2, '0'));
+      var snapshot = getOccupancySnapshot(todayKey);
+      var entry = snapshot[postTitle + '||' + deptName];
+      var snapshotHolder = entry && (entry.substantiveHolder || entry.actingHolder);
+
+      if (!snapshotHolder) return null;
+
+      var snapshotMovement = null;
+      for (var i = 0; i < MovementStore.length; i++) {
+        if (MovementStore[i].movementId === snapshotHolder.movementId) {
+          snapshotMovement = MovementStore[i];
+          break;
+        }
+      }
+
+      return {
+        person: PersonStore[snapshotHolder.personId] || null,
+        movement: snapshotMovement
+      };
+    } catch (error) {
+      // Fall through for legacy environments with a partially loaded engine.
+    }
+  }
+
+  var todayKeyFallback = typeof formatTodayKey === 'function'
+    ? formatTodayKey()
+    : '';
+  var movs = findMovementsByRole(postTitle, deptName)
+    .filter(function(m) {
+      var remarkType = String(m.parsedRemarkType || '').toLowerCase();
+      if (!m.toPostId || !m.toDeptId) return false;
+      if (remarkType === 'transfer-out') return false;
+      if (todayKeyFallback && m.effectiveDateKey > todayKeyFallback) return false;
+      if (typeof isMovementActiveForOccupancy === 'function') {
+        return isMovementActiveForOccupancy(m);
+      }
+      return !m.cancelledFlag && !m.supersededFlag;
+    })
+    .sort(function(a, b) {
+      return (b.effectiveDateKey || '').localeCompare(a.effectiveDateKey || '');
+    });
   if (movs.length === 0) return null;
   var latest = movs[0];
   return { person: PersonStore[latest.personId] || null, movement: latest };

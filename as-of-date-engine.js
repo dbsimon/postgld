@@ -367,6 +367,18 @@ function getOccupancySnapshot(asOfDate) {
     ).toLowerCase();
 
     /*
+     * No-pay leave does not change substantive post ownership. A later
+     * substantive posting or an appointment of another person will update
+     * the holding through its own movement.
+     */
+    if (
+      remarkType === 'no-pay-leave' &&
+      (!toKey || toKey === fromKey)
+    ) {
+      continue;
+    }
+
+    /*
      * The source post is vacated only when the moving person is its
      * recorded substantive or acting holder.
      */
@@ -435,10 +447,7 @@ function getOccupancySnapshot(asOfDate) {
      * These movement types end a holding but do not appoint the colleague
      * to the stated destination.
      */
-    if (
-      remarkType === 'transfer-out' ||
-      remarkType === 'no-pay-leave'
-    ) {
+    if (remarkType === 'transfer-out') {
       removeSubstantiveHolder(entry, movement.personId);
       removeActingHolder(entry, movement.personId);
 

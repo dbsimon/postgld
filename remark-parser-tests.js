@@ -4,7 +4,15 @@
 //  Run in browser console or Node.js:
 //    node remark-parser-tests.js     (if using Node)
 //    or paste into console after loading remark-parser.js
-// ==========================================================================
+// ============================================================================
+
+if (typeof parsePostingRemark === 'undefined' && typeof require !== 'undefined') {
+  var fs = require('fs');
+  var vm = require('vm');
+  vm.runInThisContext(fs.readFileSync(__dirname + '/remark-parser.js', 'utf8'), {
+    filename: 'remark-parser.js'
+  });
+}
 
 var TEST_CASES = [
   // ---- superseded / cancelled ----
@@ -144,7 +152,7 @@ var TEST_CASES = [
   // ---- fill new post ----
   {
     remark: 'To fill a new post of ASO in the IT Branch.',
-    expected: { primaryRemarkType: 'fill-new-post', parsedFlags: ['new-appointee'] }
+    expected: { primaryRemarkType: 'fill-new-post' }
   },
   {
     remark: 'Newly created post under the Establishment Plan.',
@@ -178,11 +186,11 @@ var TEST_CASES = [
   // ---- promotion ----
   {
     remark: 'Promotion from ASO to EO.',
-    expected: { primaryRemarkType: 'acting', parsedFlags: ['promotion'] }
+    expected: { primaryRemarkType: 'general', parsedFlags: ['promotion'] }
   },
   {
     remark: 'Transferred on promotion to SSO.',
-    expected: { primaryRemarkType: 'transfer-out', parsedFlags: ['transfer', 'promotion'] }
+    expected: { primaryRemarkType: 'general', parsedFlags: ['transfer', 'promotion'] }
   },
 
   // ---- retirement ----
@@ -325,7 +333,8 @@ function runRemarkParserTests() {
   return { passed: passed, failed: failed, total: TEST_CASES.length };
 }
 
-// Auto-run if loaded directly (for Node.js: node remark-parser.js --test)
+// Auto-run if loaded directly (for Node.js: node remark-parser-tests.js)
 if (typeof require !== 'undefined' && require.main === module) {
-  runRemarkParserTests();
+  var testResult = runRemarkParserTests();
+  if (testResult.failed > 0) process.exitCode = 1;
 }

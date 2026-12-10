@@ -126,6 +126,8 @@ function buildRecordIndex(records) {
   var idx = {
     byPersonDate: {},      // "normalizedName||dateKey" → [record indices]
     byPostDate: {},         // "normalizedPost||normalizedDept||dateKey" → [record indices]
+    byPost: {},             // "normalizedPost||normalizedDept" → incoming indices
+    byFromPost: {},         // "normalizedPost||normalizedDept" → departure indices
     bySignature: {},        // "normalizedName||normalizedPost||normalizedDept||dateKey||pn" → record index
     pnSet: {},              // pn → { records: [indices], supersededBy: [], supersedes: [] }
     all: records
@@ -148,6 +150,18 @@ function buildRecordIndex(records) {
     var pdKey2 = pk + '||' + dk + '||' + dateK;
     if (!idx.byPostDate[pdKey2]) idx.byPostDate[pdKey2] = [];
     idx.byPostDate[pdKey2].push(i);
+
+    // by post across dates, and by source post for tenure-end checks
+    var roleKey = pk + '||' + dk;
+    if (pk && dk) {
+      if (!idx.byPost[roleKey]) idx.byPost[roleKey] = [];
+      idx.byPost[roleKey].push(i);
+    }
+    var fromPostKey = normalizeKey(r.from_post || '') + '||' + normalizeKey(r.from_dept || '');
+    if (normalizeKey(r.from_post || '') && normalizeKey(r.from_dept || '')) {
+      if (!idx.byFromPost[fromPostKey]) idx.byFromPost[fromPostKey] = [];
+      idx.byFromPost[fromPostKey].push(i);
+    }
 
     // by signature
     var sig = nk + '||' + pk + '||' + dk + '||' + dateK + '||' + pn.toLowerCase();
@@ -223,6 +237,46 @@ function buildRecordIndex(records) {
   }
 
   return idx;
+}
+
+function _validationRemarkType(rec) {
+  if (typeof parsePostingRemark === 'function') {
+    var parsed = parsePostingRemark(rec.remark || '');
+    return String(parsed.primaryRemarkType || parsed.type || 'general').toLowerCase();
+  }
+  var text = String(rec.remark || '').toLowerCase();
+  if (/no[- ]pay leave|no pay leave/.test(text)) return 'no-pay-leave';
+  if (/acting/.test(text)) return 'acting';
+  if (/temporary/.test(text)) return 'fill-temporary-post';
+  return 'general';
+}
+
+function _isActiveValidationRecord(rec) {
+  if (!rec || rec.cancelledFlag || rec.supersededFlag) return false;
+  if (typeof _resolveCanonicalMovement === 'function' && typeof isMovementActiveForOccupancy === 'function') {
+    var movement = _resolveCanonicalMovement(rec);
+    if (movement && !isMovementActiveForOccupancy(movement)) return false;
+  }
+  if (typeof isNoticeSupersededByAdmin === 'function' && rec.posting_notice && isNoticeSupersededByAdmin(rec.posting_notice)) return false;
+  return true;
+}
+
+function _hasEndedPostTenure(idx, priorIndex, postKey, untilDateKey) {
+  var prior = idx.all[priorIndex];
+  var priorName = normalizeKey(prior.name || '');
+  var priorDateKey = valParseDateKey(prior.date || '');
+  var departures = idx.byFromPost[postKey] || [];
+  for (var d = 0; d < departures.length; d++) {
+    var departureIndex = departures[d];
+    var departure = idx.all[departureIndex];
+    var departureDateKey = valParseDateKey(departure.date || '');
+    if (normalizeKey(departure.name || '') !== priorName) continue;
+    if (!departureDateKey || departureDateKey < priorDateKey || departureDateKey > untilDateKey) continue;
+    if (!_isActiveValidationRecord(departure)) continue;
+    if (_validationRemarkType(departure) === 'no-pay-leave') continue;
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -313,6 +367,32 @@ function validateAllRecords(records, options) {
           } else {
             issues.push({ ruleId: 'C03', message: 'Multiple persons assigned to "' + rec.to_post + '" (' + rec.to_dept + ') on ' + rec.date, severity: VALIDATION_SEVERITY.ERROR });
           }
+        }
+      }
+    }
+
+    // ---- C07: Overlapping substantive post tenures -------------------------
+    // A different person posted into a post does not implicitly prove that
+    // the prior holder departed. Require an explicit end before the new start.
+    if (pk && dk && dateK && _isActiveValidationRecord(rec)) {
+      var currentType = _validationRemarkType(rec);
+      var isActingAppointment = currentType === 'acting' || currentType === 'continue-acting' || currentType === 'fill-temporary-post';
+      var isNoAppointment = currentType === 'no-pay-leave' || currentType === 'transfer-out' || currentType === 'retitled' || currentType === 'redeployed' || currentType === 'cease-acting';
+      if (!isActingAppointment && !isNoAppointment) {
+        var roleKey = pk + '||' + dk;
+        var priorIncoming = idx.byPost[roleKey] || [];
+        for (var priorPos = 0; priorPos < priorIncoming.length; priorPos++) {
+          var priorIndex = priorIncoming[priorPos];
+          if (priorIndex === i) continue;
+          var prior = records[priorIndex];
+          var priorDateKey = valParseDateKey(prior.date || '');
+          if (!priorDateKey || priorDateKey >= dateK || normalizeKey(prior.name || '') === nk) continue;
+          if (!_isActiveValidationRecord(prior)) continue;
+          var priorType = _validationRemarkType(prior);
+          if (priorType === 'acting' || priorType === 'continue-acting' || priorType === 'fill-temporary-post' || priorType === 'no-pay-leave' || priorType === 'transfer-out' || priorType === 'retitled' || priorType === 'redeployed' || priorType === 'cease-acting') continue;
+          if (_hasEndedPostTenure(idx, priorIndex, roleKey, dateK)) continue;
+          issues.push({ ruleId: 'C07', message: 'Possible overlapping tenure: ' + prior.name + ' was assigned to "' + rec.to_post + '" (' + rec.to_dept + ') before ' + rec.name + ', with no effective departure recorded.', severity: VALIDATION_SEVERITY.ERROR });
+          break;
         }
       }
     }
