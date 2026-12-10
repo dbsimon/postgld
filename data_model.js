@@ -519,25 +519,9 @@ function movementHasSameCore(existing, core) {
     (existing.noticeId || '') === core.noticeId;
 }
 
-var _seedIndexActive = false;
-var _seedMovByCore = null;
-var _seedMovIds = null;
-
-function _movementCoreKey(core) {
-  return (core.personId || '') + '\0' + (core.fromPostId || '') + '\0' + (core.fromDeptId || '') + '\0' +
-         (core.toPostId || '') + '\0' + (core.toDeptId || '') + '\0' + (core.effectiveDateKey || '') + '\0' + (core.noticeId || '');
-}
-
 function createUniqueMovementId(seed) {
   var movementId = hashId(seed);
   var suffix = 1;
-
-  if (_seedIndexActive && _seedMovIds) {
-    while (_seedMovIds.has(movementId)) {
-      movementId = hashId(seed + '|' + suffix++);
-    }
-    return movementId;
-  }
 
   while (MovementStore.some(function(movement) {
     return movement.movementId === movementId;
@@ -549,8 +533,12 @@ function createUniqueMovementId(seed) {
 }
 
 function createMovement(flatRec, sourceType) {
-  flatRec.dateISO = normaliseEffectiveDate(flatRec.dateISO || flatRec.date);
-  flatRec.date = formatEffectiveDate(flatRec.dateISO);
+  try {
+    flatRec.dateISO = normaliseEffectiveDate(flatRec.dateISO || flatRec.date);
+    flatRec.date = formatEffectiveDate(flatRec.dateISO);
+  } catch (e) {
+    flatRec.dateISO = '';
+  }
   sourceType = sourceType || 'manual';
 
   var person     = createPerson(flatRec.name,  { nickname: personNicknames[flatRec.name], notes: personNotes[flatRec.name], image: personImages[flatRec.name] });
@@ -571,17 +559,9 @@ function createMovement(flatRec, sourceType) {
     noticeId: notice.noticeId
   };
 
-  var coreKey = _seedIndexActive ? _movementCoreKey(core) : '';
-  if (_seedIndexActive && _seedMovByCore) {
-    var existingMatch = _seedMovByCore.get(coreKey);
-    if (existingMatch) {
-      return updateMovementFromFlat(existingMatch, flatRec, sourceType);
-    }
-  } else {
-    for (var i = 0; i < MovementStore.length; i++) {
-      if (movementHasSameCore(MovementStore[i], core)) {
-        return updateMovementFromFlat(MovementStore[i], flatRec, sourceType);
-      }
+  for (var i = 0; i < MovementStore.length; i++) {
+    if (movementHasSameCore(MovementStore[i], core)) {
+      return updateMovementFromFlat(MovementStore[i], flatRec, sourceType);
     }
   }
 
@@ -601,9 +581,9 @@ function createMovement(flatRec, sourceType) {
     core.noticeId
   ]);
   var importedMovementId = String(flatRec._movementId || '').trim();
-  var importedIdIsTaken = importedMovementId && (_seedIndexActive && _seedMovIds
-    ? _seedMovIds.has(importedMovementId)
-    : MovementStore.some(function(movement) { return movement.movementId === importedMovementId; }));
+  var importedIdIsTaken = importedMovementId && MovementStore.some(function(movement) {
+    return movement.movementId === importedMovementId;
+  });
   var movementId = importedMovementId && !importedIdIsTaken
     ? importedMovementId
     : createUniqueMovementId(seed);
@@ -654,10 +634,6 @@ function createMovement(flatRec, sourceType) {
   };
 
   MovementStore.push(mov);
-  if (_seedIndexActive && _seedMovByCore && _seedMovIds) {
-    _seedMovByCore.set(coreKey, mov);
-    _seedMovIds.add(movementId);
-  }
   return mov;
 }
 
@@ -741,17 +717,8 @@ function validateMovement(rec) {
 function seedCanonicalFromFlat(recordsArray) {
   if (!recordsArray) return;
   PersonStore = {}; PostStore = {}; DeptStore = {}; MovementStore = []; NoticeStore = {};
-  _seedIndexActive = true;
-  _seedMovByCore = new Map();
-  _seedMovIds = new Set();
-  try {
-    for (var i = 0; i < recordsArray.length; i++) {
-      createMovement(recordsArray[i], 'import');
-    }
-  } finally {
-    _seedIndexActive = false;
-    _seedMovByCore = null;
-    _seedMovIds = null;
+  for (var i = 0; i < recordsArray.length; i++) {
+    createMovement(recordsArray[i], 'import');
   }
   resolveNoticeStatuses();
   applyMetadata();
@@ -917,9 +884,7 @@ function getAllPersons() {
 
 function getValidationSummary() {
   if (typeof validateAllRecords === 'function' && typeof records !== 'undefined') {
-    var full = (typeof _validationCache !== 'undefined' && _validationCache && _validationCache.summary)
-      ? _validationCache
-      : validateAllRecords(records, { adminOverride: typeof _adminOverrides !== 'undefined' ? _adminOverrides : adminOverrides });
+    var full = validateAllRecords(records, { adminOverride: adminOverrides });
     var total   = full.summary.total;
     var ok      = full.summary.ok;
     var warn    = full.summary.warning;
@@ -940,9 +905,11 @@ function getValidationSummary() {
   return { total: total, ok: ok, warning: warn, error: err, unreviewed: unreviewed, issues: [], errorsBlocking: err };
 }
 
-function syncCanonicalStores(recordsArray) {
+function syncCanonicalStores(recordsArray, options) {
   seedCanonicalFromFlat(recordsArray);
-  syncMetadataToLegacy();
+  if (!options || !options.skipMetadataPersist) {
+    syncMetadataToLegacy();
+  }
   _persistMovementSupersessionLinks();
 }
 

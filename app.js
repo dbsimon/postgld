@@ -2408,9 +2408,11 @@ function renderHistoryView() {
     historyCountEl.innerText = filtered.length + ' 筆紀錄';
     tbody.innerHTML = '';
 
+    var histRecIndexMap = new Map();
+    for (var hri = 0; hri < records.length; hri++) histRecIndexMap.set(records[hri], hri);
     for (var hi = 0; hi < filtered.length; hi++) {
         var r = filtered[hi];
-        var v = getValidationForRecordByIndex(records.indexOf(r));
+        var v = getValidationForRecordByIndex(histRecIndexMap.has(r) ? histRecIndexMap.get(r) : -1);
         var hns = '';
         var canonicalMov = null;
         if (typeof isNoticeSupersededByAdmin === 'function' && r.posting_notice) {
@@ -2847,6 +2849,13 @@ function saveEdit() {
         remark: document.getElementById('editRemark').value
     };
 
+    try {
+        newRec.dateISO = normaliseEffectiveDate(newRec.date);
+        newRec.date = formatEffectiveDate(newRec.dateISO);
+    } catch (e) {
+        newRec.dateISO = '';
+    }
+
     if (typeof ensureRecordMeta === 'function') {
         var oldSnap = JSON.parse(JSON.stringify(records[idx]));
         var changedFields = _diffFields(oldSnap, newRec);
@@ -2865,25 +2874,30 @@ function saveEdit() {
         records[idx] = newRec;
     }
 
-    saveAndSync();
+    saveAndSync(true);
     closeEditModal();
     _markAllDirty();
-    _scheduleRender('db', renderDatabaseTable);
-    renderHistoryView();
+    if (_currentTab === 'current') _scheduleRender('cur', renderCurrentTable);
+    else if (_currentTab === 'database') _scheduleRender('db', renderDatabaseTable);
+    else if (_currentTab === 'history' && historyTarget && historyTarget.value) _scheduleRender('hist', renderHistoryView);
     updateUndoButton();
 }
 
 function closeEditModal() { document.getElementById('editModal').classList.add('hidden'); }
 
-function saveAndSync() {
+function saveAndSync(skipMetadataPersist) {
     localStorage.setItem('sys_posting_records_pro', JSON.stringify(records));
     setSyncStatus('draft');
     _markAllDirty();
     _invalidateAllCaches();
 
     _scheduleIdle(function() {
-        if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
-        if (typeof revalidateAll === 'function') revalidateAll();
+        if (typeof syncCanonicalStores === 'function') {
+            syncCanonicalStores(records, skipMetadataPersist ? { skipMetadataPersist: true } : undefined);
+        }
+        _scheduleIdle(function() {
+            if (typeof revalidateAll === 'function') revalidateAll();
+        });
     });
 }
 
