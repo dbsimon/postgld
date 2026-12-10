@@ -68,7 +68,7 @@
 
                 <!-- Action Buttons (Visible on Mobile & Desktop) -->
                 <div class="flex items-center gap-2 md:gap-4 ml-auto">
-                    <button id="saveToSheetsBtn" onclick="saveAllToSheets()" class="admin-only h-8 md:h-10 px-2 md:px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs md:text-sm flex items-center gap-1 md:gap-2 transition-all">
+                    <button id="saveToSheetsBtn" onclick="saveAllToSheets(true)" class="admin-only h-8 md:h-10 px-2 md:px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs md:text-sm flex items-center gap-1 md:gap-2 transition-all">
                         <svg class="w-4 h-4 hidden sm:block" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
                         儲存
                     </button>
@@ -130,7 +130,7 @@
                                     <button onclick="fetchFromGdrive()" class="flex-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-600 text-xs font-bold py-2 rounded-lg transition-all">立即同步</button>
                                 </div>
                                 <button onclick="testGdriveLink()" class="w-full mt-1 bg-slate-50 hover:bg-slate-100 text-slate-500 text-xs font-bold py-2 rounded-lg transition-all">🔍 診斷連結</button>
-                                <button onclick="saveAllToSheets()" class="w-full mt-1 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-2 rounded-lg transition-all">☁️ 儲存至 Sheets</button>
+                                <button onclick="saveAllToSheets(true)" class="w-full mt-1 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-2 rounded-lg transition-all">☁️ 儲存至 Sheets</button>
                                 <div id="gdriveSyncStatus" class="mt-2 text-xs text-slate-400 hidden"></div>
                             </div>
                             <button onclick="openManualSection(); const p=document.getElementById('menuDropdownPanel'); if(p) p.classList.add('hidden');" class="w-full text-left px-4 py-3 hover:bg-slate-50 text-sm text-slate-700 font-medium flex items-center gap-3 transition-colors">
@@ -285,10 +285,10 @@
                 </div>
                 <div id="syncConflictPanel" class="sync-conflict-panel hidden mx-4 md:mx-6 mb-5" role="alert" aria-live="assertive">
                     <div class="sync-conflict-mark">!</div>
-                    <div class="sync-conflict-content"><strong>同步衝突：資料尚未合併</strong><p id="syncConflictMessage">本機與雲端資料不同；選擇保留哪一方前不會覆蓋任何資料。</p></div>
+                    <div class="sync-conflict-content"><strong>同步衝突：本機與雲端資料不同</strong><p id="syncConflictMessage">直接按「儲存」會以本機完整快照取代雲端，不會逐筆合併；雲端獨有紀錄可能被移除。如要保留雲端版本，請先採用雲端。</p></div>
                     <div class="sync-conflict-actions">
                         <button type="button" onclick="resolveSyncConflict('cloud')" class="conflict-cloud-btn">採用雲端版本</button>
-                        <button type="button" onclick="resolveSyncConflict('local')" class="conflict-local-btn">保留本機並取代雲端</button>
+                        <button type="button" onclick="resolveSyncConflict('local')" class="conflict-local-btn">以本機版本立即儲存</button>
                     </div>
                 </div>
                 <!-- Desktop table -->

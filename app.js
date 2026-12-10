@@ -884,7 +884,7 @@ function _rememberSyncBaseline(revision) {
 function _renderSyncConflict(message) {
     var panel = document.getElementById('syncConflictPanel');
     var detail = document.getElementById('syncConflictMessage');
-    if (detail) detail.textContent = message || '本機與雲端資料不同；選擇保留哪一方前不會覆蓋任何資料。';
+    if (detail) detail.textContent = message || '直接按「儲存」會以本機完整快照取代雲端，不會逐筆合併；雲端獨有紀錄可能被移除。如要保留雲端版本，請先採用雲端。';
     if (panel) panel.classList.remove('hidden');
     setSyncStatus('stale');
 }
@@ -893,6 +893,16 @@ function _clearSyncConflict() {
     _pendingSyncConflict = null;
     var panel = document.getElementById('syncConflictPanel');
     if (panel) panel.classList.add('hidden');
+}
+
+function _prepareLocalConflictOverwrite() {
+    var pending = _pendingSyncConflict;
+    if (!pending) return false;
+    syncState.revision = Number(pending.revision || 0);
+    localStorage.setItem('sys_sync_revision', String(syncState.revision));
+    _clearSyncConflict();
+    setSyncStatus('draft');
+    return true;
 }
 
 function resolveSyncConflict(choice) {
@@ -907,14 +917,7 @@ function resolveSyncConflict(choice) {
         return;
     }
     if (choice === 'local') {
-        // Advance only the optimistic-lock token. Keep the existing fingerprint
-        // so the local copy remains visibly dirty until the user intentionally saves it.
-        syncState.revision = Number(pending.revision || 0);
-        localStorage.setItem('sys_sync_revision', String(syncState.revision));
-        _clearSyncConflict();
-        setSyncStatus('draft');
-        setGdriveStatus('本機版本保留。按「儲存」會以本機完整主資料取代雲端版本。', 'text-amber-600');
-        showToast('已保留本機資料；上載前請先確認雲端獨有紀錄不需保留。', 'warning', 8000);
+        saveAllToSheets(true);
     }
 }
 
@@ -973,7 +976,7 @@ function _buildCanonicalSyncSheets() {
     };
 }
 
-async function saveAllToSheets() {
+async function saveAllToSheets(manualSave) {
     if (!isAdmin()) return;
     revalidateAll();
     if (_validationCache && _validationCache.errorsBlocking > 0) {
@@ -981,14 +984,18 @@ async function saveAllToSheets() {
         showToast('已阻止儲存：先處理或正式覆核阻斷級驗證問題。', 'error', 7000);
         return;
     }
+    if (manualSave && _prepareLocalConflictOverwrite()) {
+        setGdriveStatus('按你的儲存要求，系統會以本機完整快照取代雲端；不會逐筆合併。', 'text-amber-600');
+        showToast('本次保存將以本機完整資料覆蓋雲端版本，雲端獨有紀錄可能移除。', 'warning', 8000);
+    }
     if (!localStorage.getItem('sys_sync_revision')) {
         showToast('請先「立即同步」取得雲端版本號；初次上載前需先讀取，避免覆蓋新資料。', 'warning', 8000);
         return;
     }
-    await doSaveToSheets();
+    await doSaveToSheets(!!manualSave, false);
 }
 
-async function doSaveToSheets() {
+async function doSaveToSheets(manualSave, retriedAfterConflict) {
     records = normaliseLocalRecordDates(records);
     const url = document.getElementById('gdriveLink') ? document.getElementById('gdriveLink').value.trim() : '';
     if (!url || !url.includes('script.google.com')) {
@@ -1025,8 +1032,13 @@ async function doSaveToSheets() {
                 syncState.revision = Number(conflictRevision);
                 setSyncStatus('stale', undefined, result.message || result.error);
                 setGdriveStatus('雲端已有較新版本；本機資料未被覆蓋，正在載入供你比較。', 'text-amber-600');
-                _renderSyncConflict('雲端版本已前進至 #' + syncState.revision + '。本機資料完整保留；載入雲端快照後可選擇採用雲端，或明確選擇以本機版本取代。');
+                _renderSyncConflict('雲端版本已前進至 #' + syncState.revision + '。本機資料完整保留。手動按「儲存」會以本機完整快照取代雲端，不會逐筆合併，雲端獨有紀錄可能被移除；按「採用雲端版本」則會取代本機資料。');
                 await autoSyncFromGdrive(url);
+                if (manualSave && !retriedAfterConflict && _prepareLocalConflictOverwrite()) {
+                    setGdriveStatus('依你的手動保存要求，正以本機完整快照更新雲端。', 'text-amber-600');
+                    showToast('雲端剛有新版本；正以本機完整資料重新保存。雲端獨有紀錄可能被取代。', 'warning', 8000);
+                    await doSaveToSheets(true, true);
+                }
                 return;
             }
             throw new Error(result.message || result.error || '未知錯誤');
@@ -1187,13 +1199,14 @@ async function autoSyncFromGdrive(rawLink) {
         var sameSnapshot = _syncFingerprint(data) === _syncFingerprint();
         if (localDirty && !sameSnapshot) {
             _pendingSyncConflict = { data: data, revision: data.revision };
-            _renderSyncConflict('本機有尚未上載或未知來源的資料；雲端版本 #' + data.revision + '（' + data.records.length + ' 筆），本機 ' + records.length + ' 筆。請選擇一方，未作選擇前不會覆蓋任何一邊。');
-            setGdriveStatus('⚠ 發現本機／雲端差異，等待你選擇版本。', 'text-amber-600');
+            _renderSyncConflict('本機有未上載或不同的資料；雲端版本 #' + data.revision + '（' + data.records.length + ' 筆），本機 ' + records.length + ' 筆。手動按「儲存」會以本機完整快照取代雲端，不會逐筆合併，雲端獨有紀錄可能被移除；按「採用雲端版本」會放棄本機差異。');
+            setGdriveStatus('⚠ 發現本機／雲端差異；可採用雲端，或明確按「儲存」以本機完整快照更新雲端。', 'text-amber-600');
             _remoteSyncInProgress = false;
             if (!_startupSyncComplete) _startupSyncComplete = true;
             return;
         }
         applyRemoteDataToLocal(data);
+        _clearSyncConflict();
         _rememberSyncBaseline(data.revision);
         _finalizeReadSync(data.records.length);
     } catch (err) {
