@@ -102,6 +102,31 @@ function showSupersessionTitle(pnRaw) {
     return 'This notice has been superseded';
 }
 
+var _canonicalMovementIndex = null;
+var _canonicalMovementIndexRef = null;
+var _canonicalMovementIndexLen = -1;
+
+function _getCanonicalMovementIndex() {
+    if (typeof MovementStore === 'undefined') return null;
+    if (_canonicalMovementIndex && _canonicalMovementIndexRef === MovementStore && _canonicalMovementIndexLen === MovementStore.length) {
+        return _canonicalMovementIndex;
+    }
+    var idx = new Map();
+    for (var i = 0; i < MovementStore.length; i++) {
+        var m = MovementStore[i];
+        var pn = NoticeStore[m.noticeId] ? String(NoticeStore[m.noticeId].noticeNumber || '').trim() : '';
+        var name = PersonStore[m.personId] ? String(PersonStore[m.personId].name || '') : '';
+        var key = pn + '\0' + name;
+        var bucket = idx.get(key);
+        if (!bucket) { bucket = []; idx.set(key, bucket); }
+        bucket.push(m);
+    }
+    _canonicalMovementIndex = idx;
+    _canonicalMovementIndexRef = MovementStore;
+    _canonicalMovementIndexLen = MovementStore.length;
+    return idx;
+}
+
 function _resolveCanonicalMovement(record) {
     if (!record || typeof MovementStore === 'undefined') return null;
     var recName = (record.name || '').trim();
@@ -111,16 +136,15 @@ function _resolveCanonicalMovement(record) {
     var recToPost   = (record.to_post || '').trim();
     var recToDept   = (record.to_dept || '').trim();
 
+    var idx = _getCanonicalMovementIndex();
+    var candidates = idx ? idx.get(recPn + '\0' + recName) : null;
+    if (!candidates || candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+
     var best = null, bestScore = -1;
-    for (var i = 0; i < MovementStore.length; i++) {
-        var m = MovementStore[i];
-        var pn = NoticeStore[m.noticeId] ? NoticeStore[m.noticeId].noticeNumber : '';
-        var name = PersonStore[m.personId] ? PersonStore[m.personId].name : '';
+    for (var i = 0; i < candidates.length; i++) {
+        var m = candidates[i];
         var toDept = DeptStore[m.toDeptId] ? DeptStore[m.toDeptId].name : '';
-
-        if ((pn || '').trim() !== recPn) continue;
-        if (name !== recName) continue;
-
         var score = 0;
         if (m.effectiveDate === recDate) score += 10;
         if (toDept === recToDept) score += 5;
@@ -160,6 +184,7 @@ var _renderDirty = { database: true, current: true, history: true };
 var _dateKeyCache = {};
 
 function _invalidateAllCaches() {
+    _canonicalMovementIndex = null;
     _renderDirty.database = true;
     _renderDirty.current = true;
     _renderDirty.history = true;
@@ -880,17 +905,25 @@ function _syncFingerprint(data) {
     }
     var normalizedRecords = (source.records || []).map(function(r) {
         var movement = (!data && typeof _resolveCanonicalMovement === 'function') ? _resolveCanonicalMovement(r) : null;
-        var date = r.date || '';
-        try { date = formatEffectiveDate(date); } catch (e) {}
-        return {
+        var date = r.dateISO || r.date || '';
+        if (!r.dateISO && date) { try { date = formatEffectiveDate(date); } catch (e) {} }
+        else if (r.dateISO && r.date) { date = r.date; }
+        var item = {
             name: r.name || '', from_post: r.from_post || '', from_dept: r.from_dept || '',
             to_post: r.to_post || '', to_dept: r.to_dept || '', date: date,
             remark: r.remark || '', posting_notice: r.posting_notice || '',
             supersededFlag: r.supersededFlag !== undefined ? !!r.supersededFlag : !!(movement && movement.supersededFlag),
             cancelledFlag: r.cancelledFlag !== undefined ? !!r.cancelledFlag : !!(movement && movement.cancelledFlag)
         };
+        item._sortKey = item.name + '\0' + item.date + '\0' + item.posting_notice + '\0' + item.to_post + '\0' + item.from_post + '\0' + item.to_dept + '\0' + item.from_dept;
+        return item;
     });
-    normalizedRecords.sort(function(a,b) { return JSON.stringify(a).localeCompare(JSON.stringify(b)); });
+    normalizedRecords.sort(function(a, b) {
+        if (a._sortKey < b._sortKey) return -1;
+        if (a._sortKey > b._sortKey) return 1;
+        return 0;
+    });
+    for (var ni = 0; ni < normalizedRecords.length; ni++) delete normalizedRecords[ni]._sortKey;
     var normalized = {
         records: normalizedRecords,
         nicknames: nonEmptyObject(source.nicknames || {}),
@@ -907,7 +940,7 @@ function _syncFingerprint(data) {
     return (hash >>> 0).toString(36);
 }
 
-function _hasLocalSyncChanges() {
+function _hasLocalSyncChanges(precomputedLocalFp) {
     var baseline = localStorage.getItem('sys_sync_fingerprint');
     if (!baseline) {
         return (records || []).length > 0 || Object.keys(personNotes || {}).length > 0 ||
@@ -915,7 +948,7 @@ function _hasLocalSyncChanges() {
             Object.keys(roleNotes || {}).length > 0 || Object.keys(postOverrides || {}).length > 0 ||
             Object.keys(_supersessionLinks || {}).length > 0 || Object.keys(_movementSupersessionLinks || {}).length > 0;
     }
-    return baseline !== _syncFingerprint();
+    return baseline !== (precomputedLocalFp || _syncFingerprint());
 }
 
 function _rememberSyncBaseline(revision) {
@@ -982,9 +1015,13 @@ function _buildCanonicalSyncSheets() {
         return [m.movementId || '', person.name || '', fromPost.title || '', fromDept.name || '', toPost.title || '', toDept.name || '', m.effectiveDate || '', notice.noticeNumber || '', m.parsedRemarkType || 'general', JSON.stringify(m.parsedFlags || []), m.remark || '', m.personId || '', m.fromPostId || '', m.fromDeptId || '', m.toPostId || '', m.toDeptId || '', m.noticeId || '', m.sourceType || '', m.reviewStatus || 'unreviewed', m.validationStatus || 'ok', JSON.stringify(m.validationIssues || []), m.supersededFlag ? 'TRUE' : 'FALSE', m.cancelledFlag ? 'TRUE' : 'FALSE', m.actingFlag ? 'TRUE' : 'FALSE', m.createdAt || '', m.updatedAt || ''];
     });
     var noticeHeaders = ['Notice ID','PN No.','Serial','Issued Month','Issued Year','Status','Review Status','Source File','Movement Count','Superseded By','Created At','Updated At'];
+    var noticeMoveCounts = {};
+    (MovementStore || []).forEach(function(m) {
+        if (m.noticeId) noticeMoveCounts[m.noticeId] = (noticeMoveCounts[m.noticeId] || 0) + 1;
+    });
     var noticeRows = Object.keys(NoticeStore || {}).map(function(id) {
         var n = NoticeStore[id];
-        return [n.noticeId || id, n.noticeNumber || '', n.serial || '', n.issuedMonth || 0, n.issuedYear || 0, n.status || 'valid', n.reviewStatus || 'unreviewed', n.sourceFile || '', (MovementStore || []).filter(function(m) { return m.noticeId === id; }).length, n.supersededByNoticeId || '', n.createdAt || '', n.updatedAt || ''];
+        return [n.noticeId || id, n.noticeNumber || '', n.serial || '', n.issuedMonth || 0, n.issuedYear || 0, n.status || 'valid', n.reviewStatus || 'unreviewed', n.sourceFile || '', noticeMoveCounts[id] || 0, n.supersededByNoticeId || '', n.createdAt || '', n.updatedAt || ''];
     });
     var chunkSize = 45000, chunkCount = 8;
     var colleagueHeaders = ['Person ID','Name','Nickname','Inferred Rank','Notes','Contact URL','Image Filename','Image Data 1','Image Data 2','Image Data 3','Image Data 4','Image Data 5','Image Data 6','Image Data 7','Image Data 8','Created At','Updated At'];
@@ -1006,11 +1043,16 @@ function _buildCanonicalSyncSheets() {
     Object.keys(roleNotes || {}).concat(Object.keys(postOverrides || {})).forEach(function(key) {
         if (!postPairs[key]) { var parts=key.split('||'); if(parts[0]) postPairs[key]={post:parts[0],dept:parts[1]||'',entry:null}; }
     });
+    var postByTitle = {};
+    Object.keys(PostStore || {}).forEach(function(id) {
+        var p = PostStore[id];
+        if (p && p.title && !postByTitle[p.title]) postByTitle[p.title] = p;
+    });
     var postRows = Object.keys(postPairs).map(function(key) {
         var pair = postPairs[key], entry = pair.entry || {};
         var holder = entry.substantiveHolder || entry.actingHolder || null;
         var postId = (typeof hashId === 'function') ? hashId((pair.post || '') + '||' + (pair.dept || '')) : '';
-        var sourcePost = Object.keys(PostStore || {}).map(function(id){return PostStore[id];}).find(function(p){return p.title === pair.post;}) || {};
+        var sourcePost = postByTitle[pair.post] || {};
         return [postId, pair.post || '', pair.dept || '', sourcePost.rankGroup || 'OTHER', postOverrides[key] === 'deleted' ? 'deleted' : 'active', roleNotes[key] || sourcePost.roleNote || '', holder ? holder.name || '' : '', entry.heldSince || '', sourcePost.createdAt || '', sourcePost.updatedAt || ''];
     });
     return {
@@ -1054,6 +1096,7 @@ async function doSaveToSheets(manualSave, retriedAfterConflict) {
     setSyncStatus('loading');
     const btn = document.getElementById('saveToSheetsBtn');
     if (btn) { btn.textContent = '⏳ 儲存中…'; btn.disabled = true; }
+    await new Promise(function(resolve) { setTimeout(resolve, 0); });
     try {
         if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
         const sheets = _buildCanonicalSyncSheets();
@@ -1243,9 +1286,11 @@ async function autoSyncFromGdrive(rawLink) {
         fetchUrl.searchParams.set('mode', 'canonical');
         var json = await fetchAppsScript(fetchUrl.toString());
         clearTimeout(timeoutId);
+        await new Promise(function(resolve) { setTimeout(resolve, 0); });
         var data = readRemoteData(json, rawLink);
-        var localDirty = _hasLocalSyncChanges();
-        var sameSnapshot = _syncFingerprint(data) === _syncFingerprint();
+        var localFp = _syncFingerprint();
+        var localDirty = _hasLocalSyncChanges(localFp);
+        var sameSnapshot = _syncFingerprint(data) === localFp;
         if (localDirty && !sameSnapshot) {
             _pendingSyncConflict = { data: data, revision: data.revision };
             _renderSyncConflict('本機有未上載或不同的資料；雲端版本 #' + data.revision + '（' + data.records.length + ' 筆），本機 ' + records.length + ' 筆。手動按「儲存」會以本機完整快照取代雲端，不會逐筆合併，雲端獨有紀錄可能被移除；按「採用雲端版本」會放棄本機差異。');
@@ -2065,6 +2110,7 @@ function renderCurrentTable() {
         return;
     }
 
+    var tableParts = [];
     for (var ri = 0; ri < rows.length; ri++) {
         var r = rows[ri];
         var img = (r.isVacant || r.isDeleted) ? '' : (personImages[r.name] || '');
@@ -2076,7 +2122,6 @@ function renderCurrentTable() {
                 : '<span class="w-8 h-8 rounded-full bg-blue-100 text-blue-600 text-xs font-bold inline-flex items-center justify-center mr-2 align-middle">' + (r.name || '?')[0] + '</span>';
         }
 
-        var tr = document.createElement('tr');
         var curRowClass = 'hover:bg-slate-50 transition-colors' + (r.isDeleted ? ' bg-slate-100/50 opacity-60' : (r.isVacant ? ' bg-amber-50/30' : (r.isFutureIncoming ? ' bg-indigo-50/50' : (r.isActing ? ' bg-purple-50/20' : ''))));
         if (typeof isNoticeSupersededByAdmin === 'function' && r.posting_notice && r.posting_notice !== '-' && isNoticeSupersededByAdmin(r.posting_notice)) {
             curRowClass += ' superseded-row';
@@ -2087,15 +2132,12 @@ function renderCurrentTable() {
                 curRowClass += ' superseded-row';
             }
         }
-        tr.className = curRowClass;
 
         var nameContent = '';
         if (r.isDeleted) {
             nameContent = '<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-100 text-slate-500 text-xs font-bold border border-slate-200"><svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636"></path></svg>已撤銷 (Obsolete)</span>';
         } else if (r.isVacant) {
             nameContent = '<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 text-amber-700 text-xs font-bold border border-amber-200"><svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>懸空 (Vacant)</span>';
-        } else if (r.isFutureIncoming) {
-            nameContent = avatarHtml + '<span class="align-middle">' + escapeHtml(r.name) + (nick ? ' <span class="text-slate-400 font-normal ml-1 text-[11px]">(' + escapeHtml(nick) + ')</span>' : '') + '</span>';
         } else {
             nameContent = avatarHtml + '<span class="align-middle">' + escapeHtml(r.name) + (nick ? ' <span class="text-slate-400 font-normal ml-1 text-[11px]">(' + escapeHtml(nick) + ')</span>' : '') + '</span>';
         }
@@ -2105,7 +2147,8 @@ function renderCurrentTable() {
         if (r.onAttachment) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-cyan-100 text-cyan-700 ml-1 align-middle">借調</span>';
         if (r.isFutureIncoming) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-700 ml-1.5 align-middle">到任</span>';
 
-        tr.innerHTML =
+        tableParts.push(
+            '<tr class="' + curRowClass + '">' +
             '<td class="px-6 py-4 font-bold ' + ((r.isVacant || r.isDeleted) ? '' : 'text-blue-600 cursor-pointer hover:underline') + ' whitespace-nowrap"' + ((r.isVacant || r.isDeleted) ? '' : ' onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')"') + '>' +
                 nameContent + badges +
             '</td>' +
@@ -2116,14 +2159,15 @@ function renderCurrentTable() {
             '<td class="px-6 py-4 text-slate-500 font-mono text-xs">' + escapeHtml(r.date) + '</td>' +
             '<td class="px-6 py-4 text-xs font-bold text-blue-500 cursor-pointer hover:underline" onclick="viewHistory(\'pn\', \'' + escapeJsHtml(r.posting_notice) + '\')">' + escapeHtml(r.posting_notice || '-') + ' ' + _renderNoticeStatusBadge(r.posting_notice, r.rawRecord || r) + '</td>' +
             '<td class="px-6 py-4 flex gap-3">' +
-                (isAdmin() ? '<button onclick="openEditModalByName(\'' + escapeJsHtml(r.rawRecord.name) + '\', \'' + escapeJsHtml(r.rawRecord.posting_notice) + '\')" class="text-blue-500 hover:text-blue-700 font-bold text-xs uppercase tracking-tighter">修改</button>' : '') +
-            '</td>';
-        tbody.appendChild(tr);
+                (isAdmin() && r.rawRecord ? '<button onclick="openEditModalByName(\'' + escapeJsHtml(r.rawRecord.name) + '\', \'' + escapeJsHtml(r.rawRecord.posting_notice) + '\')" class="text-blue-500 hover:text-blue-700 font-bold text-xs uppercase tracking-tighter">修改</button>' : '') +
+            '</td></tr>'
+        );
     }
+    tbody.innerHTML = tableParts.join('');
 
     var currentCardBody = document.getElementById('currentCardBody');
     if (currentCardBody) {
-        currentCardBody.innerHTML = '';
+        var cardParts = [];
         for (var rj = 0; rj < rows.length; rj++) {
             var rc = rows[rj];
             var cimg = (rc.isVacant || rc.isDeleted) ? '' : (personImages[rc.name] || '');
@@ -2151,9 +2195,8 @@ function renderCurrentTable() {
                 cnContent = '<div class="font-bold text-blue-600 text-base cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(rc.name) + '\')">' + escapeHtml(rc.name) + (cn ? ' <span class="text-slate-400 font-normal ml-1 text-sm">(' + escapeHtml(cn) + ')</span>' : '') + mobBadges + '</div>';
             }
 
-            var div = document.createElement('div');
-            div.className = 'p-4 flex gap-4 bg-white items-center border-b border-slate-50' + (rc.isDeleted ? ' bg-slate-100/50 opacity-60' : (rc.isVacant ? ' bg-amber-50/20' : (rc.isFutureIncoming ? ' bg-indigo-50/50' : (rc.isActing ? ' bg-purple-50/20' : ''))));
-            div.innerHTML =
+            cardParts.push(
+                '<div class="p-4 flex gap-4 bg-white items-center border-b border-slate-50' + (rc.isDeleted ? ' bg-slate-100/50 opacity-60' : (rc.isVacant ? ' bg-amber-50/20' : (rc.isFutureIncoming ? ' bg-indigo-50/50' : (rc.isActing ? ' bg-purple-50/20' : '')))) + '">' +
                 cav +
                 '<div class="flex-1 min-w-0">' +
                     cnContent +
@@ -2163,13 +2206,16 @@ function renderCurrentTable() {
                 '<div class="text-right shrink-0">' +
                     '<div class="text-[10px] text-slate-400 font-mono mb-1">' + escapeHtml(rc.date) + '</div>' +
                     '<div class="text-[10px] font-bold text-blue-500 cursor-pointer hover:underline" onclick="viewHistory(\'pn\', \'' + escapeJsHtml(rc.posting_notice) + '\')">' + escapeHtml(rc.posting_notice) + ' ' + _renderNoticeStatusBadge(rc.posting_notice, rc.rawRecord || rc) + '</div>' +
-                '</div>';
-            currentCardBody.appendChild(div);
+                '</div></div>'
+            );
         }
+        currentCardBody.innerHTML = cardParts.join('');
     }
 }
 
+var _dbRenderToken = 0;
 function renderDatabaseTable() {
+    var token = ++_dbRenderToken;
     var filtered = _getMemoDbRows();
     var tbody = document.getElementById('dbTableBody');
     if (!tbody) return;
@@ -2183,9 +2229,13 @@ function renderDatabaseTable() {
         return;
     }
 
-    for (var fi = 0; fi < filtered.length; fi++) {
-        var r = filtered[fi];
-        var v = getValidationForRecordByIndex(records.indexOf(r));
+    var recIndexMap = new Map();
+    for (var ri0 = 0; ri0 < records.length; ri0++) recIndexMap.set(records[ri0], ri0);
+
+    var adminMode = isAdmin();
+    function buildDbRowHtml(r) {
+        var idx = recIndexMap.has(r) ? recIndexMap.get(r) : -1;
+        var v = getValidationForRecordByIndex(idx);
         var ns = '';
         if (typeof isNoticeSupersededByAdmin === 'function' && r.posting_notice) {
             if (isNoticeSupersededByAdmin(r.posting_notice)) ns = ' superseded-row';
@@ -2196,9 +2246,7 @@ function renderDatabaseTable() {
                 ns = ' superseded-row';
             }
         }
-        var tr = document.createElement('tr');
-        tr.className = 'hover:bg-slate-50 transition-colors' + ns;
-        tr.innerHTML =
+        return '<tr class="hover:bg-slate-50 transition-colors' + ns + '">' +
             '<td class="px-6 py-4 font-bold text-blue-600 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')">' + escapeHtml(r.name) + '</td>' +
             '<td class="px-6 py-4 cursor-pointer hover:text-blue-500" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.from_post) + '\', \'' + escapeJsHtml(r.from_dept) + '\')">' +
                 '<div class="font-medium">' + escapeHtml(r.from_post) + '</div><div class="text-[10px] text-slate-400 font-bold hover:underline" onclick="event.stopPropagation(); viewHistory(\'dept\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_dept) + '</div>' +
@@ -2210,21 +2258,38 @@ function renderDatabaseTable() {
             '<td class="px-6 py-4 text-xs font-bold text-blue-500 cursor-pointer hover:underline" onclick="viewHistory(\'pn\', \'' + escapeJsHtml(r.posting_notice) + '\')">' + escapeHtml(r.posting_notice) + ' ' + _renderNoticeStatusBadge(r.posting_notice, r) + '</td>' +
             '<td class="px-6 py-4 admin-only">' + renderValidationBadge(v.severity, v.overridden) + (v.issues && v.issues.length > 0 ? '<div class="text-[10px] text-slate-600 mt-1 leading-relaxed space-y-0.5" title="' + escapeJsHtml(v.issues.map(function(iss) { return iss.message; }).join('\n')) + '">' + v.issues.map(function(iss) { return '<div>' + escapeHtml(iss.message) + '</div>'; }).join('') + '</div>' : '') + '</td>' +
             '<td class="px-6 py-4 flex gap-3">' +
-                (isAdmin() ? '<button onclick="openEditModalByName(\'' + escapeJsHtml(r.name) + '\', \'' + escapeJsHtml(r.posting_notice) + '\')" class="text-blue-500 hover:text-blue-700 font-bold text-xs uppercase tracking-tighter">修改</button>' +
+                (adminMode ? '<button onclick="openEditModalByName(\'' + escapeJsHtml(r.name) + '\', \'' + escapeJsHtml(r.posting_notice) + '\')" class="text-blue-500 hover:text-blue-700 font-bold text-xs uppercase tracking-tighter">修改</button>' +
                 '<button onclick="deleteRecord(\'' + escapeJsHtml(r.name) + '\', \'' + escapeJsHtml(r.posting_notice) + '\')" class="text-red-500 hover:text-red-700 font-bold text-xs uppercase tracking-tighter">刪除</button>' : '') +
-            '</td>';
-        tbody.appendChild(tr);
+            '</td></tr>';
     }
 
-    // Mobile cards — defer to next frame
+    var CHUNK = 150;
+    var firstEnd = Math.min(filtered.length, CHUNK);
+    var firstParts = [];
+    for (var fi = 0; fi < firstEnd; fi++) firstParts.push(buildDbRowHtml(filtered[fi]));
+    tbody.innerHTML = firstParts.join('');
+
+    if (firstEnd < filtered.length) {
+        var cursor = firstEnd;
+        function renderNextChunk() {
+            if (token !== _dbRenderToken) return;
+            var end = Math.min(filtered.length, cursor + CHUNK);
+            var parts = [];
+            for (var k = cursor; k < end; k++) parts.push(buildDbRowHtml(filtered[k]));
+            tbody.insertAdjacentHTML('beforeend', parts.join(''));
+            cursor = end;
+            if (cursor < filtered.length) requestAnimationFrame(renderNextChunk);
+        }
+        requestAnimationFrame(renderNextChunk);
+    }
+
     var cardBody = document.getElementById('dbCardBody');
     if (cardBody) {
         cardBody.innerHTML = '';
-        for (var fj = 0; fj < filtered.length; fj++) {
-            var r2 = filtered[fj];
-            var div = document.createElement('div');
-            div.className = 'p-4 space-y-3 bg-white border-b border-slate-50';
-            div.innerHTML =
+        var cardFirstEnd = Math.min(filtered.length, CHUNK);
+        function buildCardHtml(r2) {
+            var idx2 = recIndexMap.has(r2) ? recIndexMap.get(r2) : -1;
+            return '<div class="p-4 space-y-3 bg-white border-b border-slate-50">' +
                 '<div class="flex justify-between items-start">' +
                     '<div class="font-bold text-blue-600 text-base cursor-pointer" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r2.name) + '\')">' + escapeHtml(r2.name) + '</div>' +
                     '<div class="text-[10px] text-slate-400 font-mono">' + escapeHtml(r2.date) + '</div>' +
@@ -2235,9 +2300,24 @@ function renderDatabaseTable() {
                 '</div>' +
                 '<div class="flex justify-between items-center pt-3 mt-3 border-t border-slate-50">' +
                     '<div class="text-[10px] font-bold text-blue-500">' + escapeHtml(r2.posting_notice) + ' ' + _renderNoticeStatusBadge(r2.posting_notice, r2) + '</div>' +
-                    (isAdmin() ? '<div class="flex gap-4"><button onclick="editRecord(' + records.indexOf(r2) + ')" class="text-slate-500 font-bold text-xs">編輯</button><button onclick="deleteRecord(' + records.indexOf(r2) + ')" class="text-red-500 font-bold text-xs">刪除</button></div>' : '') +
-                '</div>';
-            cardBody.appendChild(div);
+                    (adminMode ? '<div class="flex gap-4"><button onclick="editRecord(' + idx2 + ')" class="text-slate-500 font-bold text-xs">編輯</button><button onclick="deleteRecord(' + idx2 + ')" class="text-red-500 font-bold text-xs">刪除</button></div>' : '') +
+                '</div></div>';
+        }
+        var cardFirstParts = [];
+        for (var fj = 0; fj < cardFirstEnd; fj++) cardFirstParts.push(buildCardHtml(filtered[fj]));
+        cardBody.innerHTML = cardFirstParts.join('');
+        if (cardFirstEnd < filtered.length) {
+            var cardCursor = cardFirstEnd;
+            function renderNextCardChunk() {
+                if (token !== _dbRenderToken) return;
+                var end = Math.min(filtered.length, cardCursor + CHUNK);
+                var parts = [];
+                for (var k = cardCursor; k < end; k++) parts.push(buildCardHtml(filtered[k]));
+                cardBody.insertAdjacentHTML('beforeend', parts.join(''));
+                cardCursor = end;
+                if (cardCursor < filtered.length) requestAnimationFrame(renderNextCardChunk);
+            }
+            requestAnimationFrame(renderNextCardChunk);
         }
     }
 }
