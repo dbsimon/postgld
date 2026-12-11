@@ -3460,21 +3460,21 @@ function _renderIssuePanel() {
 
     var groups = _issueGroupsCache;
     var totalIssues = 0;
-    var totalRecords = 0;
+    var totalUnresolvedIssues = 0;
 
     // Count stats
     for (var gi = 0; gi < groups.length; gi++) {
         var items = _filterGroupItems(groups[gi]);
         totalIssues += items.length;
         for (var ii = 0; ii < items.length; ii++) {
-            if (!items[ii].overridden && items[ii].ruleSeverity !== 'ok') totalRecords++;
+            if (!items[ii].overridden && items[ii].ruleSeverity !== 'ok') totalUnresolvedIssues++;
         }
     }
 
     if (summaryEl) {
         var cache = _validationCache;
         if (cache) {
-            summaryEl.textContent = cache.summary.error + ' error · ' + cache.summary.warning + ' warning · ' + cache.summary.ok + ' ok  |  ' + totalRecords + ' unresolved';
+            summaryEl.textContent = cache.summary.error + ' error records · ' + cache.summary.warning + ' warning records · ' + cache.summary.ok + ' ok  |  ' + totalUnresolvedIssues + ' unresolved issues';
         }
     }
 
@@ -3491,7 +3491,8 @@ function _renderIssuePanel() {
 
         var sevClass = group.maxSeverity === 'error' ? 'sev-error' : (group.maxSeverity === 'warning' ? 'sev-warning' : 'sev-ok');
         var sevLabel = group.maxSeverity === 'error' ? 'ERROR' : (group.maxSeverity === 'warning' ? 'WARNING' : 'RESOLVED');
-        var isOpen = _issueCollapsed[group.ruleId] !== true;
+        var collapseKey = group.groupKey || (group.ruleId + '|' + group.maxSeverity);
+        var isOpen = _issueCollapsed[collapseKey] !== true;
 
         // Rule description lookup
         var ruleDesc = group.ruleId;
@@ -3505,7 +3506,7 @@ function _renderIssuePanel() {
         }
 
         html += '<div class="issue-group">' +
-            '<div class="issue-group-header ' + sevClass + (isOpen ? ' open' : '') + '" onclick="_issueCollapsed[\'' + group.ruleId + '\'] = !_issueCollapsed[\'' + group.ruleId + '\']; _renderIssuePanel()">' +
+            '<div class="issue-group-header ' + sevClass + (isOpen ? ' open' : '') + '" onclick="_issueCollapsed[\'' + collapseKey + '\'] = !_issueCollapsed[\'' + collapseKey + '\']; _renderIssuePanel()">' +
                 '<div><span class="font-mono text-[10px] mr-1.5">' + escapeHtml(group.ruleId) + '</span><span>' + escapeHtml(ruleDesc) + '</span></div>' +
                 '<div class="flex items-center gap-2"><span class="issue-group-count">' + filteredItems.length + '</span><span class="text-[10px] font-bold opacity-70">' + sevLabel + '</span><span class="text-[10px]">' + (isOpen ? '▾' : '▸') + '</span></div>' +
             '</div>';
@@ -3533,7 +3534,7 @@ function _renderIssuePanel() {
                 var actionsHtml = '';
                 if (group.maxSeverity !== 'ok' || _issueFilter === 'supersession') {
                     // Suggest supersede for C02, C03, C04, C07
-                    var isSupCandidate = ['C02','C03','C04','C07'].indexOf(group.ruleId) >= 0;
+                    var isSupCandidate = ['C02','C03','C04','C07','C08'].indexOf(group.ruleId) >= 0;
                     if (isSupCandidate && rec && rec.posting_notice) {
                         actionsHtml += '<button onclick="event.stopPropagation(); _issueQuickSupersede(' + item.index + ')" class="issue-quick-btn act-supersede">↻ 取代</button>';
                     }
@@ -3578,20 +3579,19 @@ function _groupIssues(validationCache) {
         for (var j = 0; j < r.issues.length; j++) {
             var iss = r.issues[j];
             var ruleId = iss.ruleId;
-            if (!groups[ruleId]) {
-                groups[ruleId] = { ruleId: ruleId, maxSeverity: 'ok', items: [] };
+            var sev = iss.severity || 'ok';
+            var groupKey = ruleId + '|' + sev;
+            if (!groups[groupKey]) {
+                groups[groupKey] = { groupKey: groupKey, ruleId: ruleId, maxSeverity: sev, items: [] };
             }
-            groups[ruleId].items.push({
+            groups[groupKey].items.push({
                 index: r.index,
                 ruleId: ruleId,
-                ruleSeverity: iss.severity,
+                ruleSeverity: sev,
                 message: iss.message,
                 overridden: r.overridden,
                 recordSeverity: r.severity
             });
-            // Track highest severity in this group
-            if (iss.severity === 'error') groups[ruleId].maxSeverity = 'error';
-            else if (iss.severity === 'warning' && groups[ruleId].maxSeverity !== 'error') groups[ruleId].maxSeverity = 'warning';
         }
     }
 
@@ -3600,7 +3600,9 @@ function _groupIssues(validationCache) {
     for (var key in groups) { groupList.push(groups[key]); }
     groupList.sort(function(a, b) {
         var sevOrder = { error: 0, warning: 1, ok: 2 };
-        return (sevOrder[a.maxSeverity] || 2) - (sevOrder[b.maxSeverity] || 2);
+        var diff = (sevOrder[a.maxSeverity] ?? 2) - (sevOrder[b.maxSeverity] ?? 2);
+        if (diff !== 0) return diff;
+        return String(a.ruleId || '').localeCompare(String(b.ruleId || ''));
     });
 
     return groupList;
@@ -3612,7 +3614,7 @@ function _filterGroupItems(group) {
         if (_issueFilter === 'warning') return item.ruleSeverity === 'warning' && !item.overridden;
         if (_issueFilter === 'unresolved') return (item.ruleSeverity === 'error' || item.ruleSeverity === 'warning') && !item.overridden;
         if (_issueFilter === 'supersession') {
-            return ['C02','C03','C04','C07'].indexOf(item.ruleId) >= 0 && !item.overridden;
+            return ['C02','C03','C04','C07','C08'].indexOf(item.ruleId) >= 0 && !item.overridden;
         }
         return true; // 'all'
     });
@@ -3821,7 +3823,7 @@ function _bulkAutoLinkSupersession() {
         if (rs.overridden || !rs.issues) continue;
         for (j = 0; j < rs.issues.length; j++) {
             var isc = rs.issues[j];
-            if (isc.ruleId !== 'C04' && isc.ruleId !== 'C07') continue;
+            if (isc.ruleId !== 'C04' && isc.ruleId !== 'C07' && isc.ruleId !== 'C08') continue;
             if (isc.severity === 'ok') continue;
             var recC = records[rs.index];
             if (!recC || !recC.posting_notice) continue;
