@@ -10,7 +10,7 @@
 2. 記下目前 Web App 網址。前端應使用 `/exec` 正式網址；不要把 `/dev` 測試網址當作正式網址。
 3. 確認你能以擁有者或部署者帳戶編輯 Apps Script 專案，也能編輯該試算表。
 4. 確認試算表的「Config」工作表中有 `APP_PASSWORD`。把它當作 API 密碼使用。它與網頁解鎖密碼及管理員密碼是不同設定。
-5. 本次更新的前端與後端同步格式為 schema version `2`。寫入時會附上讀取時取得的 `baseRevision`。正式保存前，前端必須先成功讀取雲端版本。
+5. 後端已升級至 schema version `3`（Step 2a，additive columns + Links/SyncOps）；現有前端仍以 schema version `2` 保存，過渡期內完全兼容。寫入時會附上讀取時取得的 `baseRevision`。正式保存前，前端必須先成功讀取雲端版本。
 6. 記下目前 `Config` 工作表內的 `WORKBOOK_REVISION` 值；若該列尚未建立，第一次讀取時程式會初始化設定列。不要手動把版本值改回較小數字。
 
 建議同時準備一個獨立測試試算表和測試用 Apps Script 專案。若測試 Apps Script 綁定到複製出來的試算表，請先確認程式使用的是該測試試算表，而不是正式試算表。
@@ -129,6 +129,22 @@ Google 的 `/dev` 測試部署會執行最近儲存的程式碼，而且只供�
 2. 編輯 Postgld Web App 部署，將「版本」改回上一個已知正常的版本，再按「部署」。版本化部署可以重新指向之前的程式版本。[1]
 3. 用同一個 `/exec` 網址重做 ping、前端診斷及唯讀同步檢查。
 4. 程式版本回復只會還原 Apps Script 程式碼，不會自動復原已被寫入的試算表資料。若資料被覆蓋，請以事前建立的 Google 試算表副本或 Drive 版本紀錄復原資料。
+
+## Step 2a（schema v3）部署與驗證
+
+Step 2a 只改 GAS（`google_app_script.txt` v3.0-step2a），前端不用改：
+
+1. 先在測試工作簿部署：貼上新 GAS，執行一次 `setup()` 並批准授權。`setup()` 會跑 additive、idempotent 的 schema v3 migration（重跑安全）：每個 master 尾部加上 `Version/UpdatedBy/DeletedAt/LastOpId`（Colleagues 另加 `ImageFileId/ImageThumbFileId/ImageHash/ImageVersion`），現有紀錄 `Version` 回填 `1`，新建 `Links`/`SyncOps` 工作表，supersession links 由 Config maps 遷入 `Links`（Config 資料保留），`SCHEMA_VERSION` 更新為 `3`。即使忘記跑 `setup()`，第一次 GET/POST 也會自動 migration，但仍建議先跑 `setup()` 確認無誤。
+2. 更新 Web App 部署至新版本（保留同一 `/exec` URL），然後用瀏覽器逐一檢查（`<exec>` 換成你的網址，`pwd` 用 `APP_PASSWORD`）：
+   - `<exec>?ping=1` → `version: "3.0-step2a"`、`schemaVersion: 3`
+   - `<exec>?pwd=...&mode=revision` → `{revision, counts, snapshotHash}`
+   - `<exec>?pwd=...&mode=snapshot` → masters + `Links`，Colleagues 相片欄為空（只有 `ImageHash`），無 Config、無 readable sheets
+   - `<exec>?pwd=...&mode=changes&since=0` → SyncOps feed；`since` 太舊或大過目前 revision 會回 `RESYNC_REQUIRED`
+3. 用現有前端（Step 1b）照常同步 + 保存一次：應成功，revision +1，`SyncOps` 多一行 `Kind=snapshot`，master 的 v3 欄位（例如 `Version`）不被 v2 保存清走，新紀錄 `Version=1`。
+4. 確認 readable sheets 在 5 分鐘 trigger 或 `mode=full` GET 後更新。
+5. 回復方式：把部署指回上一版本即可；v3 欄位與 `Links`/`SyncOps` 留在工作簿不會影響舊版 GAS（舊版只讀寫 v2 欄位範圍，但注意舊版保存會清除 v3 欄位內容——回復後如再升級，`Version` 會重新回填 `1`）。
+
+注意：workbook revision 以 Script Properties 為權威、Config 為鏡像；不要再手改 Config 的 `WORKBOOK_REVISION` 期望它生效。`action=applyOps` 屬 Step 2b，本版未有。
 
 ## 完成驗收清單
 
