@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3-20261214'"), 'cache-bust step3');
-  assert.ok(index.includes('login-bootstrap.js?v=3-20261214'));
+  assert.ok(bootstrap.includes("'3c-20261214'"), 'cache-bust step3c perf');
+  assert.ok(index.includes('login-bootstrap.js?v=3c-20261214'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -604,4 +604,112 @@ test('app.js/index Step 3 restore wiring + no-banner gate (source)', () => {
   assert.ok(app.includes('_refreshRemoteMetaFromSnapshot(newBase)'),
     'meta refreshed after delta save');
   assert.ok(app.includes("baseline.indexOf('v3:')"), 'content fingerprint baseline');
+});
+
+// ---- edit-freeze perf regressions -----------------------------------------
+test('seedCanonicalFromFlat validates once in batch, not per movement', () => {
+  const sample = [];
+  for (let i = 0; i < 300; i++) {
+    sample.push({
+      _movementId: 'm' + i, name: 'Mr PERSON' + (i % 100) + ' Surname',
+      from_post: 'SO(A' + (i % 20) + ')', from_dept: 'Dept A',
+      to_post: 'CSO(B' + (i % 20) + ')', to_dept: 'Dept B',
+      date: '01.02.2027', remark: 'Transfer', posting_notice: (i % 20 + 1) + '/2027'
+    });
+  }
+  const ctx = {
+    console, Date, Math, JSON, String, Number, Array, Object, Set, Map,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    personNicknames: {}, personNotes: {}, personImages: {}, roleNotes: {},
+    records: sample
+  };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'remark-parser.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'data-model.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'validation-engine.js'), 'utf8'), ctx);
+  // Count full validations during a seed with the global `records` present
+  // (real app conditions; previously 1 per movement = 1083 full passes).
+  vm.runInContext(`
+    var __validateCalls = 0;
+    var __origValidateAll = validateAllRecords;
+    validateAllRecords = function() { __validateCalls++; return __origValidateAll.apply(null, arguments); };
+    seedCanonicalFromFlat(records);
+  `, ctx);
+  assert.strictEqual(vm.runInContext('__validateCalls', ctx), 1,
+    'exactly one batch validation per seed');
+  assert.ok(vm.runInContext('MovementStore.length', ctx) > 0);
+  assert.ok(vm.runInContext(
+    'MovementStore.every(function(m){ return typeof m.validationStatus === "string"; })', ctx),
+    'batch validation still stamps movement statuses');
+});
+
+test('syncCanonicalStores honours skipMetadataPersist; images persist once', () => {
+  const writes = [];
+  const ctx = {
+    console, Date, Math, JSON, String, Number, Array, Object, Set, Map,
+    localStorage: { getItem: () => null, setItem: (k) => writes.push(k) },
+    personNicknames: {}, personNotes: {},
+    personImages: { 'Mr CHAN Tai-man': 'data:image/jpeg;base64,' + 'A'.repeat(5000) },
+    roleNotes: {}, records: [rec()]
+  };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'remark-parser.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'data-model.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'validation-engine.js'), 'utf8'), ctx);
+  vm.runInContext('syncCanonicalStores(records, { skipMetadataPersist: true })', ctx);
+  assert.strictEqual(writes.filter((k) => k === 'sys_person_images_pro').length, 0,
+    'movement edit does not re-persist photo bodies');
+  vm.runInContext('syncCanonicalStores(records); syncCanonicalStores(records);', ctx);
+  assert.strictEqual(writes.filter((k) => k === 'sys_person_images_pro').length, 1,
+    'unchanged images persisted once, signature-guarded after');
+});
+
+test('content fingerprint does not hash photo bodies (presence only)', () => {
+  const big = 'data:image/jpeg;base64,' + 'A'.repeat(200000);
+  const snap = { records: [rec()], images: { 'Mr CHAN Tai-man': big } };
+  assert.strictEqual(sync.contentSnapshot(snap).images['Mr CHAN Tai-man'], 'photo');
+  assert.strictEqual(sync.normaliseSnapshot(snap, { imagePresenceOnly: true })
+    .images['Mr CHAN Tai-man'], 'photo');
+  // Default normalise (base snapshot / buildOps) still carries identity.
+  assert.match(sync.normaliseSnapshot(snap).images['Mr CHAN Tai-man'], /^img:\d+:/);
+});
+
+test('app.js edit path: coalesced idle sync, render-safe validation (source)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes('function _scheduleCanonicalSync'), 'coalesced canonical sync');
+  assert.ok(app.includes('_scheduleCanonicalSync(skipMetadataPersist)'),
+    'saveAndSync defers heavy work');
+  const byIndex = app.slice(app.indexOf('function getValidationForRecordByIndex'),
+    app.indexOf('function renderValidationBadge'));
+  assert.ok(!byIndex.includes('_ensureFreshValidation'),
+    'render never revalidates synchronously');
+  assert.ok(byIndex.includes('runBackgroundValidation'),
+    'stale validation refreshes in background');
+  assert.ok(app.includes('function _renderVisibleTab'), 'visible-tab-only renders');
+  assert.ok(app.includes('_insertHtmlChunked(tbody, tableParts, curToken)'),
+    'current table DOM insertion chunked');
+});
+
+test('buildOps: empty-PN / default-only notice generates no op (screenshot)', () => {
+  // Screenshot: base noticesMeta lacks the entry, local derived
+  // status=valid/reviewStatus=unreviewed, PN empty -> false conflict.
+  const local = { noticesMeta: {
+    '': { noticeId: 'n-empty', status: 'valid', reviewStatus: 'unreviewed', version: 0 },
+    '10/2026': { noticeId: 'n1', status: 'valid', reviewStatus: 'unreviewed', version: 0 }
+  } };
+  const built = sync.buildOps({}, local, { idGen: () => 'op-x' });
+  assert.deepStrictEqual(built.ops, [], 'no notice op for defaults/empty PN');
+  assert.deepStrictEqual(built.unsupported, []);
+  // Base blank fields vs local defaults: also no op.
+  const base2 = { noticesMeta: { '10/2026': { noticeId: 'n1', status: '', reviewStatus: '', version: 3 } } };
+  assert.deepStrictEqual(sync.buildOps(base2, local).ops, []);
+  // Genuine change still emits.
+  const local3 = { noticesMeta: { '10/2026': { noticeId: 'n1', status: 'superseded', reviewStatus: 'unreviewed', supersededBy: 'n2', version: 3 } } };
+  const built3 = sync.buildOps(base2, local3, { idGen: () => 'op-y' });
+  assert.strictEqual(built3.ops.length, 1);
+  assert.strictEqual(built3.ops[0].patch.Status, 'superseded');
+  assert.strictEqual(built3.ops[0].patch['Superseded By'], 'n2');
+  // Panel belt-and-braces filter exists in app.js.
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes('_isIdenticalOpConflict'), 'identical conflicts filtered');
 });
