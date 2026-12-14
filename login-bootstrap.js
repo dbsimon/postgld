@@ -1,5 +1,5 @@
 (function() {
-    var ASSET_VERSION = '3-20261214';
+    var ASSET_VERSION = '3c-20261214';
     var appScripts = [
         'sync-utils.js',
         'remark-parser.js',
