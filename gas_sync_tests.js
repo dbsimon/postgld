@@ -316,7 +316,7 @@ function createMockGasEnv() {
   return { sandbox, ss, scriptProperties, projectTriggers, drive };
 }
 
-test('GAS doPost syncWorkbook saves canonical Movements, Notices, Colleagues, and Posts without header duplication or data loss', () => {
+test('GAS doPost restoreSnapshot saves canonical Movements, Notices, Colleagues, and Posts without header duplication or data loss', () => {
   const { sandbox, ss, scriptProperties } = createMockGasEnv();
 
   // Initial GET to seed Config and get revision 0
@@ -327,8 +327,8 @@ test('GAS doPost syncWorkbook saves canonical Movements, Notices, Colleagues, an
 
   const payload = {
     pwd: 'XXXX',
-    schemaVersion: 2,
-    action: 'syncWorkbook',
+    schemaVersion: 3,
+    action: 'restoreSnapshot', confirm: 'RESTORE',
     baseRevision: 0,
     sheets: {
       Movements: [
@@ -395,14 +395,14 @@ test('GAS doPost syncWorkbook saves canonical Movements, Notices, Colleagues, an
   assert.strictEqual(conflictRes.currentRevision, 1);
 });
 
-test('GAS doPost overwrite supports legacy Records/Colleagues/Posts format', () => {
+test('GAS doPost restoreSnapshot supports legacy Records/Colleagues/Posts format', () => {
   const { sandbox, ss } = createMockGasEnv();
   sandbox.doGet({ parameter: { pwd: 'XXXX' } });
 
   const legacyPayload = {
     pwd: 'XXXX',
-    schemaVersion: 2,
-    action: 'overwrite',
+    schemaVersion: 3,
+    action: 'restoreSnapshot', confirm: 'RESTORE',
     baseRevision: 0,
     sheets: {
       Records: [
@@ -442,7 +442,7 @@ function movementsPayload(count, baseRevision, extra) {
   const rows = [MOV_HEADERS.slice()];
   for (let i = 0; i < count; i++) rows.push(movementRow(i));
   return Object.assign({
-    pwd: 'XXXX', schemaVersion: 2, action: 'syncWorkbook',
+    pwd: 'XXXX', schemaVersion: 3, action: 'restoreSnapshot', confirm: 'RESTORE',
     baseRevision, sheets: { Movements: rows }
   }, extra || {});
 }
@@ -486,7 +486,7 @@ test('Step 1a Config sheet write is rejected', () => {
   const { sandbox } = createMockGasEnv();
   sandbox.doGet({ parameter: { pwd: 'XXXX', mode: 'canonical' } });
   const res = post(sandbox, {
-    pwd: 'XXXX', schemaVersion: 2, action: 'syncWorkbook', baseRevision: 0,
+    pwd: 'XXXX', schemaVersion: 3, action: 'restoreSnapshot', confirm: 'RESTORE', baseRevision: 0,
     sheets: { Config: [['Key', 'Value', 'Description', 'Updated At'], ['APP_PASSWORD', 'hacked', '', '']] }
   });
   assert.strictEqual(res.success, false);
@@ -533,14 +533,18 @@ test('Step 1a operationId duplicate returns stored result without rewriting', ()
   assert.strictEqual(ss.getSheetByName('Movements')._counts.setValues, movSetValuesAfterFirst);
 });
 
-test('Step 1a unchanged sheet is skipped on re-save; no routine formatting', () => {
-  const { sandbox, ss } = createMockGasEnv();
+test('Step 1a unchanged sheet is skipped on kill-switch v2 re-save; no routine formatting', () => {
+  const { sandbox, ss, scriptProperties } = createMockGasEnv();
   const rev = seedMovements(sandbox, 4);
   const mov = ss.getSheetByName('Movements');
   const setValuesBefore = mov._counts.setValues;
   const widthsBefore = mov._counts.setColumnWidth;
 
-  const res = post(sandbox, movementsPayload(4, rev));
+  // Hash-skip survives only on the kill-switch v2 path; restore never skips.
+  scriptProperties.ALLOW_V2_SAVE = 'true';
+  const v2 = movementsPayload(4, rev);
+  v2.action = 'syncWorkbook'; delete v2.confirm; v2.schemaVersion = 2;
+  const res = post(sandbox, v2);
   assert.strictEqual(res.success, true);
   assert.deepStrictEqual(res.skippedSheets, ['Movements']);
   assert.strictEqual(mov._counts.setValues, setValuesBefore, 'no rewrite of unchanged sheet');
@@ -617,7 +621,7 @@ function colleagueRow(id, name, img) {
 }
 function fullV2Payload(baseRevision, extra) {
   return Object.assign({
-    pwd: 'XXXX', schemaVersion: 2, action: 'syncWorkbook', baseRevision,
+    pwd: 'XXXX', schemaVersion: 3, action: 'restoreSnapshot', confirm: 'RESTORE', baseRevision,
     sheets: {
       Movements: [MOV_HEADERS.slice(), movementRow(0)],
       Colleagues: [COL_HEADERS.slice(), colleagueRow('p1', 'CHAN Tai-man', 'data:image/png;base64,ABC')]
@@ -636,7 +640,8 @@ test('Step 2a migration: v3 columns, Version backfill, Links, SyncOps, idempoten
   const res = post(sandbox, fullV2Payload(0));
   assert.strictEqual(res.success, true, JSON.stringify(res));
   assert.strictEqual(res.schemaVersion, 3);
-  assert.strictEqual(res.deprecated, true);
+  assert.strictEqual(res.restored, true);
+  assert.strictEqual(res.deprecated, undefined);
 
   const mov = ss.getSheetByName('Movements').getDataRange().getValues();
   assert.deepStrictEqual(mov[0].slice(26), ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId']);
@@ -656,7 +661,7 @@ test('Step 2a migration: v3 columns, Version backfill, Links, SyncOps, idempoten
   assert.deepStrictEqual(kinds, ['movement|m0|m9', 'notice|n1|n2']);
 
   const ops = ss.getSheetByName('SyncOps').getDataRange().getValues();
-  assert.strictEqual(ops.length, 2, 'one coarse snapshot op for the v2 save');
+  assert.strictEqual(ops.length, 2, 'one coarse snapshot op for the restore');
   assert.strictEqual(ops[1][0], 1, 'RevisionAfter');
   assert.strictEqual(ops[1][5], 'snapshot');
 
@@ -674,7 +679,7 @@ test('Step 2a migration: v3 columns, Version backfill, Links, SyncOps, idempoten
   assert.strictEqual(ss.getSheetByName('Links').getLastRow(), 3, 'no duplicate links');
 });
 
-test('Step 2a v2 save preserves v3 tail by ID; new rows default Version=1', () => {
+test('Step 3 restore preserves v3 tail by ID, bumps Version; new rows default Version=1', () => {
   const { sandbox, ss } = createMockGasEnv();
   get(sandbox, { mode: 'canonical' });
   const first = post(sandbox, fullV2Payload(0));
@@ -692,10 +697,13 @@ test('Step 2a v2 save preserves v3 tail by ID; new rows default Version=1', () =
 
   const mov = ss.getSheetByName('Movements').getDataRange().getValues();
   assert.strictEqual(mov[1][10], 'Edited remark');
-  assert.deepStrictEqual(mov[1].slice(26), [7, 'actor-x', '', 'op-7'], 'v3 tail preserved');
+  // Restore bumps Version + stamps actor/op so pre-restore baseVersions
+  // conflict instead of applying on top of restored fields.
+  assert.deepStrictEqual(mov[1].slice(26), [8, 'restoreSnapshot', '', 'restoreSnapshot'],
+    'v3 tail preserved except Version bump + restore stamp');
 
   const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
-  assert.strictEqual(col[1][17], 3, 'colleague Version preserved');
+  assert.strictEqual(col[1][17], 4, 'colleague Version bumped by restore');
   assert.strictEqual(col[2][0], 'p2');
   assert.strictEqual(col[2][17], 1, 'new colleague Version defaults to 1');
   assert.strictEqual(col[2][24], 0, 'new colleague without photo ImageVersion 0');
@@ -950,7 +958,7 @@ function imgData(text, mime) {
 function seedColleagues(sandbox, rows) {
   get(sandbox, { mode: 'canonical' });
   const res = post(sandbox, {
-    pwd: 'XXXX', schemaVersion: 2, action: 'syncWorkbook', baseRevision: 0,
+    pwd: 'XXXX', schemaVersion: 3, action: 'restoreSnapshot', confirm: 'RESTORE', baseRevision: 0,
     sheets: { Colleagues: [COL_HEADERS.slice()].concat(rows) }
   });
   assert.strictEqual(res.success, true, JSON.stringify(res));
@@ -980,7 +988,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.2-step2c');
+  assert.strictEqual(ping.version, '3.3-step3');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1273,7 +1281,7 @@ test('Step 2c migratePhotos: partial failure leaves bad person untouched', () =>
   assert.strictEqual(again.remaining, 1);
 });
 
-test('Step 2c v2 save: Drive fields preserved, same-hash chunks dropped, legacy update clears fileIds', () => {
+test('Step 3 restore: Drive fields preserved, same-hash chunks dropped, differing chunks clear fileIds', () => {
   const { sandbox, ss } = createMockGasEnv();
   const photo = imgData('migrated-photo');
   let rev = seedColleagues(sandbox, [colleagueRow('p1', 'CHAN Tai-man', photo)]);
@@ -1287,7 +1295,8 @@ test('Step 2c v2 save: Drive fields preserved, same-hash chunks dropped, legacy 
     const row = colleagueRow('p1', 'CHAN Tai-man', chunks);
     row[2] = nickname;
     return post(sandbox, {
-      pwd: 'XXXX', schemaVersion: 2, action: 'syncWorkbook', baseRevision: rev,
+      pwd: 'XXXX', schemaVersion: 3, action: 'restoreSnapshot', confirm: 'RESTORE',
+      baseRevision: rev,
       sheets: { Colleagues: [COL_HEADERS.slice(), row] }
     });
   }
@@ -1304,7 +1313,7 @@ test('Step 2c v2 save: Drive fields preserved, same-hash chunks dropped, legacy 
   assert.strictEqual(row[24], before[24], 'ImageVersion preserved');
   assert.strictEqual(row.slice(7, 15).join(''), '');
 
-  // Old client re-sending the same photo body: chunks dropped, Drive kept.
+  // Restore re-sending the same photo body: chunks dropped, Drive kept.
   res = v2Save(photo, 'Ah Man 2');
   assert.strictEqual(res.success, true, JSON.stringify(res));
   rev = res.revision;
@@ -1313,7 +1322,7 @@ test('Step 2c v2 save: Drive fields preserved, same-hash chunks dropped, legacy 
   assert.strictEqual(row[21], before[21]);
   assert.strictEqual(row[24], before[24], 'no ImageVersion bump for same photo');
 
-  // Old client with a different photo: legacy update wins, Drive ids cleared.
+  // Restore with a different photo body: chunks win, Drive ids cleared.
   const newPhoto = imgData('brand-new-legacy-photo');
   res = v2Save(newPhoto, 'Ah Man 3');
   assert.strictEqual(res.success, true, JSON.stringify(res));
@@ -1399,4 +1408,129 @@ test('Step 2c setup ensures Drive folder; Drive failure does not fail setup', ()
   assert.strictEqual(denied.projectTriggers.length, 1, 'trigger still installed');
   assert.strictEqual(denied.sandbox._getPhotosFolder_(false), null,
     'create=false returns null when folder unavailable');
+});
+
+// ---- Step 3: v2 save retired, restoreSnapshot, kill-switch -----------------
+test('Step 3 plain v2 save rejected V2_SAVE_RETIRED, nothing written', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  const rev = seedMovements(sandbox, 2);
+  for (const action of ['syncWorkbook', 'overwrite']) {
+    const payload = movementsPayload(3, rev);
+    payload.action = action; delete payload.confirm; payload.schemaVersion = 2;
+    const res = post(sandbox, payload);
+    assert.strictEqual(res.success, false, action);
+    assert.strictEqual(res.code, 'V2_SAVE_RETIRED', action);
+    assert.match(res.message, /update the Posting Manager frontend/);
+    assert.strictEqual(res.currentRevision, rev);
+  }
+  assert.strictEqual(ss.getSheetByName('Movements').getLastRow(), 3, 'data unchanged');
+  assert.strictEqual(get(sandbox, { mode: 'revision' }).revision, rev, 'revision unchanged');
+});
+
+test('Step 3 restoreSnapshot without confirm rejected; with confirm applies', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  const rev = seedMovements(sandbox, 2);
+
+  for (const confirm of [undefined, '', 'restore', 'YES']) {
+    const payload = movementsPayload(2, rev);
+    if (confirm === undefined) delete payload.confirm; else payload.confirm = confirm;
+    const res = post(sandbox, payload);
+    assert.strictEqual(res.success, false, String(confirm));
+    assert.strictEqual(res.code, 'RESTORE_CONFIRM_REQUIRED', String(confirm));
+  }
+  assert.strictEqual(get(sandbox, { mode: 'revision' }).revision, rev, 'nothing written');
+
+  const payload = movementsPayload(2, rev, { operationId: 'restore-op-1', actorName: 'Simon' });
+  payload.sheets.Movements[1][10] = 'Restored remark';
+  const res = post(sandbox, payload);
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  assert.strictEqual(res.restored, true);
+  assert.strictEqual(res.revision, rev + 1, 'revision bumped once');
+
+  const mov = ss.getSheetByName('Movements').getDataRange().getValues();
+  assert.strictEqual(mov[1][10], 'Restored remark');
+  assert.strictEqual(mov[1][26], 2, 'restored row Version bumped 1 -> 2');
+  assert.strictEqual(mov[1][27], 'Simon', 'UpdatedBy stamped');
+  assert.strictEqual(mov[1][29], 'restore-op-1', 'LastOpId stamped');
+
+  const ops = ss.getSheetByName('SyncOps').getDataRange().getValues();
+  const last = ops[ops.length - 1];
+  assert.strictEqual(last[0], rev + 1, 'SyncOps RevisionAfter');
+  assert.strictEqual(last[5], 'snapshot', 'coarse snapshot entry forces delta resync');
+  assert.match(last[11], /restoreSnapshot/);
+
+  const audit = ss.getSheetByName('Audit Log').getDataRange().getValues();
+  assert.ok(audit.some((r) => r[1] === 'restoreSnapshot' && /admin whole-workbook restore/.test(r[4])),
+    'audit logged');
+
+  // Idempotent replay via operationId (stale baseRevision is fine).
+  const replay = post(sandbox, payload);
+  assert.strictEqual(replay.success, true);
+  assert.strictEqual(replay.duplicate, true);
+  assert.strictEqual(replay.revision, rev + 1);
+  assert.strictEqual(ss.getSheetByName('Movements').getDataRange().getValues()[1][26], 2,
+    'replay does not re-apply / re-bump');
+
+  // batchId works as the idempotency key too.
+  const batchPayload = movementsPayload(2, rev + 1, { batchId: 'restore-batch-1' });
+  const batchRes = post(sandbox, batchPayload);
+  assert.strictEqual(batchRes.success, true, JSON.stringify(batchRes));
+  const batchReplay = post(sandbox, batchPayload);
+  assert.strictEqual(batchReplay.duplicate, true);
+});
+
+test('Step 3 restore: mass-delete guard, stale revision, tombstone semantics', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  const rev = seedMovements(sandbox, 20);
+
+  const blocked = post(sandbox, movementsPayload(5, rev));
+  assert.strictEqual(blocked.code, 'MASS_DELETE_BLOCKED');
+  assert.match(blocked.message, /^Restore blocked/);
+  const allowed = post(sandbox, movementsPayload(5, rev, { allowMassDelete: true }));
+  assert.strictEqual(allowed.success, true);
+
+  const stale = post(sandbox, movementsPayload(5, rev));
+  assert.strictEqual(stale.code, 'REVISION_CONFLICT', 'fresh baseRevision required');
+
+  // Tombstone: delete m0 via delta, then restore a snapshot containing it
+  // (resurrected alive) and omitting m1 (physically removed).
+  const del = applyOps(sandbox, 'batch-del-m0', [
+    { opId: 'd1', entityType: 'movement', entityId: 'm0', kind: 'delete', baseVersion: 2, patch: {} }
+  ], { baseRevision: allowed.revision });
+  assert.strictEqual(del.success, true, JSON.stringify(del));
+  assert.strictEqual(del.applied.length, 1);
+  const rows = [MOV_HEADERS.slice(), movementRow(0), movementRow(2), movementRow(3), movementRow(4)];
+  const res = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'restoreSnapshot', confirm: 'RESTORE',
+    baseRevision: del.revision, sheets: { Movements: rows }
+  });
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  const mov = ss.getSheetByName('Movements').getDataRange().getValues();
+  const ids = mov.slice(1).map((r) => r[0]);
+  assert.deepStrictEqual(ids, ['m0', 'm2', 'm3', 'm4'], 'absent row removed, tombstone row back');
+  assert.strictEqual(mov[1][28], '', 'DeletedAt cleared for restored row');
+});
+
+test('Step 3 kill-switch ALLOW_V2_SAVE re-enables v2 temporarily', () => {
+  const { sandbox, ss, scriptProperties } = createMockGasEnv();
+  const rev = seedMovements(sandbox, 2);
+  const v2 = movementsPayload(2, rev);
+  v2.action = 'syncWorkbook'; delete v2.confirm; v2.schemaVersion = 2;
+  assert.strictEqual(post(sandbox, v2).code, 'V2_SAVE_RETIRED');
+
+  sandbox.enableV2SaveTemporarily();
+  assert.strictEqual(scriptProperties.ALLOW_V2_SAVE, 'true');
+  const res = post(sandbox, v2);
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  assert.strictEqual(res.deprecated, true);
+  assert.strictEqual(res.v2SaveAllowedByKillSwitch, true);
+  assert.strictEqual(res.revision, rev + 1);
+  // Kill-switch v2 keeps old tail behaviour (Version preserved, not bumped).
+  assert.strictEqual(ss.getSheetByName('Movements').getDataRange().getValues()[1][26], 1);
+
+  sandbox.disableV2Save();
+  assert.strictEqual(scriptProperties.ALLOW_V2_SAVE, undefined);
+  const v2b = movementsPayload(2, rev + 1);
+  v2b.action = 'syncWorkbook'; delete v2b.confirm; v2b.schemaVersion = 2;
+  assert.strictEqual(post(sandbox, v2b).code, 'V2_SAVE_RETIRED');
 });
