@@ -153,6 +153,8 @@ ADMIN_PASSWORD  | Simon123   | Admin mode unlock password (front-end only, store
 PAGE_PASSWORD   | 1234       | Page lock overlay password (front-end only, stored for reference)
 ```
 
+**Step 1a note (2026-12-14):** Config is server-owned — the GAS rejects client payloads that write the Config sheet, and canonical GET responses no longer include Config. An additive `ProcessedBatches` sheet (Operation ID, Result Revision, Accepted Event IDs, Created At, Action) is created lazily when a payload first carries an `operationId`, for idempotent retries.
+
 **Front-end notes:**  The front-end does NOT read Config directly.  Passwords are stored in browser localStorage (`sys_page_pwd`, `sys_admin_pwd`, `sys_api_pwd`).  The Config sheet's `APP_PASSWORD` is the **server-side** password checked by `doGet`/`doPost`.  The other rows are documentation/reference only on the GAS side.
 
 ---
