@@ -24,12 +24,10 @@ test('fingerprint covers previously-omitted fields', () => {
     { records: [rec({ actingFlag: true })] },
     { records: [rec({ remarkType: 'acting' })] },
     { records: [rec({ reviewStatus: 'flagged' })] },
-    { records: [rec({ validationStatus: 'warning', validationIssues: 'x' })] },
     { records: [rec({ sourceType: 'pdf-ai' })] },
-    { records: [rec({ noticeStatus: 'superseded', noticeSupersededBy: 'n9' })] },
     { records: [rec({ personId: 'p1', toPostId: 't1', noticeId: 'n1' })] },
     { records: [rec()], colleaguesMeta: { 'Mr CHAN Tai-man': { contactUrl: 'https://x', inferredRank: 'Mr', imageFilename: 'a.jpg' } } },
-    { records: [rec()], postsMeta: { 'SO(B)||Dept B': { rankGroup: 'SO', holder: 'Mr CHAN Tai-man', since: '01.02.2027' } } },
+    { records: [rec()], postsMeta: { 'SO(B)||Dept B': { rankGroup: 'SO', status: 'deleted' } } },
     { records: [rec()], noticesMeta: { '4/2027': { status: 'superseded', supersededBy: 'n9' } } },
     { records: [rec()], adminOverrides: { 0: true } },
     { records: [rec()], actingTagOverrides: { m1: true } }
@@ -49,9 +47,20 @@ test('fingerprint excludes photo bodies (marker only) and is order-stable', () =
     sync.fingerprintSnapshot(snap),
     sync.fingerprintSnapshot({ images: { 'Mr CHAN Tai-man': big }, records: [rec()] })
   );
-  assert.notStrictEqual(
+  // Step 3 content-only fingerprint: photo presence matters, body identity
+  // does not (a local body and the server imghash marker for the same Drive
+  // photo cannot string-match; replaced photos surface as per-op conflicts).
+  assert.strictEqual(
     sync.fingerprintSnapshot(snap),
     sync.fingerprintSnapshot({ records: [rec()], images: { 'Mr CHAN Tai-man': big + 'B' } })
+  );
+  assert.strictEqual(
+    sync.fingerprintSnapshot(snap),
+    sync.fingerprintSnapshot({ records: [rec()], images: { 'Mr CHAN Tai-man': 'imghash:SERVERHASH' } })
+  );
+  assert.notStrictEqual(
+    sync.fingerprintSnapshot(snap),
+    sync.fingerprintSnapshot({ records: [rec()] })
   );
   // Empty metadata values do not change the fingerprint.
   assert.strictEqual(
@@ -101,20 +110,38 @@ test('diff with duplicate cores pairs exact matches first', () => {
   assert.strictEqual(diff.onlyCloud, 0);
 });
 
-test('app.js save path is tab-bound and never auto-overwrites (source assertions)', () => {
+test('app.js save path is tab-bound, delta-only, never auto-overwrites (source)', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   assert.ok(!app.includes('_prepareLocalConflictOverwrite'), 'auto-overwrite helper removed');
-  const doSave = app.slice(app.indexOf('async function doSaveToSheets'), app.indexOf('function setGdriveStatus'));
-  assert.ok(doSave.includes('baseRevision: _tabBaseRevision'), 'payload uses tab-bound revision');
-  assert.ok(!doSave.includes("localStorage.getItem('sys_sync_revision')"), 'save never re-reads shared revision');
-  assert.ok(doSave.includes('operationId: operationId'), 'operationId sent');
-  assert.ok(doSave.includes("result.code === 'MASS_DELETE_BLOCKED'"), 'mass-delete handled');
-  assert.ok(doSave.includes('allowMassDelete: true'), 'mass-delete retry only after confirm');
-  assert.ok(!/REVISION_CONFLICT[\s\S]{0,1200}doSaveToSheets\(true/.test(doSave), 'no conflict auto-retry');
+  assert.ok(!app.includes("action: 'syncWorkbook'"), 'Step 3: frontend never sends v2 save');
+  assert.ok(!app.includes('forceSnapshot'), 'Step 3: no snapshot-save route in Save');
+  const doSave = app.slice(app.indexOf('async function doSaveToSheets'),
+    app.indexOf('// Refresh _lastRemoteMeta'));
+  assert.ok(doSave.includes('_tryDeltaSave'), 'normal save is delta only');
+  assert.ok(!doSave.includes('_buildCanonicalSyncSheets'), 'Save never builds a snapshot payload');
+  const delta = app.slice(app.indexOf('async function _tryDeltaSave'),
+    app.indexOf('// Normal save (Step 3)'));
+  assert.ok(delta.includes("action: 'applyOps'"), 'delta action');
+  assert.ok(delta.includes('baseRevision: _tabBaseRevision'), 'payload uses tab-bound revision');
+  assert.ok(!delta.includes("localStorage.getItem('sys_sync_revision')"), 'save never re-reads shared revision');
+  assert.ok(delta.includes('saveFailureMessage'), 'old-GAS/v2-retired errors are clear, not fallback');
+  assert.ok(!delta.includes('return false'), 'delta save never signals a snapshot fallback');
+  const restore = app.slice(app.indexOf('async function _restoreLocalSnapshotToCloud'),
+    app.indexOf('function setGdriveStatus'));
+  assert.ok(restore.includes("action: 'restoreSnapshot'"), 'restore action');
+  assert.ok(restore.includes("confirm: 'RESTORE'"), 'restore confirm phrase sent');
+  assert.ok(restore.includes('baseRevision: _tabBaseRevision'), 'restore uses tab-bound revision');
+  assert.ok(restore.includes('operationId: operationId'), 'restore operationId sent');
+  assert.ok(restore.includes("result.code === 'MASS_DELETE_BLOCKED'"), 'restore mass-delete handled');
+  assert.ok(restore.includes('allowMassDelete: true'), 'mass-delete retry only after confirm');
+  assert.ok(!/REVISION_CONFLICT[\s\S]{0,1200}_restoreLocalSnapshotToCloud\(\{ allowMassDelete/.test(restore),
+    'no conflict auto-retry as overwrite');
   const resolve = app.slice(app.indexOf('function resolveSyncConflict'), app.indexOf('function _buildCanonicalSyncSheets'));
   assert.ok(resolve.includes('window.confirm'), 'explicit destructive confirm');
+  assert.ok(resolve.includes('restoreConfirmationOk'), 'conflict restore requires type-RESTORE');
   assert.ok(app.includes("new BroadcastChannel('postgld-sync')"), 'cross-tab channel');
-  assert.ok(app.includes('_pendingOperationId(_syncFingerprint())'), 'operationId persisted per attempt');
+  assert.ok(app.includes("_pendingOperationId('restore:' + _syncFingerprint())"),
+    'restore operationId persisted per attempt');
 });
 
 test('canonical seed dedup semantics preserved with Map index', () => {
@@ -454,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'2c-20261214b'"), 'cache-bust 2c');
-  assert.ok(index.includes('login-bootstrap.js?v=2c-20261214b'));
+  assert.ok(bootstrap.includes("'3-20261214'"), 'cache-bust step3');
+  assert.ok(index.includes('login-bootstrap.js?v=3-20261214'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -471,4 +498,110 @@ test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
   assert.strictEqual(feed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].version, 7);
   assert.strictEqual(feed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].imageVersion, 2);
   assert.strictEqual(feed.snapshot.images['Mr CHAN Tai-man'], 'imghash:H2');
+});
+
+// ---- Step 3: false-conflict banner regression + restore planning ----------
+// Screenshot case: cloud #17 (1083 records), local 1083, tab based on #17,
+// yet "changed 1083, metadata 1215". Cause: version tokens + derived/meta
+// fields in fingerprint/diff, with local meta stale/zero (reload, snapshot
+// save, photo migration) vs cloud Version=1 + Drive photo identity.
+test('Step 3 content-only diff: stale local meta vs cloud meta = no conflict', () => {
+  const cloud = {
+    records: [rec({ version: 1, validationStatus: 'error', validationIssues: '["C01"]',
+      noticeStatus: 'valid', noticeSupersededBy: '' })],
+    images: { 'Mr CHAN Tai-man': 'imghash:SERVERHASH' },
+    colleaguesMeta: { 'Mr CHAN Tai-man': { personId: 'p1', version: 3, imageVersion: 2,
+      imageFileId: 'file-1', imageThumbFileId: 'file-2', imageHash: 'SERVERHASH' } },
+    postsMeta: { 'SO(B)||Dept B': { postId: 'post1', version: 1, rankGroup: 'OTHER',
+      status: 'active', holder: 'Mr CHAN Tai-man', since: '01.02.2027' } },
+    noticesMeta: { '4/2027': { noticeId: 'n1', version: 1, status: 'valid' } }
+  };
+  // Local snapshot as built after reload/migration: meta zeroed, photo body
+  // held locally, derived fields absent.
+  const local = {
+    records: [rec({ version: 0 })],
+    images: { 'Mr CHAN Tai-man': 'data:image/jpeg;base64,LOCALBODY' },
+    colleaguesMeta: { 'Mr CHAN Tai-man': { personId: 'p1', version: 0, imageVersion: 0 } },
+    postsMeta: { 'SO(B)||Dept B': { postId: 'post1', version: 0, rankGroup: 'OTHER', status: 'active' } },
+    noticesMeta: { '4/2027': { noticeId: 'n1', version: 0, status: 'valid' } }
+  };
+  const diff = sync.diffSnapshots(local, cloud, cloud);
+  assert.strictEqual(diff.onlyLocal, 0);
+  assert.strictEqual(diff.onlyCloud, 0);
+  assert.strictEqual(diff.changed, 0, 'version/derived tokens are not changes');
+  assert.strictEqual(diff.metadataTotal, 0, 'Drive identity/meta tokens are not metadata diffs');
+  assert.strictEqual(diff.localChangedSinceBase, 0);
+  assert.strictEqual(sync.fingerprintSnapshot(local), sync.fingerprintSnapshot(cloud),
+    'idempotent round-trip: re-check after sync/adopt/migration yields zero diff');
+  assert.match(sync.fingerprintSnapshot(local), /^v3:/);
+  // Versions survive in the stored/base snapshot for buildOps baseVersion.
+  assert.strictEqual(sync.normaliseSnapshot(cloud).records[0].version, 1);
+  assert.strictEqual(sync.normaliseSnapshot(cloud).colleaguesMeta['Mr CHAN Tai-man'].imageVersion, 2);
+
+  // Genuine content edits still diff/conflict.
+  const edited = JSON.parse(JSON.stringify(local));
+  edited.records[0].remark = 'genuine local edit';
+  assert.strictEqual(sync.diffSnapshots(edited, cloud).changed, 1);
+  assert.notStrictEqual(sync.fingerprintSnapshot(edited), sync.fingerprintSnapshot(cloud));
+  const metaEdited = JSON.parse(JSON.stringify(local));
+  metaEdited.colleaguesMeta['Mr CHAN Tai-man'].contactUrl = 'https://example.invalid';
+  assert.strictEqual(sync.diffSnapshots(metaEdited, cloud).metadata.colleaguesMeta, 1);
+  const photoDeleted = JSON.parse(JSON.stringify(local));
+  delete photoDeleted.images['Mr CHAN Tai-man'];
+  assert.strictEqual(sync.diffSnapshots(photoDeleted, cloud).metadata.images, 1,
+    'photo presence still compared');
+});
+
+test('Step 3 restore planning: confirm phrase, diff counts, mass-delete mirror', () => {
+  assert.strictEqual(sync.restoreConfirmationOk('RESTORE'), true);
+  assert.strictEqual(sync.restoreConfirmationOk(' RESTORE '), true);
+  assert.strictEqual(sync.restoreConfirmationOk('restore'), false);
+  assert.strictEqual(sync.restoreConfirmationOk(''), false);
+  assert.strictEqual(sync.restoreConfirmationOk(null), false);
+
+  assert.strictEqual(sync.massDeleteBlocked(20, 5), true);
+  assert.strictEqual(sync.massDeleteBlocked(20, 16), false);
+  assert.strictEqual(sync.massDeleteBlocked(3, 0), true, 'wipe to zero blocked');
+  assert.strictEqual(sync.massDeleteBlocked(0, 0), false);
+
+  const cloudRecords = Array.from({ length: 20 }, (_, i) =>
+    rec({ _movementId: 'm' + i, name: 'Person ' + i }));
+  const plan = sync.planRestore(
+    { records: [rec()] },
+    { records: cloudRecords },
+    { records: cloudRecords });
+  assert.strictEqual(plan.localCounts.Movements, 1);
+  assert.strictEqual(plan.cloudCounts.Movements, 20);
+  assert.strictEqual(plan.requiresMassDelete, true);
+  assert.strictEqual(plan.drops.find((d) => d.sheet === 'Movements').blocked, true);
+  assert.strictEqual(plan.diff.onlyCloud, 19);
+  assert.strictEqual(plan.diff.changed, 1);
+
+  const safePlan = sync.planRestore({ records: cloudRecords }, { records: cloudRecords });
+  assert.strictEqual(safePlan.requiresMassDelete, false);
+  assert.strictEqual(safePlan.diff.changed, 0);
+});
+
+test('Step 3 save failure wording: v2 retired / old GAS / restore confirm', () => {
+  assert.match(sync.saveFailureMessage({ code: 'V2_SAVE_RETIRED' }), /V2_SAVE_RETIRED/);
+  assert.match(sync.saveFailureMessage({ error: '不支援的操作: applyOps' }), /applyOps/);
+  assert.match(sync.saveFailureMessage({ code: 'RESTORE_CONFIRM_REQUIRED' }), /RESTORE/);
+  assert.strictEqual(sync.saveFailureMessage({ code: 'MASS_DELETE_BLOCKED' }), '');
+  assert.strictEqual(sync.saveFailureMessage(null), '');
+});
+
+test('app.js/index Step 3 restore wiring + no-banner gate (source)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const index = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  assert.ok(index.includes('id="restoreSnapshotBtn"'), 'settings restore button');
+  assert.ok(index.includes('restoreSnapshotFromLocal()'), 'restore entry point');
+  assert.ok(index.includes('以本機版本還原雲端（管理員）'), 'conflict panel restore label');
+  assert.ok(app.includes('async function restoreSnapshotFromLocal'), 'restore UI flow');
+  assert.ok(app.includes('planRestore'), 'diff counts shown before restore');
+  assert.ok(app.includes("searchParams.set('mode', 'snapshot')"), 'cloud fetched for diff/fresh revision');
+  assert.ok(app.includes('Number(data.revision) === Number(_tabBaseRevision)'),
+    'equal-revision gate: cloud unmoved = local edits, no banner');
+  assert.ok(app.includes('_refreshRemoteMetaFromSnapshot(newBase)'),
+    'meta refreshed after delta save');
+  assert.ok(app.includes("baseline.indexOf('v3:')"), 'content fingerprint baseline');
 });
