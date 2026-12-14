@@ -253,6 +253,11 @@ function _validationRemarkType(rec) {
 
 function _isActiveValidationRecord(rec) {
   if (!rec || rec.cancelledFlag || rec.supersededFlag) return false;
+  var noticeStatus = String(rec.noticeStatus || '').toLowerCase();
+  if (noticeStatus === 'superseded' || noticeStatus === 'cancelled' || noticeStatus === 'canceled') return false;
+  if (rec.noticeSupersededBy) return false;
+  var movementId = rec._movementId || rec.movementId || '';
+  if (movementId && typeof isMovementSupersededByLink === 'function' && isMovementSupersededByLink(movementId)) return false;
   if (typeof _resolveCanonicalMovement === 'function' && typeof isMovementActiveForOccupancy === 'function') {
     var movement = _resolveCanonicalMovement(rec);
     if (movement && !isMovementActiveForOccupancy(movement)) return false;
@@ -302,6 +307,17 @@ function validateAllRecords(records, options) {
   }
 
   var idx = buildRecordIndex(records);
+  // Cross-record conflict rules consider ACTIVE records only: a superseded/
+  // cancelled movement must not create errors on itself or on the survivor.
+  var activeFlags = records.map(function(r) { return _isActiveValidationRecord(r); });
+  var activeSignatureFirst = {};
+  records.forEach(function(r, ri) {
+    if (!activeFlags[ri]) return;
+    var sig0 = normalizeKey(r.name || '') + '||' + normalizeKey(r.to_post || '') + '||' +
+      normalizeKey(r.to_dept || '') + '||' + valParseDateKey(r.date || '') + '||' +
+      (r.posting_notice || '').trim().toLowerCase();
+    if (activeSignatureFirst[sig0] === undefined) activeSignatureFirst[sig0] = ri;
+  });
   var results = [];
   var summary = { total: records.length, ok: 0, warning: 0, error: 0 };
   var errorsBlocking = 0;
@@ -324,14 +340,14 @@ function validateAllRecords(records, options) {
     var pn  = (rec.posting_notice || '').trim().toLowerCase();
     var sig = nk + '||' + pk + '||' + dk + '||' + dateK + '||' + pn;
 
-    if (idx.bySignature[sig] !== undefined && idx.bySignature[sig] !== i) {
-      issues.push({ ruleId: 'C01', message: 'Duplicate movement: same person, post, date, and PN as record #' + (idx.bySignature[sig] + 1), severity: VALIDATION_SEVERITY.ERROR });
+    if (activeFlags[i] && activeSignatureFirst[sig] !== undefined && activeSignatureFirst[sig] !== i) {
+      issues.push({ ruleId: 'C01', message: 'Duplicate movement: same person, post, date, and PN as record #' + (activeSignatureFirst[sig] + 1), severity: VALIDATION_SEVERITY.ERROR });
     }
 
     // ---- C02: Person same-date conflict -----------------------------------
     var pdKey = nk + '||' + dateK;
-    var sameDayRecs = idx.byPersonDate[pdKey] || [];
-    if (sameDayRecs.length > 1) {
+    var sameDayRecs = (idx.byPersonDate[pdKey] || []).filter(function(ri) { return activeFlags[ri]; });
+    if (activeFlags[i] && sameDayRecs.length > 1) {
       var postsOnDate = {};
       for (var s = 0; s < sameDayRecs.length; s++) {
         var si = sameDayRecs[s];
@@ -351,8 +367,8 @@ function validateAllRecords(records, options) {
 
     // ---- C03: Post multi-holder conflict ----------------------------------
     var postDK = pk + '||' + dk + '||' + dateK;
-    if (pk && dateK) {
-      var postDayRecs = idx.byPostDate[postDK] || [];
+    if (activeFlags[i] && pk && dateK) {
+      var postDayRecs = (idx.byPostDate[postDK] || []).filter(function(ri) { return activeFlags[ri]; });
       if (postDayRecs.length > 1) {
         var holdersOnDate = {};
         for (var p = 0; p < postDayRecs.length; p++) {
@@ -398,7 +414,7 @@ function validateAllRecords(records, options) {
     }
 
     // ---- C04/C05/C06: Supersession chain validation -----------------------
-    if (pn) {
+    if (activeFlags[i] && pn) {
       var pnData = idx.pnSet[pn.replace(/\s+/g, '')] || {};
 
       // Self-superseding check
@@ -439,7 +455,7 @@ function validateAllRecords(records, options) {
     }
 
     // ---- C07: Superseded PN still active (second pass flag) ---------------
-    if (pn && supersededPns[pn.replace(/\s+/g, '')]) {
+    if (activeFlags[i] && pn && supersededPns[pn.replace(/\s+/g, '')]) {
       var isAdminResolved = (typeof isNoticeSupersededByAdmin === 'function') ? !!isNoticeSupersededByAdmin(pn) : false;
       var remarkMentions = /supersede|cancel|withdraw/i.test(rec.remark || '');
       if (remarkMentions) {
@@ -640,5 +656,20 @@ function _isSupersessionResolution(recordIndices, idx, records) {
     }
   }
 
-  return hasAdminLink || hasRemarkLink;
+  // Movement-level links / explicit superseded state also resolve it.
+  var hasMovementLink = false;
+  for (var m = 0; m < recordIndices.length; m++) {
+    var mr = records[recordIndices[m]];
+    if (!mr) continue;
+    if (mr.supersededFlag || mr.noticeSupersededBy ||
+        String(mr.noticeStatus || '').toLowerCase() === 'superseded') hasMovementLink = true;
+    var mid = mr._movementId || mr.movementId || '';
+    if (mid && typeof isMovementSupersededByLink === 'function' && isMovementSupersededByLink(mid)) hasMovementLink = true;
+    if (mid && typeof _movementSupersessionLinks === 'object' && _movementSupersessionLinks) {
+      var link = _movementSupersessionLinks[mid];
+      if (link && (link.supersededByMovementId || link.supersededBy || link.supersedesMovementIds)) hasMovementLink = true;
+    }
+  }
+
+  return hasAdminLink || hasRemarkLink || hasMovementLink;
 }
