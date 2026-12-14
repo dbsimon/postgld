@@ -2269,6 +2269,7 @@ function applyOpsUnderLock_(payload) {
   }
 
   var applied = [], conflicts = [], syncOpRows = [];
+  var realApplied = 0;  // ops that actually write (excludes no-op applies)
   var linksTouched = false;
   var pendingPhotoTrash = [];  // stale Drive fileIds, trashed after row writes
 
@@ -2300,6 +2301,42 @@ function applyOpsUnderLock_(payload) {
         entityId: op.entityId, kind: op.kind, code: 'OP_CONFLICT',
         reason: reason, serverVersion: serverVersion,
         serverEntity: serverEntity });
+    }
+
+    // Idempotent no-op: patch already equals server content (derived
+    // defaults, a retry after a lost response, another client writing the
+    // same values). Apply at the current version instead of conflicting,
+    // even when baseVersion is stale. Photo bodies are excluded: their
+    // equality cannot be judged from the row alone.
+    function patchEqualsServer_() {
+      if (!row || serverDeleted || op.kind !== 'upsert') return false;
+      var p = op.patch || {};
+      var fields = Object.keys(p);
+      if (!fields.length) return false;
+      for (var fi = 0; fi < fields.length; fi++) {
+        var field = fields[fi];
+        if (field === 'imageData' || field === 'imageThumbData') return false;
+        if (idx[field] === undefined) return false;
+        var serverVal = row[idx[field]];
+        var patchVal = p[field];
+        if (serverVal instanceof Date) {
+          serverVal = Utilities.formatDate(serverVal,
+            Session.getScriptTimeZone(), 'dd.MM.yyyy');
+        }
+        var sv = serverVal === null || serverVal === undefined ? '' : String(serverVal);
+        var pv = patchVal === null || patchVal === undefined ? '' : String(patchVal);
+        // Movement dates travel as YYYY-MM-DD, cells store dd.MM.yyyy.
+        var dm = pv.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (dm) pv = dm[3] + '.' + dm[2] + '.' + dm[1];
+        if (sv !== pv) return false;
+      }
+      return true;
+    }
+    if (patchEqualsServer_() ||
+        (row && serverDeleted && op.kind === 'delete')) {
+      applied.push({ opId: op.opId, entityType: op.entityType,
+        entityId: op.entityId, newVersion: serverVersion, noop: true });
+      return;
     }
 
     if (!row && baseVersion !== 0) { conflict('unknown-entity'); return; }
@@ -2403,6 +2440,7 @@ function applyOpsUnderLock_(payload) {
       entityId: op.entityId, newVersion: newVersion };
     if (imageStored) appliedEntry.imageStored = imageStored;
     applied.push(appliedEntry);
+    realApplied++;
     var feedPatch = {};
     Object.keys(patch).forEach(function(field) {
       if (field === 'imageData' || field === 'imageThumbData') return;  // no bodies in feed
@@ -2421,7 +2459,7 @@ function applyOpsUnderLock_(payload) {
 
   var newRevision = currentRevision;
   var acceptedEventIds = [];
-  if (applied.length) {
+  if (realApplied) {
     newRevision = currentRevision + 1;
     // Write dirty rows only (one setValues per contiguous dirty row;
     // appended rows are contiguous at the tail in practice).
@@ -2486,7 +2524,7 @@ function applyOpsUnderLock_(payload) {
   var result = {
     success: true, schemaVersion: SERVER_SCHEMA_VERSION, batchId: batchId,
     revision: newRevision, applied: applied, conflicts: conflicts,
-    acceptedEventIds: acceptedEventIds, readablesDirty: applied.length > 0
+    acceptedEventIds: acceptedEventIds, readablesDirty: realApplied > 0
   };
   recordProcessedBatch_(batchId, result);
   return jsonResp(result);
