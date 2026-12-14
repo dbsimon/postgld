@@ -109,7 +109,8 @@ function _localSyncSnapshot() {
             fromDeptId: (m && m.fromDeptId) || rm.fromDeptId || '',
             toPostId: (m && m.toPostId) || rm.toPostId || '',
             toDeptId: (m && m.toDeptId) || rm.toDeptId || '',
-            noticeId: (m && m.noticeId) || rm.noticeId || ''
+            noticeId: (m && m.noticeId) || rm.noticeId || '',
+            version: rm.version || 0
         };
     });
     var colleaguesMeta = {};
@@ -121,7 +122,8 @@ function _localSyncSnapshot() {
                 personId: rm2.personId || id,
                 contactUrl: rm2.contactUrl || person.contactUrl || '',
                 inferredRank: rm2.inferredRank || person.inferredRank || '',
-                imageFilename: rm2.imageFilename || ''
+                imageFilename: rm2.imageFilename || '',
+                version: rm2.version || 0, imageVersion: rm2.imageVersion || 0
             };
         });
     }
@@ -153,7 +155,8 @@ function _localSyncSnapshot() {
             rankGroup: rm3.rankGroup || postTitleRank[title] || '',
             status: postOverrides[key] === 'deleted' ? 'deleted' : (rm3.status || 'active'),
             holder: holder ? (holder.name || '') : (rm3.holder || ''),
-            since: entry.heldSince || rm3.since || ''
+            since: entry.heldSince || rm3.since || '',
+            version: rm3.version || 0
         };
     });
     var noticesMeta = {};
@@ -166,7 +169,8 @@ function _localSyncSnapshot() {
                 status: rm4.status || n.status || '',
                 supersededBy: rm4.supersededBy || n.supersededByNoticeId || '',
                 reviewStatus: rm4.reviewStatus || n.reviewStatus || '',
-                sourceFile: rm4.sourceFile || n.sourceFile || ''
+                sourceFile: rm4.sourceFile || n.sourceFile || '',
+                version: rm4.version || 0
             };
         });
     }
@@ -596,14 +600,22 @@ function _getMemoHistoryRows() {
     return _memoHistory.result;
 }
 
-// Index-based validation lookup (O(1) instead of O(n))
-var _validationByIndex = {};
+// Identity-keyed validation lookup. Results are aligned to the records
+// array they were computed from; after a sync-apply replaces `records`
+// (same length, new order/objects) an index lookup would show another
+// record's issues until idle revalidation runs. Key by movementId /
+// stable record key / object identity, and revalidate when stale.
+var _validationLookup = null;
+var _validatedRecords = null;
 function _buildValidationIndex() {
-    _validationByIndex = {};
-    if (_validationCache && _validationCache.results) {
-        for (var i = 0; i < _validationCache.results.length; i++) {
-            _validationByIndex[i] = _validationCache.results[i];
-        }
+    _validationLookup = (_validationCache && typeof buildValidationLookup === 'function')
+        ? buildValidationLookup(_validatedRecords || records, _validationCache.results)
+        : null;
+}
+function _ensureFreshValidation() {
+    if (!_validationCache || _validatedDataVersion !== _dataVersion) {
+        revalidateAll();
+        _buildValidationIndex();
     }
 }
 
@@ -688,6 +700,7 @@ function revalidateAll(force) {
         return _validationCache;
     }
     _validationCache = validateAllRecords(records, { adminOverride: _adminOverrides });
+    _validatedRecords = records.slice();
     _validatedDataVersion = _dataVersion;
     _validatedOverridesKey = overridesKey;
     _buildValidationIndex();
@@ -707,20 +720,22 @@ function runBackgroundValidation() {
 }
 
 function getValidationForRecord(rec) {
-    if (!_validationCache) { revalidateAll(); _buildValidationIndex(); }
-    if (!_validationCache) return { severity: 'ok', issues: [], overridden: false };
-    var idx = records.indexOf(rec);
-    if (idx < 0) return { severity: 'ok', issues: [], overridden: false };
-    if (_validationByIndex[idx] !== undefined) return _validationByIndex[idx];
-    var result = _validationCache.results[idx];
-    return result || { severity: 'ok', issues: [], overridden: false };
+    _ensureFreshValidation();
+    if (!_validationCache || !rec) return { severity: 'ok', issues: [], overridden: false };
+    if (typeof lookupValidation === 'function' && _validationLookup) {
+        return lookupValidation(_validationLookup, rec);
+    }
+    return { severity: 'ok', issues: [], overridden: false };
 }
 
 function getValidationForRecordByIndex(idx) {
-    if (!_validationCache) { revalidateAll(); _buildValidationIndex(); }
-    if (!_validationCache || idx < 0) return { severity: 'ok', issues: [], overridden: false };
-    if (_validationByIndex[idx] !== undefined) return _validationByIndex[idx];
-    return { severity: 'ok', issues: [], overridden: false };
+    _ensureFreshValidation();
+    if (!_validationCache || idx < 0 || idx >= records.length) {
+        return { severity: 'ok', issues: [], overridden: false };
+    }
+    // Resolve through the record object itself, never the raw index into
+    // a possibly stale results array.
+    return getValidationForRecord(records[idx]);
 }
 
 function renderValidationBadge(severity, overridden) {
@@ -1094,7 +1109,7 @@ function convertGdriveLink(rawLink) {
     return null;
 }
 
-async function fetchAppsScript(url) {
+async function fetchAppsScript(url, opts) {
     var fetchUrl;
     try {
         fetchUrl = new URL(url);
@@ -1135,8 +1150,8 @@ async function fetchAppsScript(url) {
         throw new Error('回應格式錯誤 (非 JSON): ' + rawText.substring(0, 60));
     }
 
-    if (json && json.success === false) {
-        throw new Error(json.error || '密碼錯誤');
+    if (json && json.success === false && !(opts && opts.allowErrorJson)) {
+        throw new Error(json.message || json.error || '密碼錯誤');
     }
 
     if (!json || typeof json !== 'object' || Array.isArray(json)) {
@@ -1180,11 +1195,14 @@ function _hasLocalSyncChanges(precomputedLocalFp) {
     return baseline !== (precomputedLocalFp || _syncFingerprint());
 }
 
-function _rememberSyncBaseline(revision, snapshot) {
+function _rememberSyncBaseline(revision, snapshot, fingerprintSnapshot) {
     if (revision !== undefined && revision !== null && !isNaN(Number(revision))) {
         _setTabBaseRevision(revision);
     }
-    try { localStorage.setItem('sys_sync_fingerprint', _syncFingerprint()); } catch (e) {}
+    try {
+        localStorage.setItem('sys_sync_fingerprint', fingerprintSnapshot && typeof PostgldSync !== 'undefined'
+            ? PostgldSync.fingerprintSnapshot(fingerprintSnapshot) : _syncFingerprint());
+    } catch (e) {}
     _storeBaseSnapshot(snapshot || _localSyncSnapshot(), _tabBaseRevision);
 }
 
@@ -1261,7 +1279,7 @@ function resolveSyncConflict(choice) {
         _clearSyncConflict();
         _clearPendingOperation();
         setGdriveStatus('按你的確認，正以本機完整快照覆蓋雲端。', 'text-amber-600');
-        saveAllToSheets(true);
+        doSaveToSheets(true, { forceSnapshot: true });
     }
 }
 
@@ -1354,6 +1372,403 @@ async function saveAllToSheets(manualSave) {
     await doSaveToSheets(!!manualSave, {});
 }
 
+// ---- delta sync (Step 2b) ---------------------------------------------------
+// Save = diff(base, local) -> ops -> POST action=applyOps (partial apply,
+// per-item conflicts). Falls back to the v2 snapshot save when there is no
+// usable base, the diff has unsupported parts, or the deployed GAS does not
+// know applyOps yet. The status line always says which path was used.
+var _pendingOpConflicts = [];
+var _lastSavePath = '';
+
+function _actorIdentity() {
+    var actorId = '';
+    try {
+        actorId = localStorage.getItem('sys_actor_id') || '';
+        if (!actorId) {
+            actorId = _newOperationId();
+            localStorage.setItem('sys_actor_id', actorId);
+        }
+    } catch (e) { actorId = _tabId; }
+    var actorName = '';
+    try { actorName = localStorage.getItem('sys_actor_name') || ''; } catch (e) {}
+    return { actorId: actorId, actorName: actorName };
+}
+
+function _unsyncedAuditEvents() {
+    var out = [];
+    if (typeof _auditLog !== 'undefined') {
+        for (var i = 0; i < _auditLog.length && out.length < 200; i++) {
+            var ae = _auditLog[i];
+            if (ae && !ae._synced) out.push({ id: ae.id, eventId: ae.id, timestamp: ae.timestamp, action: ae.action, entityType: ae.entityType, entityId: ae.entityId, entityName: ae.entityName, summary: ae.summary, details: { changeReason: ae.changeReason, fieldsChanged: ae.fieldsChanged, before: ae.before, after: ae.after }, performedBy: ae.performedBy, changeReason: ae.changeReason, recordId: ae.entityId });
+        }
+    }
+    return out;
+}
+
+function _markAuditAccepted(accepted) {
+    if (typeof _auditLog === 'undefined' || !accepted || !accepted.length) return;
+    var set = new Set(accepted.map(String));
+    _auditLog.forEach(function(ae) { if (ae && set.has(String(ae.id))) ae._synced = true; });
+    if (typeof _persistAuditLog === 'function') _persistAuditLog();
+}
+
+function _setEntityVersionInSnapshot(snapshot, op, newVersion) {
+    if (!snapshot) return;
+    if (op.entityType === 'movement') {
+        snapshot.records.forEach(function(r) { if (r.id === op.entityId) r.version = newVersion; });
+    } else if (op.entityType === 'person') {
+        Object.keys(snapshot.colleaguesMeta || {}).forEach(function(name) {
+            if (String(snapshot.colleaguesMeta[name].personId) === op.entityId) {
+                snapshot.colleaguesMeta[name].version = newVersion;
+                if (op.patch && op.patch.imageData !== undefined) {
+                    snapshot.colleaguesMeta[name].imageVersion =
+                        (snapshot.colleaguesMeta[name].imageVersion || 0) + 1;
+                }
+            }
+        });
+    } else if (op.entityType === 'post') {
+        Object.keys(snapshot.postsMeta || {}).forEach(function(key) {
+            if (String(snapshot.postsMeta[key].postId) === op.entityId) {
+                snapshot.postsMeta[key].version = newVersion;
+            }
+        });
+    } else if (op.entityType === 'notice') {
+        Object.keys(snapshot.noticesMeta || {}).forEach(function(pn) {
+            if (String(snapshot.noticesMeta[pn].noticeId) === op.entityId) {
+                snapshot.noticesMeta[pn].version = newVersion;
+            }
+        });
+    }
+}
+
+// Apply a normalised snapshot back to local UI state. Photo bodies are
+// preserved from current personImages unless the snapshot carries a body
+// (markers never overwrite bodies — snapshot mode has no photo bodies).
+function _applySnapshotToLocal(snapshot) {
+    var snap = PostgldSync.normaliseSnapshot(snapshot);
+    var metaById = {};
+    snap.records.forEach(function(r) { if (r.id) metaById[r.id] = r; });
+    _lastRemoteMeta = {
+        recordsById: metaById,
+        colleaguesMeta: snap.colleaguesMeta || {},
+        postsMeta: snap.postsMeta || {},
+        noticesMeta: snap.noticesMeta || {}
+    };
+    records = normaliseLocalRecordDates(snap.records.map(function(r) {
+        return {
+            name: r.name, from_post: r.from_post, from_dept: r.from_dept,
+            to_post: r.to_post, to_dept: r.to_dept,
+            date: r.date, dateISO: r.date,
+            remark: r.remark, posting_notice: r.posting_notice,
+            _movementId: r.id, supersededFlag: r.supersededFlag,
+            cancelledFlag: r.cancelledFlag, actingFlag: r.actingFlag,
+            remarkType: r.remarkType, reviewStatus: r.reviewStatus,
+            validationStatus: r.validationStatus,
+            validationIssues: r.validationIssues, sourceType: r.sourceType,
+            noticeStatus: r.noticeStatus, noticeSupersededBy: r.noticeSupersededBy,
+            personId: r.personId, fromPostId: r.fromPostId, fromDeptId: r.fromDeptId,
+            toPostId: r.toPostId, toDeptId: r.toDeptId, noticeId: r.noticeId,
+            version: r.version
+        };
+    }));
+    personNicknames = snap.nicknames || {};
+    personNotes = snap.notes || {};
+    var mergedImages = {};
+    Object.keys(personImages || {}).forEach(function(name) { mergedImages[name] = personImages[name]; });
+    Object.keys(snap.images || {}).forEach(function(name) {
+        var v = snap.images[name];
+        if (v && !/^img:\d+:[0-9a-z]+$/.test(v)) mergedImages[name] = v;
+    });
+    // Drop images for persons no longer present in meta/nicknames/notes.
+    var knownNames = {};
+    [snap.colleaguesMeta, snap.nicknames, snap.notes].forEach(function(map) {
+        Object.keys(map || {}).forEach(function(name) { knownNames[name] = 1; });
+    });
+    Object.keys(mergedImages).forEach(function(name) {
+        if (!knownNames[name] && !(snap.images || {})[name]) delete mergedImages[name];
+    });
+    personImages = mergedImages;
+    roleNotes = snap.roleNotes || {};
+    postOverrides = snap.overrides || {};
+    if (typeof _supersessionLinks !== 'undefined') _supersessionLinks = snap.supersessionLinks || {};
+    if (typeof _movementSupersessionLinks !== 'undefined') _movementSupersessionLinks = snap.movementSupersessionLinks || {};
+    if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
+    if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
+    try {
+        localStorage.setItem('sys_posting_records_pro', JSON.stringify(records));
+        localStorage.setItem('sys_person_nicknames_pro', JSON.stringify(personNicknames));
+        localStorage.setItem('sys_person_notes_pro', JSON.stringify(personNotes));
+        localStorage.setItem('sys_person_images_pro', JSON.stringify(personImages));
+        localStorage.setItem('sys_role_notes_pro', JSON.stringify(roleNotes));
+        localStorage.setItem('sys_post_overrides', JSON.stringify(postOverrides));
+        localStorage.setItem('sys_supersession_links_pro', JSON.stringify(_supersessionLinks || {}));
+        localStorage.setItem('sys_movement_supersession_links_pro', JSON.stringify(_movementSupersessionLinks || {}));
+    } catch (e) {}
+    _markAllDirty();
+    _invalidateAllCaches();
+    return records.length;
+}
+
+function _escapeHtmlText(v) {
+    return String(v === undefined || v === null ? '' : v)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function _renderOpConflicts() {
+    var panel = document.getElementById('opConflictPanel');
+    var list = document.getElementById('opConflictList');
+    if (!panel || !list) return;
+    if (!_pendingOpConflicts.length) { panel.classList.add('hidden'); list.innerHTML = ''; return; }
+    panel.classList.remove('hidden');
+    list.innerHTML = _pendingOpConflicts.map(function(entry, i) {
+        var op = entry.op, conflict = entry.conflict;
+        var server = conflict.serverEntity || {};
+        var fields = {};
+        Object.keys(op.baseValues || {}).forEach(function(f) { fields[f] = 1; });
+        Object.keys(op.localValues || {}).forEach(function(f) { fields[f] = 1; });
+        var rows = Object.keys(fields).map(function(f) {
+            var cloudVal = f === 'imageData'
+                ? (server.ImageHash ? '(photo)' : '')
+                : (server[f] !== undefined ? server[f] : '');
+            return '<tr><td>' + _escapeHtmlText(f) + '</td><td>' +
+                _escapeHtmlText((op.baseValues || {})[f]) + '</td><td>' +
+                _escapeHtmlText((op.localValues || {})[f]) + '</td><td>' +
+                _escapeHtmlText(cloudVal) + '</td></tr>';
+        }).join('');
+        var who = server.updatedBy ? '（雲端由 ' + _escapeHtmlText(server.updatedBy) +
+            (server['Updated At'] ? ' 於 ' + _escapeHtmlText(server['Updated At']) : '') + ' 修改）' : '';
+        var deletedNote = server.deletedAt ? ' 雲端已刪除此紀錄。' : '';
+        return '<div class="op-conflict-item"><strong>' + _escapeHtmlText(op.entityType) +
+            '：' + _escapeHtmlText(op.label || op.entityId) + '</strong>' + who + deletedNote +
+            '<table class="op-conflict-table"><thead><tr><th>欄位</th><th>原本</th><th>本機</th><th>雲端</th></tr></thead><tbody>' +
+            rows + '</tbody></table>' +
+            '<div class="sync-conflict-actions">' +
+            '<button type="button" class="conflict-cloud-btn" onclick="resolveOpConflict(' + i + ',\'cloud\')">採用雲端</button>' +
+            '<button type="button" class="conflict-local-btn" onclick="resolveOpConflict(' + i + ',\'local\')">保留本機</button>' +
+            '</div></div>';
+    }).join('');
+}
+
+// Build a snapshot containing only the cloud version of a conflicted entity.
+function _cloudSnapshotForConflict(entry) {
+    var op = entry.op, server = entry.conflict.serverEntity;
+    var snap = PostgldSync.normaliseSnapshot({});
+    if (!server || server.deletedAt) return snap;
+    if (op.entityType === 'movement') {
+        snap.records.push(PostgldSync.normaliseRecord({
+            _movementId: op.entityId, name: server.Name, from_post: server['From Post'],
+            from_dept: server['From Dept'], to_post: server['To Post'],
+            to_dept: server['To Dept'], date: server['Effective Date'],
+            remark: server['Raw Remark'], posting_notice: server['PN No.'],
+            remarkType: server['Remark Type'], reviewStatus: server['Review Status'],
+            validationStatus: server['Validation Status'],
+            validationIssues: server['Validation Issues'],
+            sourceType: server['Source Type'], personId: server['Person ID'],
+            fromPostId: server['From Post ID'], fromDeptId: server['From Dept ID'],
+            toPostId: server['To Post ID'], toDeptId: server['To Dept ID'],
+            noticeId: server['Notice ID'],
+            supersededFlag: server.Superseded, cancelledFlag: server.Cancelled,
+            actingFlag: server['Acting Flag'], version: entry.conflict.serverVersion
+        }));
+    } else if (op.entityType === 'person') {
+        var name = server.Name || op.label;
+        snap.nicknames[name] = server.Nickname || '';
+        snap.notes[name] = server.Notes || '';
+        snap.colleaguesMeta[name] = {
+            personId: op.entityId, contactUrl: server['Contact URL'] || '',
+            inferredRank: server['Inferred Rank'] || '',
+            imageFilename: server['Image Filename'] || '',
+            version: entry.conflict.serverVersion,
+            imageVersion: parseInt(server.ImageVersion, 10) || 0
+        };
+        // Photo marker from base/local is kept by _applySnapshotToLocal
+        // body preservation; a changed cloud photo needs a full sync.
+        if ((_baseSnapshot && _baseSnapshot.images || {})[name]) {
+            snap.images[name] = _baseSnapshot.images[name];
+        }
+    } else if (op.entityType === 'post') {
+        var key = (server['Post Title'] || '') + '||' + (server.Department || '');
+        snap.roleNotes[key] = server['Role Note'] || '';
+        if (server.Status === 'deleted') snap.overrides[key] = 'deleted';
+        snap.postsMeta[key] = {
+            postId: op.entityId, rankGroup: server['Rank Group'] || '',
+            status: server.Status || 'active', holder: server['Current Holder'] || '',
+            since: server['Current Since'] || '', version: entry.conflict.serverVersion
+        };
+    } else if (op.entityType === 'notice') {
+        var pn = server['PN No.'] || String(op.label || '').replace(/^PN /, '');
+        snap.noticesMeta[pn] = {
+            noticeId: op.entityId, status: server.Status || '',
+            supersededBy: server['Superseded By'] || '',
+            reviewStatus: server['Review Status'] || '',
+            sourceFile: server['Source File'] || '',
+            version: entry.conflict.serverVersion
+        };
+    } else if (op.entityType === 'link') {
+        var parts = String(op.entityId).split('|');
+        if (parts[0] === 'notice') snap.supersessionLinks[parts[1]] = { supersededByNoticeId: parts[2] };
+        else snap.movementSupersessionLinks[parts[1]] = { supersededByMovementId: parts[2] };
+    }
+    return PostgldSync.normaliseSnapshot(snap);
+}
+
+async function resolveOpConflict(index, choice) {
+    var entry = _pendingOpConflicts[index];
+    if (!entry) return;
+    var op = entry.op;
+    if (choice === 'cloud') {
+        var cloudSnap = _cloudSnapshotForConflict(entry);
+        var mergedLocal = PostgldSync.snapshotWithEntityFrom(_localSyncSnapshot(), cloudSnap, op);
+        var mergedBase = PostgldSync.snapshotWithEntityFrom(_baseSnapshot || {}, cloudSnap, op);
+        _applySnapshotToLocal(mergedLocal);
+        _pendingOpConflicts.splice(index, 1);
+        _rememberSyncBaseline(_tabBaseRevision, mergedBase, mergedBase);
+        _renderOpConflicts();
+        if (!_pendingOpConflicts.length) setSyncStatus('synced', records.length);
+        showToast('已採用雲端版本：' + (op.label || op.entityId), 'success', 5000);
+        return;
+    }
+    // Keep local: rebase the op onto the server version and resend alone.
+    var url = document.getElementById('gdriveLink') ? document.getElementById('gdriveLink').value.trim() : '';
+    if (!url) { showToast('請先設定 Apps Script 連結。', 'warning'); return; }
+    var rebased = JSON.parse(JSON.stringify(op));
+    rebased.baseVersion = entry.conflict.serverVersion;
+    rebased.opId = _newOperationId();
+    delete rebased.label; delete rebased.baseValues; delete rebased.localValues;
+    var actor = _actorIdentity();
+    try {
+        var resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' },
+            body: JSON.stringify({ pwd: localStorage.getItem('sys_api_pwd') || '',
+                schemaVersion: 3, action: 'applyOps', batchId: _newOperationId(),
+                actorId: actor.actorId, actorName: actor.actorName,
+                baseRevision: _tabBaseRevision, ops: [rebased], auditEvents: [] }),
+            redirect: 'follow', signal: AbortSignal.timeout(120000) });
+        var result = await resp.json().catch(function() { return {}; });
+        if (!result.success || (result.conflicts && result.conflicts.length)) {
+            showToast('保留本機失敗：雲端版本又再改變，請重新同步後再選。', 'error', 7000);
+            return;
+        }
+        var newBase = PostgldSync.snapshotWithEntityFrom(_baseSnapshot || {}, _localSyncSnapshot(), op);
+        var appliedOp = (result.applied || [])[0];
+        if (appliedOp) _setEntityVersionInSnapshot(newBase, op, appliedOp.newVersion);
+        _pendingOpConflicts.splice(index, 1);
+        _rememberSyncBaseline(result.revision, newBase, newBase);
+        _broadcastSaved(_tabBaseRevision);
+        _renderOpConflicts();
+        if (!_pendingOpConflicts.length) setSyncStatus('synced', records.length);
+        showToast('已保留本機版本：' + (op.label || op.entityId), 'success', 5000);
+    } catch (e) {
+        showToast('保留本機失敗：' + e.message, 'error', 7000);
+    }
+}
+
+// Returns true when the delta path handled the save (success or conflict
+// panel shown), false to fall back to the v2 snapshot save.
+async function _tryDeltaSave(url, manualSave, options) {
+    if (typeof PostgldSync === 'undefined' || !_baseSnapshot) return false;
+    if (_baseSnapshotRevision === null || Number(_baseSnapshotRevision) !== Number(_tabBaseRevision)) return false;
+    if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
+    var localSnap = _localSyncSnapshot();
+    var built = PostgldSync.buildOps(_baseSnapshot, localSnap, {
+        imageBodies: personImages,
+        idGen: function() { return _newOperationId(); }
+    });
+    if (built.unsupported.length) {
+        addLog('Delta save fallback (unsupported diff: ' + built.unsupported.join('; ') + ')', 'info');
+        return false;
+    }
+    var auditEvents = _unsyncedAuditEvents();
+    if (!built.ops.length && !auditEvents.length) {
+        _lastSavePath = 'delta (no changes)';
+        _rememberSyncBaseline(_tabBaseRevision, localSnap, localSnap);
+        setSyncStatus('synced', records.length);
+        setGdriveStatus('✓ 已同步至版本 #' + _tabBaseRevision + '（delta：無改動，未上載）', 'text-emerald-600');
+        return true;
+    }
+    var wireOps = built.ops.map(function(op) {
+        var copy = JSON.parse(JSON.stringify(op));
+        delete copy.label; delete copy.baseValues; delete copy.localValues;
+        copy.clientTs = new Date().toISOString();
+        return copy;
+    });
+    var opsFingerprint = 'ops:' + PostgldSync.hashText(JSON.stringify(wireOps.map(function(o) {
+        var c = Object.assign({}, o); delete c.opId; delete c.clientTs;
+        if (c.patch && c.patch.imageData) c.patch = Object.assign({}, c.patch, { imageData: PostgldSync.imageMarker(c.patch.imageData) });
+        return c;
+    })));
+    var batchId = _pendingOperationId(opsFingerprint);
+    var actor = _actorIdentity();
+    var payloadObj = {
+        pwd: localStorage.getItem('sys_api_pwd') || '', schemaVersion: 3,
+        action: 'applyOps', batchId: batchId,
+        actorId: actor.actorId, actorName: actor.actorName,
+        baseRevision: _tabBaseRevision, ops: wireOps, auditEvents: auditEvents
+    };
+    if (options && options.allowMassDelete) payloadObj.allowMassDelete = true;
+    var resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify(payloadObj), redirect: 'follow',
+        signal: AbortSignal.timeout(120000) });
+    var result = await resp.json().catch(function() { return {}; });
+    if (result.success === false) {
+        var msg = String(result.message || result.error || '');
+        if (/不支援的操作|unknown action/i.test(msg)) {
+            // Old GAS deployment without applyOps: v2 snapshot fallback.
+            _clearPendingOperation();
+            addLog('Delta save fallback (GAS does not support applyOps yet)', 'info');
+            return false;
+        }
+        if (result.code === 'MASS_DELETE_BLOCKED') {
+            _clearPendingOperation();
+            setSyncStatus('draft', undefined, msg);
+            if (window.confirm('儲存被攔截：' + (result.sheet || '工作表') + ' 將由 ' +
+                    result.existingRows + ' 行跌至 ' + result.incomingRows +
+                    ' 行。\n\n確定這次大量刪除是有意的，並繼續儲存嗎？')) {
+                return _tryDeltaSave(url, manualSave, { allowMassDelete: true });
+            }
+            setGdriveStatus('已取消儲存；雲端及本機資料均未被更改。', 'text-amber-600');
+            return true;
+        }
+        throw new Error(msg || '未知錯誤');
+    }
+    _clearPendingOperation();
+    _markAuditAccepted(result.acceptedEventIds || []);
+    _lastSavePath = 'delta';
+    var appliedByOpId = {};
+    (result.applied || []).forEach(function(a) { appliedByOpId[a.opId] = a; });
+    var conflictByOpId = {};
+    (result.conflicts || []).forEach(function(c) { conflictByOpId[c.opId] = c; });
+    // Fold applied ops into base; conflicting entities stay at base values.
+    var newBase = PostgldSync.normaliseSnapshot(localSnap);
+    built.ops.forEach(function(op) {
+        if (conflictByOpId[op.opId]) {
+            newBase = PostgldSync.snapshotWithEntityFrom(newBase, _baseSnapshot, op);
+        } else if (appliedByOpId[op.opId]) {
+            _setEntityVersionInSnapshot(newBase, op, appliedByOpId[op.opId].newVersion);
+        }
+    });
+    _pendingOpConflicts = built.ops
+        .filter(function(op) { return conflictByOpId[op.opId]; })
+        .map(function(op) { return { op: op, conflict: conflictByOpId[op.opId] }; });
+    _rememberSyncBaseline(result.revision, newBase, newBase);
+    _broadcastSaved(_tabBaseRevision);
+    _renderOpConflicts();
+    var appliedCount = (result.applied || []).length;
+    if (_pendingOpConflicts.length) {
+        setSyncStatus('stale', undefined, _pendingOpConflicts.length + ' 項衝突待處理');
+        setGdriveStatus('△ delta 儲存：' + appliedCount + ' 項已上載，' +
+            _pendingOpConflicts.length + ' 項衝突請逐項選擇（雲端版本 #' + result.revision + '）。', 'text-amber-600');
+        showToast('部分改動與雲端衝突，請在衝突清單逐項選擇。', 'warning', 8000);
+    } else {
+        setSyncStatus('synced', records.length);
+        setGdriveStatus('✓ 已同步至版本 #' + result.revision + '（delta：' + appliedCount +
+            ' 項改動' + (result.duplicate ? '，重送已確認未重複寫入' : '') + '）', 'text-emerald-600');
+    }
+    addLog('Delta save: ' + appliedCount + ' ops applied, ' +
+        _pendingOpConflicts.length + ' conflicts, revision #' + result.revision, 'info');
+    return true;
+}
+
 async function doSaveToSheets(manualSave, options) {
     options = options || {};
     records = normaliseLocalRecordDates(records);
@@ -1367,6 +1782,24 @@ async function doSaveToSheets(manualSave, options) {
     if (btn) { btn.textContent = '⏳ 儲存中…'; btn.disabled = true; }
     await new Promise(function(resolve) { setTimeout(resolve, 0); });
     try {
+        if (!options.forceSnapshot) {
+            var deltaHandled = false;
+            try {
+                deltaHandled = await _tryDeltaSave(url, manualSave, options);
+            } catch (deltaErr) {
+                // Network/unknown delta failure: keep pending batchId for a
+                // deduped retry; do not silently fall back to a full
+                // overwrite that could mask a half-applied batch.
+                throw deltaErr;
+            }
+            if (deltaHandled) {
+                if (btn) { btn.textContent = _pendingOpConflicts.length ? '△ 部分衝突' : '✓ 已儲存'; btn.disabled = false; }
+                setTimeout(() => { if (btn) btn.textContent = '☁️ 儲存至 Sheets'; }, 3000);
+                return;
+            }
+            _lastSavePath = 'snapshot (v2 fallback)';
+            setGdriveStatus('⟳ 以完整快照儲存（v2 fallback）…', 'text-blue-500');
+        }
         if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
         const sheets = _buildCanonicalSyncSheets();
         const unsyncedAudit = [];
@@ -1444,7 +1877,7 @@ async function doSaveToSheets(manualSave, options) {
         setTimeout(() => { if (btn) btn.textContent = '☁️ 儲存至 Sheets'; }, 3000);
         addLog(`已儲存 ${records.length} 筆記錄至 Google Sheets（版本 #${syncState.revision}）`, 'info');
         setSyncStatus('synced', records.length);
-        setGdriveStatus('✓ 已同步至版本 #' + syncState.revision + (result.duplicate ? '（重送已確認，未重複寫入）' : ''), 'text-emerald-600');
+        setGdriveStatus('✓ 已同步至版本 #' + syncState.revision + '（完整快照 v2）' + (result.duplicate ? '（重送已確認，未重複寫入）' : ''), 'text-emerald-600');
     } catch(e) {
         // Keep the pending operationId: if the request reached the server but
         // the response was lost, a retry with the same ID is deduped by GAS.
@@ -1496,7 +1929,7 @@ function readRemoteData(json) {
     if (noticesSheet && noticesSheet.length > 1) {
         var nh = noticesSheet[0].map(String);
         var ni = { id:_remoteColumn(nh,['Notice ID']), pn:_remoteColumn(nh,['PN No.']), status:_remoteColumn(nh,['Status']),
-            review:_remoteColumn(nh,['Review Status']), source:_remoteColumn(nh,['Source File']), supersededBy:_remoteColumn(nh,['Superseded By']) };
+            review:_remoteColumn(nh,['Review Status']), source:_remoteColumn(nh,['Source File']), supersededBy:_remoteColumn(nh,['Superseded By']), version:_remoteColumn(nh,['Version']) };
         for (var nr=1; nr<noticesSheet.length; nr++) {
             var nrow=noticesSheet[nr]; if(!Array.isArray(nrow)) continue;
             var npn=String(_remoteValue(nrow,ni.pn)||'').trim(); if(!npn) continue;
@@ -1504,7 +1937,7 @@ function readRemoteData(json) {
             if (nstatus === 'active') nstatus = 'valid';
             var nmeta={ noticeId:String(_remoteValue(nrow,ni.id)||''), status:nstatus,
                 supersededBy:String(_remoteValue(nrow,ni.supersededBy)||''),
-                reviewStatus:String(_remoteValue(nrow,ni.review)||''), sourceFile:String(_remoteValue(nrow,ni.source)||'') };
+                reviewStatus:String(_remoteValue(nrow,ni.review)||''), sourceFile:String(_remoteValue(nrow,ni.source)||''), version:parseInt(_remoteValue(nrow,ni.version),10)||0 };
             result.noticesMeta[npn]=nmeta;
             if (nmeta.noticeId) noticeMetaById[nmeta.noticeId]=nmeta;
         }
@@ -1521,7 +1954,7 @@ function readRemoteData(json) {
             fromPostId:_remoteColumn(mh,['From Post ID']), fromDeptId:_remoteColumn(mh,['From Dept ID']),
             toPostId:_remoteColumn(mh,['To Post ID']), toDeptId:_remoteColumn(mh,['To Dept ID']),
             noticeId:_remoteColumn(mh,['Notice ID']), sourceType:_remoteColumn(mh,['Source Type']),
-            reviewStatus:_remoteColumn(mh,['Review Status']), validationStatus:_remoteColumn(mh,['Validation Status']),
+            reviewStatus:_remoteColumn(mh,['Review Status']), validationStatus:_remoteColumn(mh,['Validation Status']), version:_remoteColumn(mh,['Version']),
             validationIssues:_remoteColumn(mh,['Validation Issues']), acting:_remoteColumn(mh,['Acting Flag'])
         };
         for (var mr=1; mr<movementSheet.length; mr++) {
@@ -1535,7 +1968,7 @@ function readRemoteData(json) {
                 noticeStatus:_nmeta.status||'', noticeSupersededBy:_nmeta.supersededBy||'',
                 personId:String(_remoteValue(row,mi.personId)||''), fromPostId:String(_remoteValue(row,mi.fromPostId)||''),
                 fromDeptId:String(_remoteValue(row,mi.fromDeptId)||''), toPostId:String(_remoteValue(row,mi.toPostId)||''),
-                toDeptId:String(_remoteValue(row,mi.toDeptId)||''), noticeId:_nid };
+                toDeptId:String(_remoteValue(row,mi.toDeptId)||''), noticeId:_nid, version:parseInt(_remoteValue(row,mi.version),10)||0 };
             if (rec.name) result.records.push(rec);
         }
     } else {
@@ -1548,12 +1981,12 @@ function readRemoteData(json) {
     }
     var colleagueSheet=json.Colleagues;
     if(Array.isArray(colleagueSheet)&&colleagueSheet.length>1){
-        var ch=colleagueSheet[0].map(String); var ci={name:_remoteColumn(ch,['Name','姓名 (Name)']),nick:_remoteColumn(ch,['Nickname','暱稱 (Nickname)']),notes:_remoteColumn(ch,['Notes','人物備註','Person Remark']),imageFile:_remoteColumn(ch,['Image Filename','人物相片檔名']),personId:_remoteColumn(ch,['Person ID']),rank:_remoteColumn(ch,['Inferred Rank']),contact:_remoteColumn(ch,['Contact URL'])};
+        var ch=colleagueSheet[0].map(String); var ci={name:_remoteColumn(ch,['Name','姓名 (Name)']),nick:_remoteColumn(ch,['Nickname','暱稱 (Nickname)']),notes:_remoteColumn(ch,['Notes','人物備註','Person Remark']),imageFile:_remoteColumn(ch,['Image Filename','人物相片檔名']),personId:_remoteColumn(ch,['Person ID']),rank:_remoteColumn(ch,['Inferred Rank']),contact:_remoteColumn(ch,['Contact URL']),version:_remoteColumn(ch,['Version']),imageVersion:_remoteColumn(ch,['ImageVersion'])};
         var dataCols=[]; for(var c=0;c<ch.length;c++) if(/Image Data \d+|人物相片資料_\d+/.test(ch[c])) dataCols.push(c);
-        for(var cr=1;cr<colleagueSheet.length;cr++){var crow=colleagueSheet[cr];if(!Array.isArray(crow))continue;var name=String(_remoteValue(crow,ci.name)||'').trim();if(!name)continue;var img='';dataCols.forEach(function(idx){img+=String(crow[idx]||'');});result.nicknames[name]=String(_remoteValue(crow,ci.nick)||'');result.notes[name]=String(_remoteValue(crow,ci.notes)||'');result.images[name]=img;result.colleaguesMeta[name]={personId:String(_remoteValue(crow,ci.personId)||''),contactUrl:String(_remoteValue(crow,ci.contact)||''),inferredRank:String(_remoteValue(crow,ci.rank)||''),imageFilename:String(_remoteValue(crow,ci.imageFile)||'')};}
+        for(var cr=1;cr<colleagueSheet.length;cr++){var crow=colleagueSheet[cr];if(!Array.isArray(crow))continue;var name=String(_remoteValue(crow,ci.name)||'').trim();if(!name)continue;var img='';dataCols.forEach(function(idx){img+=String(crow[idx]||'');});result.nicknames[name]=String(_remoteValue(crow,ci.nick)||'');result.notes[name]=String(_remoteValue(crow,ci.notes)||'');result.images[name]=img;result.colleaguesMeta[name]={personId:String(_remoteValue(crow,ci.personId)||''),contactUrl:String(_remoteValue(crow,ci.contact)||''),inferredRank:String(_remoteValue(crow,ci.rank)||''),imageFilename:String(_remoteValue(crow,ci.imageFile)||''),version:parseInt(_remoteValue(crow,ci.version),10)||0,imageVersion:parseInt(_remoteValue(crow,ci.imageVersion),10)||0};}
     }
     var postsSheet=json.Posts;
-    if(Array.isArray(postsSheet)&&postsSheet.length>1){var ph=postsSheet[0].map(String);var pi={post:_remoteColumn(ph,['Post Title','職位 (Post)']),dept:_remoteColumn(ph,['Department','部門 (Department)']),status:_remoteColumn(ph,['Status','狀態 (Status)']),remark:_remoteColumn(ph,['Role Note','崗位備註 (Remark)']),postId:_remoteColumn(ph,['Post ID']),rank:_remoteColumn(ph,['Rank Group']),holder:_remoteColumn(ph,['Current Holder']),since:_remoteColumn(ph,['Current Since'])};for(var pr=1;pr<postsSheet.length;pr++){var prow=postsSheet[pr];if(!Array.isArray(prow))continue;var post=String(_remoteValue(prow,pi.post)||'').trim(),dept=String(_remoteValue(prow,pi.dept)||'').trim(),status=String(_remoteValue(prow,pi.status)||'').trim(),remark=String(_remoteValue(prow,pi.remark)||'').trim();if(post||dept){var key=getRoleKey(post,dept);result.postData[key]={post:post,dept:dept,status:status,remark:remark};result.roleNotes[key]=remark;result.postsMeta[key]={postId:String(_remoteValue(prow,pi.postId)||''),rankGroup:String(_remoteValue(prow,pi.rank)||''),status:status,holder:String(_remoteValue(prow,pi.holder)||''),since:_remoteDate(_remoteValue(prow,pi.since))};if(status==='deleted')result.overrides[key]='deleted';}}}
+    if(Array.isArray(postsSheet)&&postsSheet.length>1){var ph=postsSheet[0].map(String);var pi={post:_remoteColumn(ph,['Post Title','職位 (Post)']),dept:_remoteColumn(ph,['Department','部門 (Department)']),status:_remoteColumn(ph,['Status','狀態 (Status)']),remark:_remoteColumn(ph,['Role Note','崗位備註 (Remark)']),postId:_remoteColumn(ph,['Post ID']),rank:_remoteColumn(ph,['Rank Group']),holder:_remoteColumn(ph,['Current Holder']),since:_remoteColumn(ph,['Current Since']),version:_remoteColumn(ph,['Version'])};for(var pr=1;pr<postsSheet.length;pr++){var prow=postsSheet[pr];if(!Array.isArray(prow))continue;var post=String(_remoteValue(prow,pi.post)||'').trim(),dept=String(_remoteValue(prow,pi.dept)||'').trim(),status=String(_remoteValue(prow,pi.status)||'').trim(),remark=String(_remoteValue(prow,pi.remark)||'').trim();if(post||dept){var key=getRoleKey(post,dept);result.postData[key]={post:post,dept:dept,status:status,remark:remark};result.roleNotes[key]=remark;result.postsMeta[key]={postId:String(_remoteValue(prow,pi.postId)||''),rankGroup:String(_remoteValue(prow,pi.rank)||''),status:status,holder:String(_remoteValue(prow,pi.holder)||''),since:_remoteDate(_remoteValue(prow,pi.since)),version:parseInt(_remoteValue(prow,pi.version),10)||0};if(status==='deleted')result.overrides[key]='deleted';}}}
     var links=json.supersessionLinks||json._supersessionLinks; if(links&&typeof links==='object')result.supersessionLinks=links;
     var movementLinks=json.movementSupersessionLinks||json._movementSupersessionLinks; if(movementLinks&&typeof movementLinks==='object')result.movementSupersessionLinks=movementLinks;
     return result;
@@ -1623,6 +2056,53 @@ async function autoSyncFromGdrive(rawLink) {
     }, 120000);
 
     try {
+        // Step 2b load path: revision pre-check, then changes feed when the
+        // local copy is clean. Any doubt falls through to canonical sync.
+        if (_tabRevisionKnown && _baseSnapshot &&
+            Number(_baseSnapshotRevision) === Number(_tabBaseRevision) &&
+            typeof PostgldSync !== 'undefined') {
+            try {
+                var revUrl = new URL(parsed.url);
+                revUrl.searchParams.set('mode', 'revision');
+                var revJson = await fetchAppsScript(revUrl.toString(), { allowErrorJson: true });
+                if (revJson && revJson.success && Number(revJson.revision) === Number(_tabBaseRevision)) {
+                    clearTimeout(timeoutId);
+                    _remoteSyncInProgress = false;
+                    if (!_startupSyncComplete) _startupSyncComplete = true;
+                    if (_hasLocalSyncChanges()) {
+                        setSyncStatus('draft');
+                        setGdriveStatus('雲端版本 #' + _tabBaseRevision + ' 未有改變；本機有未上載改動，保留不覆蓋。', 'text-amber-600');
+                    } else {
+                        setSyncStatus('synced', records.length);
+                        setGdriveStatus('✓ 已同步至版本 #' + _tabBaseRevision + '（revision 檢查：無改變，未下載）', 'text-emerald-600');
+                    }
+                    return;
+                }
+                if (revJson && revJson.success && !_hasLocalSyncChanges() &&
+                    !_pendingOpConflicts.length) {
+                    var chUrl = new URL(parsed.url);
+                    chUrl.searchParams.set('mode', 'changes');
+                    chUrl.searchParams.set('since', String(_tabBaseRevision));
+                    var chJson = await fetchAppsScript(chUrl.toString(), { allowErrorJson: true });
+                    if (chJson && chJson.success && Array.isArray(chJson.ops) && !chJson.hasMore) {
+                        var appliedFeed = PostgldSync.applyChangeOps(_baseSnapshot, chJson.ops);
+                        if (!appliedFeed.needsFullSync) {
+                            clearTimeout(timeoutId);
+                            _applySnapshotToLocal(appliedFeed.snapshot);
+                            _clearSyncConflict();
+                            _rememberSyncBaseline(chJson.revision, appliedFeed.snapshot, appliedFeed.snapshot);
+                            _finalizeReadSync(records.length);
+                            setGdriveStatus('✓ 已同步至版本 #' + chJson.revision +
+                                '（changes feed：' + chJson.ops.length + ' 項）', 'text-emerald-600');
+                            return;
+                        }
+                    }
+                }
+            } catch (preErr) {
+                // Old GAS without revision/changes modes: canonical below.
+                addLog('Revision/changes pre-check unavailable, full sync: ' + preErr.message, 'info');
+            }
+        }
         var fetchUrl = new URL(parsed.url);
         fetchUrl.searchParams.set('mode', 'canonical');
         var json = await fetchAppsScript(fetchUrl.toString());
