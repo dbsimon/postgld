@@ -145,3 +145,136 @@ test('canonical seed dedup semantics preserved with Map index', () => {
   assert.strictEqual(new Set(ids).size, ids.length, 'movement IDs unique');
   assert.ok(elapsed < 1500, 'seed fast enough: ' + elapsed + 'ms');
 });
+
+// ---- Step 2b diff -> ops ----------------------------------------------------
+test('buildOps: single remark edit is one small field-level op', () => {
+  const base = { records: [rec({ version: 3 })] };
+  const local = { records: [rec({ version: 3, remark: 'Edited' })] };
+  const built = sync.buildOps(base, local, { idGen: () => 'op-1' });
+  assert.deepStrictEqual(built.unsupported, []);
+  assert.strictEqual(built.ops.length, 1);
+  assert.strictEqual(built.ops[0].entityType, 'movement');
+  assert.strictEqual(built.ops[0].baseVersion, 3);
+  assert.deepStrictEqual(built.ops[0].patch, { 'Raw Remark': 'Edited' });
+  const payloadBytes = Buffer.byteLength(JSON.stringify({ ops: built.ops }), 'utf8');
+  assert.ok(payloadBytes < 2000, 'single-op payload <2KB: ' + payloadBytes);
+});
+
+test('buildOps: create/delete/person photo/post/notice/link ops', () => {
+  const base = {
+    records: [rec({ version: 1 }), rec({ _movementId: 'm2', name: 'Miss LEE', version: 2 })],
+    nicknames: { 'Mr CHAN Tai-man': 'Man' },
+    images: { 'Mr CHAN Tai-man': 'data:image/jpeg;base64,AAAA' },
+    colleaguesMeta: { 'Mr CHAN Tai-man': { personId: 'p1', version: 4, imageVersion: 1 } },
+    roleNotes: { 'SO(B)||Dept B': 'old note' },
+    postsMeta: { 'SO(B)||Dept B': { postId: 'post1', version: 2, status: 'active' } },
+    noticesMeta: { '4/2027': { noticeId: 'n1', version: 1, status: 'valid' } },
+    supersessionLinks: { n0: { supersededByNoticeId: 'n1' } }
+  };
+  const local = {
+    records: [rec({ version: 1 }), rec({ _movementId: 'm3', name: 'Mr WONG' })],
+    nicknames: { 'Mr CHAN Tai-man': 'Ah Man' },
+    images: { 'Mr CHAN Tai-man': 'data:image/jpeg;base64,BBBB' },
+    colleaguesMeta: { 'Mr CHAN Tai-man': { personId: 'p1', version: 4, imageVersion: 1 } },
+    roleNotes: { 'SO(B)||Dept B': 'new note' },
+    postsMeta: { 'SO(B)||Dept B': { postId: 'post1', version: 2, status: 'active' } },
+    noticesMeta: { '4/2027': { noticeId: 'n1', version: 1, status: 'superseded', supersededBy: 'n2' } },
+    supersessionLinks: {}
+  };
+  let n = 0;
+  const built = sync.buildOps(base, local, {
+    idGen: () => 'op-' + (++n),
+    imageBodies: { 'Mr CHAN Tai-man': 'data:image/jpeg;base64,BBBB' }
+  });
+  assert.deepStrictEqual(built.unsupported, []);
+  const byType = {};
+  built.ops.forEach((op) => { (byType[op.entityType] = byType[op.entityType] || []).push(op); });
+  assert.strictEqual(byType.movement.length, 2, 'one create + one delete');
+  assert.strictEqual(byType.movement.find((o) => o.entityId === 'm3').baseVersion, 0);
+  assert.strictEqual(byType.movement.find((o) => o.entityId === 'm2').kind, 'delete');
+  assert.strictEqual(byType.person[0].patch.Nickname, 'Ah Man');
+  assert.strictEqual(byType.person[0].patch.imageData, 'data:image/jpeg;base64,BBBB');
+  assert.strictEqual(byType.person[0].baseVersion, 4);
+  assert.deepStrictEqual(byType.post[0].patch, { 'Role Note': 'new note' });
+  assert.strictEqual(byType.notice[0].patch.Status, 'superseded');
+  assert.strictEqual(byType.link[0].kind, 'delete');
+  // No diff -> no ops.
+  assert.deepStrictEqual(sync.buildOps(base, base).ops, []);
+});
+
+test('applyChangeOps + snapshotWithEntityFrom round-trip', () => {
+  const base = { records: [rec({ version: 1 })] };
+  const feed = sync.applyChangeOps(base, [
+    { entityType: 'movement', entityId: 'm1', kind: 'upsert', newVersion: 2, patch: { 'Raw Remark': 'Cloud' } }
+  ]);
+  assert.strictEqual(feed.needsFullSync, false);
+  assert.strictEqual(feed.snapshot.records[0].remark, 'Cloud');
+  assert.strictEqual(feed.snapshot.records[0].version, 2);
+  const photoFeed = sync.applyChangeOps(base, [
+    { entityType: 'person', entityId: 'p1', kind: 'upsert', newVersion: 2, patch: { imageChanged: true } }
+  ]);
+  assert.strictEqual(photoFeed.needsFullSync, true, 'photo change needs full sync pre-2c');
+  const merged = sync.snapshotWithEntityFrom(
+    { records: [rec({ remark: 'local' })] }, feed.snapshot,
+    { entityType: 'movement', entityId: 'm1' });
+  assert.strictEqual(merged.records[0].remark, 'Cloud');
+});
+
+// ---- validation misalignment regression --------------------------------------
+function loadValidationEngine() {
+  const ctx = { console, Date, Math, JSON, String, Number, Array, Object, RegExp, Map, Set };
+  vm.createContext(ctx);
+  // data-model provides effectiveDateToKey used by valParseDateKey.
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'remark-parser.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'data-model.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'validation-engine.js'), 'utf8'), ctx);
+  return ctx;
+}
+
+test('validation lookup never returns another record\u2019s issues after replace/reorder', () => {
+  const ctx = loadValidationEngine();
+  const retirement = { _movementId: 'mv-ret', name: 'Mr CHAN Tai-man', from_post: 'SO', from_dept: 'HKO',
+    to_post: 'Retirement', to_dept: '', date: '30.03.2022', remark: 'Retirement', posting_notice: '2/2022' };
+  const noPn = { _movementId: 'mv-nopn', name: 'Miss LEE', from_post: 'ASO', from_dept: 'HAD',
+    to_post: 'SO', to_dept: 'LR', date: '05.06.2019', remark: '', posting_notice: '' };
+  const before = [noPn, retirement];
+  const result = ctx.validateAllRecords(before);
+  assert.ok(result.results[0].issues.some((i) => i.message === 'Missing PN No.'));
+  const lookup = ctx.buildValidationLookup(before, result.results);
+  // Sync-apply replaces records: new objects, reversed order, same length.
+  const after = [Object.assign({}, retirement), Object.assign({}, noPn)];
+  const vRet = ctx.lookupValidation(lookup, after[0]);
+  assert.ok(!vRet.issues.some((i) => i.message === 'Missing PN No.'),
+    'PN-present record must not show Missing PN after reorder');
+  const vNoPn = ctx.lookupValidation(lookup, after[1]);
+  assert.ok(vNoPn.issues.some((i) => i.message === 'Missing PN No.'));
+  // Unknown record gets empty result, never a neighbour\u2019s.
+  const stranger = { _movementId: 'mv-x', name: 'Mr WONG', date: '01.01.2020', posting_notice: '1/2020', to_post: 'SO', to_dept: 'HKO' };
+  assert.strictEqual(ctx.lookupValidation(lookup, stranger).issues.length, 0);
+});
+
+test('C07 overlapping-tenure message names the record\u2019s own post and people', () => {
+  const ctx = loadValidationEngine();
+  const prior = { _movementId: 'a', name: 'Miss PAU Man-oi', from_post: 'ASO', from_dept: 'WSD',
+    to_post: 'ASO', to_dept: 'HAD', date: '01.01.2018', remark: '', posting_notice: '1/2018' };
+  const current = { _movementId: 'b', name: 'Ms NAM Sze-wai', from_post: 'SO', from_dept: 'LR',
+    to_post: 'ASO', to_dept: 'HAD', date: '05.06.2019', remark: '', posting_notice: '9/2019' };
+  const other = { _movementId: 'c', name: 'Mr CHAN', from_post: 'SO', from_dept: 'LR',
+    to_post: 'SO', to_dept: 'HKO', date: '05.06.2019', remark: '', posting_notice: '9/2019' };
+  const result = ctx.validateAllRecords([prior, current, other]);
+  const c07 = result.results[1].issues.find((i) => i.ruleId === 'C07' && /overlapping/.test(i.message));
+  assert.ok(c07, 'C07 attached to the incoming record');
+  assert.ok(c07.message.includes('Miss PAU Man-oi') && c07.message.includes('Ms NAM Sze-wai') &&
+    c07.message.includes('"ASO" (HAD)'), c07.message);
+  assert.ok(!result.results[2].issues.some((i) => /PAU|NAM/.test(i.message)),
+    'unrelated SO/HKO row carries no PAU/NAM message');
+});
+
+test('app.js validation lookup is identity-keyed and stale-guarded (source)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(!app.includes('_validationByIndex'), 'index-based lookup removed');
+  assert.ok(app.includes('_ensureFreshValidation'), 'stale cache revalidates before lookup');
+  assert.ok(app.includes('lookupValidation(_validationLookup, rec)'));
+  assert.ok(app.includes("action: 'applyOps'"), 'delta save path present');
+  assert.ok(app.includes('mode\', \'revision\''), 'revision pre-check present');
+});
