@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const assert = require('assert');
+const crypto = require('crypto');
 const { test } = require('node:test');
 
 function createMockGasEnv() {
@@ -134,6 +135,107 @@ function createMockGasEnv() {
 
   const scriptProperties = {};
   const projectTriggers = [];
+
+  // ---- DriveApp + Utilities mocks (Step 2c) ----
+  const drive = {
+    folders: {}, files: {}, folderSeq: 0, fileSeq: 0,
+    failCreateFolder: false, failCreateFile: false,
+    failFileNameIncludes: null, corruptReadback: false
+  };
+  function makeBlob(bytes, contentType, name) {
+    const data = Array.from(bytes || []);
+    return {
+      _bytes: data, _contentType: contentType || 'application/octet-stream',
+      _name: name || '',
+      getBytes: () => data.slice(),
+      getContentType: () => contentType || 'application/octet-stream',
+      getName: () => name || '',
+      setName: (n) => { name = n; }
+    };
+  }
+  function iterator(items) {
+    let i = 0;
+    return { hasNext: () => i < items.length, next: () => items[i++] };
+  }
+  function makeDriveFile(name, blob, folderId) {
+    const id = 'file-' + (++drive.fileSeq);
+    const file = {
+      _id: id, _name: name, _blob: blob, _folderId: folderId, _trashed: false,
+      getId: () => id,
+      getName: () => name,
+      getBlob: () => makeBlob(blob._bytes, blob._contentType, name),
+      setTrashed: (v) => { file._trashed = !!v; return file; },
+      isTrashed: () => file._trashed
+    };
+    drive.files[id] = file;
+    return file;
+  }
+  function makeDriveFolder(name) {
+    const id = 'folder-' + (++drive.folderSeq);
+    const folder = {
+      _id: id, _name: name, _trashed: false,
+      getId: () => id,
+      getName: () => name,
+      isTrashed: () => folder._trashed,
+      setTrashed: (v) => { folder._trashed = !!v; return folder; },
+      createFile: (blobOrName, content, mimeType) => {
+        if (drive.failCreateFile) throw new Error('Drive createFile failed (mock)');
+        let blob; let fileName;
+        if (typeof blobOrName === 'string') {
+          fileName = blobOrName;
+          blob = makeBlob(Buffer.from(String(content || ''), 'utf8'), mimeType, fileName);
+        } else {
+          blob = blobOrName;
+          fileName = blob.getName();
+        }
+        if (drive.failFileNameIncludes && fileName.includes(drive.failFileNameIncludes)) {
+          throw new Error('Drive createFile failed for ' + fileName + ' (mock)');
+        }
+        if (drive.corruptReadback && blob._bytes.length) {
+          blob = makeBlob(blob._bytes.map((b, i) => (i === 0 ? b ^ 0xff : b)),
+            blob._contentType, fileName);
+        }
+        return makeDriveFile(fileName, blob, id);
+      },
+      getFilesByName: (fileName) => iterator(Object.values(drive.files)
+        .filter((f) => f._folderId === id && f._name === fileName && !f._trashed)),
+      getFiles: () => iterator(Object.values(drive.files)
+        .filter((f) => f._folderId === id && !f._trashed))
+    };
+    drive.folders[id] = folder;
+    return folder;
+  }
+  const DriveAppMock = {
+    getFolderById: (id) => {
+      const folder = drive.folders[id];
+      if (!folder) throw new Error('Folder not found: ' + id);
+      return folder;
+    },
+    createFolder: (name) => {
+      if (drive.failCreateFolder) throw new Error('Drive not authorised (mock)');
+      return makeDriveFolder(name);
+    },
+    getFoldersByName: (name) => iterator(Object.values(drive.folders)
+      .filter((f) => f._name === name && !f._trashed)),
+    getFileById: (id) => {
+      const file = drive.files[id];
+      if (!file) throw new Error('File not found: ' + id);
+      return file;
+    }
+  };
+  const UtilitiesMock = {
+    DigestAlgorithm: { SHA_256: 'SHA_256' },
+    Charset: { UTF_8: 'UTF_8' },
+    computeDigest: (algo, text) =>
+      Array.from(crypto.createHash('sha256').update(String(text), 'utf8').digest()),
+    base64Encode: (input) => {
+      if (typeof input === 'string') return Buffer.from(input, 'utf8').toString('base64');
+      return Buffer.from(Array.from(input)).toString('base64');
+    },
+    base64Decode: (b64) => Array.from(Buffer.from(String(b64), 'base64')),
+    newBlob: (bytes, contentType, name) => makeBlob(bytes, contentType, name)
+  };
+
   const sandbox = {
     console,
     Date,
@@ -191,6 +293,8 @@ function createMockGasEnv() {
         getContent: function() { return this._text; }
       })
     },
+    DriveApp: DriveAppMock,
+    Utilities: UtilitiesMock,
     SpreadsheetApp: {
       BorderStyle: { SOLID: 'SOLID' },
       getActiveSpreadsheet: () => ss,
@@ -209,7 +313,7 @@ function createMockGasEnv() {
   const gasCode = fs.readFileSync(path.join(__dirname, 'google_app_script.txt'), 'utf8');
   vm.createContext(sandbox);
   vm.runInContext(gasCode, sandbox, { filename: 'google_app_script.txt' });
-  return { sandbox, ss, scriptProperties, projectTriggers };
+  return { sandbox, ss, scriptProperties, projectTriggers, drive };
 }
 
 test('GAS doPost syncWorkbook saves canonical Movements, Notices, Colleagues, and Posts without header duplication or data loss', () => {
@@ -805,8 +909,8 @@ test('Step 2b applyOps: field allowlist, unknown entity, mass-delete guard', () 
   assert.strictEqual(allowed.applied.length, 11);
 });
 
-test('Step 2b applyOps: photo op updates chunks/hash, feed redacts body; link op syncs Config', () => {
-  const { sandbox, ss } = createMockGasEnv();
+test('Step 2b/2c applyOps: photo op routes to Drive, feed redacts body; link op syncs Config', () => {
+  const { sandbox, ss, drive } = createMockGasEnv();
   get(sandbox, { mode: 'canonical' });
   post(sandbox, fullV2Payload(0));
   const body = 'data:image/jpeg;base64,' + 'Z'.repeat(50000);
@@ -816,13 +920,483 @@ test('Step 2b applyOps: photo op updates chunks/hash, feed redacts body; link op
       patch: { Kind: 'notice', FromId: 'n1', ToId: 'n3' } }
   ]);
   assert.strictEqual(res.success, true, JSON.stringify(res));
+  assert.strictEqual(res.applied[0].imageStored, 'drive');
   const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
-  assert.strictEqual(col[1].slice(7, 15).join(''), body, 'photo chunks reassemble');
-  assert.ok(col[1][23], 'ImageHash updated');
+  assert.strictEqual(col[1].slice(7, 15).join(''), '', 'legacy chunks cleared after Drive verify');
+  assert.ok(col[1][21], 'ImageFileId set');
+  assert.ok(col[1][22], 'ImageThumbFileId set');
+  assert.strictEqual(col[1][23], sandbox.hashContent_(body), 'ImageHash = hashContent_(dataUrl)');
   assert.strictEqual(col[1][24], 2, 'ImageVersion bumped');
+  assert.strictEqual(drive.files[col[1][21]].getName(), 'p1-full.jpg');
+  assert.strictEqual(drive.files[col[1][22]].getName(), 'p1-thumb.jpg');
+  const img = get(sandbox, { mode: 'image', id: 'p1', kind: 'full' });
+  assert.strictEqual(img.success, true);
+  assert.strictEqual(img.dataUrl, body, 'mode=image returns the Drive photo');
   const changes = get(sandbox, { mode: 'changes', since: '1' });
   assert.ok(!JSON.stringify(changes).includes('ZZZZ'), 'changes feed redacts photo body');
   assert.strictEqual(changes.ops[0].patch.imageChanged, true);
+  assert.strictEqual(changes.ops[0].patch.imageHash, col[1][23]);
+  assert.strictEqual(changes.ops[0].patch.imageVersion, 2);
   assert.ok(sandbox.getConfigValue('SUPERSESSION_LINKS').includes('n3'),
     'Config maps rebuilt from Links after link op');
+});
+
+// ---- Step 2c Drive photos ---------------------------------------------------
+
+function imgData(text, mime) {
+  return 'data:' + (mime || 'image/jpeg') + ';base64,' +
+    Buffer.from(text, 'utf8').toString('base64');
+}
+function seedColleagues(sandbox, rows) {
+  get(sandbox, { mode: 'canonical' });
+  const res = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 2, action: 'syncWorkbook', baseRevision: 0,
+    sheets: { Colleagues: [COL_HEADERS.slice()].concat(rows) }
+  });
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  return res.revision;
+}
+function colleagueSheetRow(ss, personId) {
+  const data = ss.getSheetByName('Colleagues').getDataRange().getValues();
+  const row = data.find((r) => String(r[0]) === personId);
+  assert.ok(row, 'colleague row exists: ' + personId);
+  while (row.length < 25) row.push('');
+  return row;
+}
+function imageUpload(sandbox, extra) {
+  return post(sandbox, Object.assign({
+    pwd: 'XXXX', schemaVersion: 3, action: 'imageUpload',
+    personId: 'p1', actorId: 'device-1', actorName: 'Simon'
+  }, extra));
+}
+
+test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOps set', () => {
+  const { sandbox, ss, drive, scriptProperties } = createMockGasEnv();
+  const legacy = imgData('legacy-photo-bytes');
+  const rev = seedColleagues(sandbox, [colleagueRow('p1', 'CHAN Tai-man', legacy)]);
+  assert.strictEqual(rev, 1);
+  let row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row[24], 1, 'seed ImageVersion 1');
+  assert.strictEqual(row[23], sandbox.hashContent_(legacy));
+
+  const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
+  assert.strictEqual(ping.version, '3.2-step2c');
+
+  const full = imgData('new-full-photo-bytes-0123456789');
+  const thumb = imgData('thumb-bytes');
+  const res = imageUpload(sandbox, {
+    batchId: 'img-1', baseImageVersion: 1, imageData: full, thumbData: thumb,
+    imageHash: 'client-supplied-hash-is-ignored'
+  });
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  assert.strictEqual(res.revision, 2, 'revision bumps once');
+  assert.strictEqual(res.imageVersion, 2);
+  assert.strictEqual(res.imageHash, sandbox.hashContent_(full),
+    'server hashContent_(dataUrl) wins over client hash');
+  assert.ok(res.imageFileId && res.imageThumbFileId);
+  assert.strictEqual(scriptProperties.POSTGLD_PHOTOS_FOLDER_ID,
+    Object.keys(drive.folders)[0], 'folder id cached in Script Properties');
+  assert.strictEqual(Object.values(drive.folders)[0].getName(), 'PostgldPhotos');
+  assert.strictEqual(scriptProperties.READABLES_DIRTY, '1');
+
+  row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row.slice(7, 15).join(''), '', 'chunks cleared after verify');
+  assert.strictEqual(row[21], res.imageFileId);
+  assert.strictEqual(row[22], res.imageThumbFileId);
+  assert.strictEqual(row[23], res.imageHash);
+  assert.strictEqual(row[24], 2);
+  assert.strictEqual(drive.files[res.imageFileId].getName(), 'p1-full.jpg');
+  assert.strictEqual(drive.files[res.imageThumbFileId].getName(), 'p1-thumb.jpg');
+  assert.strictEqual(drive.files[res.imageFileId]._trashed, false);
+
+  const ops = ss.getSheetByName('SyncOps').getDataRange().getValues();
+  const imgOp = ops[ops.length - 1];
+  assert.strictEqual(imgOp[0], 2, 'RevisionAfter');
+  assert.strictEqual(imgOp[3], 'person');
+  assert.strictEqual(imgOp[4], 'p1');
+  assert.strictEqual(imgOp[5], 'image');
+  const patch = JSON.parse(imgOp[11]);
+  assert.deepStrictEqual(patch,
+    { imageChanged: true, imageHash: res.imageHash, imageVersion: 2 });
+  assert.ok(!imgOp[11].includes('base64'), 'no photo body in SyncOps');
+
+  const fullImg = get(sandbox, { mode: 'image', id: 'p1', kind: 'full' });
+  assert.strictEqual(fullImg.dataUrl, full);
+  assert.strictEqual(fullImg.hash, res.imageHash);
+  assert.strictEqual(fullImg.imageVersion, 2);
+  assert.strictEqual(fullImg.source, 'drive');
+  const thumbImg = get(sandbox, { mode: 'image', id: 'p1', kind: 'thumb' });
+  assert.strictEqual(thumbImg.dataUrl, thumb);
+
+  // Canonical GET carries the v3 tail incl. ImageFileId, chunks empty.
+  const canonical = get(sandbox, { mode: 'canonical' });
+  assert.strictEqual(canonical.Colleagues[0][21], 'ImageFileId');
+  assert.strictEqual(canonical.Colleagues[1].length, 25);
+  assert.strictEqual(canonical.Colleagues[1][21], res.imageFileId);
+  assert.strictEqual(canonical.Colleagues[1].slice(7, 15).join(''), '');
+  // Snapshot unchanged: no bodies, fileId/hash present.
+  const snap = get(sandbox, { mode: 'snapshot' });
+  assert.strictEqual(snap.Colleagues[1][21], res.imageFileId);
+  assert.ok(!JSON.stringify(snap).includes('new-full-photo'));
+});
+
+test('Step 2c imageUpload: thumb defaults to full copy; batch replay idempotent', () => {
+  const { sandbox, ss, drive } = createMockGasEnv();
+  seedColleagues(sandbox, [colleagueRow('p1', 'CHAN Tai-man', '')]);
+  const full = imgData('only-full-bytes');
+  const payload = { batchId: 'img-replay', baseImageVersion: 0, imageData: full };
+  const first = imageUpload(sandbox, payload);
+  assert.strictEqual(first.success, true, JSON.stringify(first));
+  assert.strictEqual(first.imageVersion, 1);
+  assert.notStrictEqual(first.imageFileId, first.imageThumbFileId,
+    'thumb is a separate file copy of full');
+  const thumbImg = get(sandbox, { mode: 'image', id: 'p1', kind: 'thumb' });
+  assert.strictEqual(thumbImg.dataUrl, full, 'thumb serves full copy');
+
+  const fileCount = Object.keys(drive.files).length;
+  const replay = imageUpload(sandbox, payload);
+  assert.strictEqual(replay.success, true);
+  assert.strictEqual(replay.duplicate, true);
+  assert.strictEqual(replay.revision, first.revision);
+  assert.strictEqual(replay.imageVersion, 1, 'no second ImageVersion bump');
+  assert.strictEqual(Object.keys(drive.files).length, fileCount, 'no new Drive files');
+  assert.strictEqual(colleagueSheetRow(ss, 'p1')[24], 1);
+});
+
+test('Step 2c imageUpload: version conflict and Drive failure leave row untouched', () => {
+  const { sandbox, ss, drive } = createMockGasEnv();
+  const legacy = imgData('keep-me-legacy');
+  seedColleagues(sandbox, [colleagueRow('p1', 'CHAN Tai-man', legacy)]);
+
+  const conflict = imageUpload(sandbox, {
+    batchId: 'img-conflict', baseImageVersion: 99, imageData: imgData('other')
+  });
+  assert.strictEqual(conflict.success, false);
+  assert.strictEqual(conflict.code, 'IMAGE_VERSION_CONFLICT');
+  assert.strictEqual(conflict.serverImageVersion, 1);
+  assert.strictEqual(conflict.serverImageHash, sandbox.hashContent_(legacy));
+  let row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row.slice(7, 15).join(''), legacy, 'chunks untouched on conflict');
+  assert.strictEqual(row[24], 1);
+  assert.strictEqual(Object.keys(drive.files).length, 0, 'no Drive write on conflict');
+
+  // Drive create failure: chunks/fields/revision untouched, retry works.
+  drive.failCreateFile = true;
+  const failed = imageUpload(sandbox, {
+    batchId: 'img-drive-fail', baseImageVersion: 1, imageData: imgData('new-photo')
+  });
+  assert.strictEqual(failed.success, false);
+  assert.strictEqual(failed.code, 'IMAGE_DRIVE_ERROR');
+  row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row.slice(7, 15).join(''), legacy, 'chunks untouched on Drive error');
+  assert.strictEqual(row[21], '');
+  assert.strictEqual(row[24], 1);
+  assert.strictEqual(get(sandbox, { mode: 'revision' }).revision, 1, 'no revision bump');
+
+  drive.failCreateFile = false;
+  const retry = imageUpload(sandbox, {
+    batchId: 'img-drive-fail', baseImageVersion: 1, imageData: imgData('new-photo')
+  });
+  assert.strictEqual(retry.success, true, 'same batchId retries after Drive error');
+  assert.strictEqual(colleagueSheetRow(ss, 'p1').slice(7, 15).join(''), '');
+
+  // Corrupt readback: verify fails, chunks of a legacy person stay put.
+  const env2 = createMockGasEnv();
+  seedColleagues(env2.sandbox, [colleagueRow('p1', 'CHAN Tai-man', legacy)]);
+  env2.drive.corruptReadback = true;
+  const verifyFail = imageUpload(env2.sandbox, {
+    batchId: 'img-verify', baseImageVersion: 1, imageData: imgData('replacement')
+  });
+  assert.strictEqual(verifyFail.success, false);
+  assert.strictEqual(verifyFail.code, 'IMAGE_VERIFY_FAILED');
+  const row2 = colleagueSheetRow(env2.ss, 'p1');
+  assert.strictEqual(row2.slice(7, 15).join(''), legacy,
+    'chunks cleared only after verify — verify failure keeps them');
+  assert.strictEqual(row2[21], '');
+  assert.ok(Object.values(env2.drive.files).every((f) => f._trashed),
+    'unverified new Drive files are trashed');
+});
+
+test('Step 2c imageDelete: trashes files, clears fields, idempotent replay', () => {
+  const { sandbox, ss, drive } = createMockGasEnv();
+  seedColleagues(sandbox, [colleagueRow('p1', 'CHAN Tai-man', imgData('to-delete'))]);
+  const up = imageUpload(sandbox, {
+    batchId: 'img-up', baseImageVersion: 1, imageData: imgData('drive-photo')
+  });
+  assert.strictEqual(up.success, true);
+
+  const stale = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'imageDelete', personId: 'p1',
+    batchId: 'img-del-stale', baseImageVersion: 1
+  });
+  assert.strictEqual(stale.code, 'IMAGE_VERSION_CONFLICT');
+  assert.strictEqual(drive.files[up.imageFileId]._trashed, false);
+
+  const delPayload = {
+    pwd: 'XXXX', schemaVersion: 3, action: 'imageDelete', personId: 'p1',
+    batchId: 'img-del', baseImageVersion: 2, actorId: 'device-1'
+  };
+  const del = post(sandbox, delPayload);
+  assert.strictEqual(del.success, true, JSON.stringify(del));
+  assert.strictEqual(del.imageVersion, 3);
+  assert.strictEqual(del.revision, up.revision + 1);
+  assert.strictEqual(drive.files[up.imageFileId]._trashed, true, 'full trashed');
+  assert.strictEqual(drive.files[up.imageThumbFileId]._trashed, true, 'thumb trashed');
+  const row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row[21], '');
+  assert.strictEqual(row[22], '');
+  assert.strictEqual(row[23], '');
+  assert.strictEqual(row[24], 3);
+  assert.strictEqual(row.slice(7, 15).join(''), '');
+
+  const ops = ss.getSheetByName('SyncOps').getDataRange().getValues();
+  const patch = JSON.parse(ops[ops.length - 1][11]);
+  assert.strictEqual(patch.imageChanged, true);
+  assert.strictEqual(patch.imageDeleted, true);
+  assert.strictEqual(patch.imageVersion, 3);
+
+  const gone = get(sandbox, { mode: 'image', id: 'p1', kind: 'full' });
+  assert.strictEqual(gone.success, false);
+  assert.strictEqual(gone.code, 'IMAGE_NOT_FOUND');
+
+  const replay = post(sandbox, delPayload);
+  assert.strictEqual(replay.duplicate, true);
+  assert.strictEqual(colleagueSheetRow(ss, 'p1')[24], 3, 'no second bump on replay');
+});
+
+test('Step 2c mode=image: legacy fallback, not-found, bad kind, wrong password', () => {
+  const { sandbox } = createMockGasEnv();
+  const legacy = 'data:image/png;base64,ABC';
+  seedColleagues(sandbox, [
+    colleagueRow('p1', 'CHAN Tai-man', legacy),
+    colleagueRow('p2', 'WONG Siu-ming', '')
+  ]);
+  const full = get(sandbox, { mode: 'image', id: 'p1', kind: 'full' });
+  assert.strictEqual(full.success, true);
+  assert.strictEqual(full.source, 'legacy');
+  assert.strictEqual(full.dataUrl, legacy);
+  assert.strictEqual(full.base64, 'ABC');
+  assert.strictEqual(full.hash, sandbox.hashContent_(legacy));
+  assert.strictEqual(full.imageVersion, 1);
+  const thumb = get(sandbox, { mode: 'image', id: 'p1', kind: 'thumb' });
+  assert.strictEqual(thumb.dataUrl, legacy, 'legacy thumb falls back to the body');
+
+  assert.strictEqual(get(sandbox, { mode: 'image', id: 'p2', kind: 'full' }).code,
+    'IMAGE_NOT_FOUND');
+  assert.strictEqual(get(sandbox, { mode: 'image', id: 'nope', kind: 'full' }).code,
+    'IMAGE_NOT_FOUND');
+  assert.strictEqual(get(sandbox, { mode: 'image', id: 'p1', kind: 'huge' }).code,
+    'INVALID_IMAGE_KIND');
+  const badPwd = JSON.parse(sandbox.doGet({
+    parameter: { pwd: 'wrong', mode: 'image', id: 'p1', kind: 'full' }
+  }).getContent());
+  assert.strictEqual(badPwd.success, false);
+});
+
+test('Step 2c migratePhotos: limit, resumable, one revision bump, idempotent', () => {
+  const { sandbox, ss, drive } = createMockGasEnv();
+  const rev = seedColleagues(sandbox, [
+    colleagueRow('p1', 'CHAN Tai-man', imgData('photo-one')),
+    colleagueRow('p2', 'WONG Siu-ming', imgData('photo-two')),
+    colleagueRow('p3', 'LEE Mei', imgData('photo-three')),
+    colleagueRow('p4', 'HO Ka', '')
+  ]);
+  const first = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'migratePhotos',
+    limit: 2, batchId: 'mig-1', actorId: 'device-1'
+  });
+  assert.strictEqual(first.success, true, JSON.stringify(first));
+  assert.strictEqual(first.migrated, 2);
+  assert.strictEqual(first.failed, 0);
+  assert.strictEqual(first.remaining, 1);
+  assert.strictEqual(first.revision, rev + 1, 'one revision bump for the run');
+  let row = colleagueSheetRow(ss, 'p1');
+  assert.ok(row[21] && row[22], 'fileIds set');
+  assert.strictEqual(row.slice(7, 15).join(''), '', 'chunks cleared after verify');
+  assert.strictEqual(row[23], sandbox.hashContent_(imgData('photo-one')),
+    'hash preserved across migration');
+  assert.strictEqual(row[24], 2, 'ImageVersion bumped');
+  assert.strictEqual(get(sandbox, { mode: 'image', id: 'p1', kind: 'thumb' }).dataUrl,
+    imgData('photo-one'), 'migrated thumb is a full copy');
+  assert.strictEqual(colleagueSheetRow(ss, 'p3').slice(7, 15).join(''),
+    imgData('photo-three'), 'over-limit person untouched');
+
+  const ops = ss.getSheetByName('SyncOps').getDataRange().getValues()
+    .filter((r) => r[5] === 'image');
+  assert.strictEqual(ops.length, 2, 'one SyncOps entry per migrated person');
+  assert.ok(ops.every((r) => r[0] === rev + 1), 'all at the single new revision');
+
+  const replay = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'migratePhotos',
+    limit: 2, batchId: 'mig-1'
+  });
+  assert.strictEqual(replay.duplicate, true, 'same batchId replays stored result');
+  assert.strictEqual(replay.migrated, 2);
+  assert.strictEqual(colleagueSheetRow(ss, 'p3')[21], '', 'replay migrates nobody new');
+
+  const second = sandbox.migratePhotosToDrive(20);
+  assert.strictEqual(second.migrated, 1, 'editor run resumes the remainder');
+  assert.strictEqual(second.remaining, 0);
+  const third = sandbox.migratePhotosToDrive();
+  assert.strictEqual(third.migrated, 0, 'idempotent: nothing left to migrate');
+  assert.strictEqual(third.remaining, 0);
+  assert.strictEqual(third.revision, second.revision, 'no bump when nothing migrated');
+  assert.strictEqual(Object.keys(drive.files).length, 6, 'full+thumb per person');
+});
+
+test('Step 2c migratePhotos: partial failure leaves bad person untouched', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  seedColleagues(sandbox, [
+    colleagueRow('p-bad', 'BAD Photo', 'data:image/jpeg;base64,!!!not-base64!!!'),
+    colleagueRow('p1', 'CHAN Tai-man', imgData('good-one')),
+    colleagueRow('p2', 'WONG Siu-ming', imgData('good-two'))
+  ]);
+  const res = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'migratePhotos', limit: 20
+  });
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  assert.strictEqual(res.migrated, 2, 'good people still migrate');
+  assert.strictEqual(res.failed, 1);
+  assert.strictEqual(res.remaining, 1);
+  assert.strictEqual(res.errors.length, 1);
+  assert.strictEqual(res.errors[0].personId, 'p-bad');
+  const bad = colleagueSheetRow(ss, 'p-bad');
+  assert.strictEqual(bad.slice(7, 15).join(''),
+    'data:image/jpeg;base64,!!!not-base64!!!', 'bad person chunks untouched');
+  assert.strictEqual(bad[21], '');
+  assert.ok(colleagueSheetRow(ss, 'p1')[21]);
+  assert.ok(colleagueSheetRow(ss, 'p2')[21]);
+
+  const again = sandbox.migratePhotosToDrive(20);
+  assert.strictEqual(again.migrated, 0, 'second run migrates 0');
+  assert.strictEqual(again.failed, 1, 'bad person still reported');
+  assert.strictEqual(again.remaining, 1);
+});
+
+test('Step 2c v2 save: Drive fields preserved, same-hash chunks dropped, legacy update clears fileIds', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  const photo = imgData('migrated-photo');
+  let rev = seedColleagues(sandbox, [colleagueRow('p1', 'CHAN Tai-man', photo)]);
+  const mig = sandbox.migratePhotosToDrive(20);
+  assert.strictEqual(mig.migrated, 1);
+  rev = mig.revision;
+  const before = colleagueSheetRow(ss, 'p1');
+  assert.ok(before[21]);
+
+  function v2Save(chunks, nickname) {
+    const row = colleagueRow('p1', 'CHAN Tai-man', chunks);
+    row[2] = nickname;
+    return post(sandbox, {
+      pwd: 'XXXX', schemaVersion: 2, action: 'syncWorkbook', baseRevision: rev,
+      sheets: { Colleagues: [COL_HEADERS.slice(), row] }
+    });
+  }
+
+  // Snapshot-blanked client: empty chunks must not wipe the Drive photo.
+  let res = v2Save('', 'Ah Man');
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  rev = res.revision;
+  let row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row[2], 'Ah Man');
+  assert.strictEqual(row[21], before[21], 'ImageFileId preserved');
+  assert.strictEqual(row[22], before[22], 'ImageThumbFileId preserved');
+  assert.strictEqual(row[23], before[23], 'ImageHash preserved');
+  assert.strictEqual(row[24], before[24], 'ImageVersion preserved');
+  assert.strictEqual(row.slice(7, 15).join(''), '');
+
+  // Old client re-sending the same photo body: chunks dropped, Drive kept.
+  res = v2Save(photo, 'Ah Man 2');
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  rev = res.revision;
+  row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row.slice(7, 15).join(''), '', 'same-hash chunks not resurrected');
+  assert.strictEqual(row[21], before[21]);
+  assert.strictEqual(row[24], before[24], 'no ImageVersion bump for same photo');
+
+  // Old client with a different photo: legacy update wins, Drive ids cleared.
+  const newPhoto = imgData('brand-new-legacy-photo');
+  res = v2Save(newPhoto, 'Ah Man 3');
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row.slice(7, 15).join(''), newPhoto, 'legacy chunks kept');
+  assert.strictEqual(row[21], '', 'stale ImageFileId cleared');
+  assert.strictEqual(row[22], '', 'stale ImageThumbFileId cleared');
+  assert.strictEqual(row[23], sandbox.hashContent_(newPhoto));
+  assert.strictEqual(row[24], before[24] + 1, 'ImageVersion bumped');
+  const img = get(sandbox, { mode: 'image', id: 'p1', kind: 'full' });
+  assert.strictEqual(img.source, 'legacy');
+  assert.strictEqual(img.dataUrl, newPhoto, 'stale Drive copy is never served');
+});
+
+test('Step 2c applyOps imageData: Drive failure falls back to chunks; empty deletes', () => {
+  const { sandbox, ss, drive } = createMockGasEnv();
+  seedColleagues(sandbox, [colleagueRow('p1', 'CHAN Tai-man', imgData('seed-photo'))]);
+  drive.failCreateFolder = true;
+  const body = imgData('fallback-photo');
+  const res = applyOps(sandbox, 'batch-fallback', [
+    { opId: 'f1', entityType: 'person', entityId: 'p1', kind: 'upsert',
+      baseVersion: 1, patch: { imageData: body } }
+  ]);
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  assert.strictEqual(res.applied[0].imageStored, 'chunks');
+  let row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row.slice(7, 15).join(''), body, 'photo kept as chunks');
+  assert.strictEqual(row[21], '');
+  assert.strictEqual(row[23], sandbox.hashContent_(body));
+  assert.strictEqual(row[24], 2);
+
+  const del = applyOps(sandbox, 'batch-img-delete', [
+    { opId: 'f2', entityType: 'person', entityId: 'p1', kind: 'upsert',
+      baseVersion: 2, patch: { imageData: '' } }
+  ]);
+  assert.strictEqual(del.applied[0].imageStored, 'deleted');
+  row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row.slice(7, 15).join(''), '');
+  assert.strictEqual(row[23], '');
+  assert.strictEqual(row[24], 3);
+  const changes = get(sandbox, { mode: 'changes', since: String(res.revision) });
+  assert.strictEqual(changes.ops[0].patch.imageDeleted, true);
+});
+
+test('Step 2c applyOps imageData delete trashes Drive files', () => {
+  const { sandbox, ss, drive } = createMockGasEnv();
+  seedColleagues(sandbox, [colleagueRow('p1', 'CHAN Tai-man', '')]);
+  const up = applyOps(sandbox, 'batch-up-drive', [
+    { opId: 'u1', entityType: 'person', entityId: 'p1', kind: 'upsert',
+      baseVersion: 1, patch: { imageData: imgData('drive-via-ops') } }
+  ]);
+  assert.strictEqual(up.applied[0].imageStored, 'drive');
+  const row = colleagueSheetRow(ss, 'p1');
+  const fileId = row[21];
+  const thumbId = row[22];
+  const del = applyOps(sandbox, 'batch-del-drive', [
+    { opId: 'u2', entityType: 'person', entityId: 'p1', kind: 'upsert',
+      baseVersion: 2, patch: { imageData: null } }
+  ]);
+  assert.strictEqual(del.applied[0].imageStored, 'deleted');
+  assert.strictEqual(drive.files[fileId]._trashed, true);
+  assert.strictEqual(drive.files[thumbId]._trashed, true);
+  assert.strictEqual(colleagueSheetRow(ss, 'p1')[21], '');
+});
+
+test('Step 2c setup ensures Drive folder; Drive failure does not fail setup', () => {
+  const ok = createMockGasEnv();
+  const okRes = ok.sandbox.setup();
+  assert.strictEqual(okRes.success, true);
+  assert.ok(okRes.photosFolderId);
+  assert.match(okRes.note, /PostgldPhotos/);
+  assert.strictEqual(ok.scriptProperties.POSTGLD_PHOTOS_FOLDER_ID, okRes.photosFolderId);
+  assert.strictEqual(ok.scriptProperties.POSTGLD_PHOTOS_FOLDER_STATUS, 'ok');
+  assert.strictEqual(ok.sandbox._getPhotosFolder_(false).getId(), okRes.photosFolderId);
+
+  const denied = createMockGasEnv();
+  denied.drive.failCreateFolder = true;
+  const deniedRes = denied.sandbox.setup();
+  assert.strictEqual(deniedRes.success, true, 'setup survives Drive auth failure');
+  assert.strictEqual(deniedRes.photosFolderId, '');
+  assert.match(deniedRes.note, /NOT created/);
+  assert.match(denied.scriptProperties.POSTGLD_PHOTOS_FOLDER_STATUS, /^error: /);
+  assert.strictEqual(denied.projectTriggers.length, 1, 'trigger still installed');
+  assert.strictEqual(denied.sandbox._getPhotosFolder_(false), null,
+    'create=false returns null when folder unavailable');
 });
