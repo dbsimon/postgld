@@ -406,3 +406,6 @@ tombstones; canonical/snapshot GETs and readable generation exclude
 tombstoned rows. Link ops rebuild the Config supersession maps from
 `Links` so v2 clients stay consistent. v2 `syncWorkbook` remains accepted
 (deprecated) during transition.
+
+## Step 2c photo storage
+Migrated colleague photos live in Drive folder `PostgldPhotos` (`<personId>-full.jpg`, `<personId>-thumb.jpg`); Colleagues stores `ImageFileId/ImageThumbFileId/ImageHash/ImageVersion` and legacy `Image Data 1..8` are cleared only after Drive read-back verification. `GET mode=image&id=&kind=thumb|full` serves Drive with legacy-chunk fallback. v2 saves preserve Drive fields when chunks are empty; a differing legacy chunk photo clears stale fileIds.
