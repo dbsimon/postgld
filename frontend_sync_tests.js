@@ -278,3 +278,150 @@ test('app.js validation lookup is identity-keyed and stale-guarded (source)', ()
   assert.ok(app.includes("action: 'applyOps'"), 'delta save path present');
   assert.ok(app.includes('mode\', \'revision\''), 'revision pre-check present');
 });
+
+// ---- Step 2c Drive photos ---------------------------------------------------
+test('photo cache key / needsPhotoFetch / thumb plan (pure)', () => {
+  assert.strictEqual(sync.photoCacheKey('p1', 3), 'p1@3');
+  assert.strictEqual(sync.photoCacheKey('p1', undefined), 'p1@0');
+  assert.strictEqual(sync.photoCacheKey('p1', '2'), 'p1@2');
+  const meta = { personId: 'p1', imageFileId: 'f1', imageHash: 'H1', imageVersion: 2 };
+  assert.strictEqual(sync.needsPhotoFetch(meta, null, 'thumb'), true, 'cache miss');
+  assert.strictEqual(sync.needsPhotoFetch({}, null, 'thumb'), false, 'no Drive photo');
+  assert.strictEqual(sync.needsPhotoFetch(null, null, 'thumb'), false);
+  const cached = { hash: 'H1', imageVersion: 2, thumb: 'data:t', full: '' };
+  assert.strictEqual(sync.needsPhotoFetch(meta, cached, 'thumb'), false, 'thumb hit');
+  assert.strictEqual(sync.needsPhotoFetch(meta, cached, 'full'), true, 'full missing');
+  assert.strictEqual(sync.needsPhotoFetch(meta, { ...cached, full: 'data:f' }, 'full'), false);
+  assert.strictEqual(sync.needsPhotoFetch(meta, { ...cached, hash: 'H0' }, 'thumb'), true, 'hash mismatch');
+  assert.strictEqual(sync.needsPhotoFetch(meta, { ...cached, imageVersion: 1 }, 'thumb'), true, 'version mismatch');
+  // Hash-only meta (no fileId yet) still fetches; version 0 does not force.
+  assert.strictEqual(sync.needsPhotoFetch({ imageHash: 'H1' }, { hash: 'H1', thumb: 'x' }, 'thumb'), false);
+  assert.deepStrictEqual(sync.planThumb(400, 200, 160),
+    { generate: true, scale: 0.4, width: 160, height: 80 });
+  assert.strictEqual(sync.planThumb(100, 50, 160).generate, false, 'never upscale');
+  assert.deepStrictEqual(
+    (({ width, height }) => ({ width, height }))(sync.planThumb(100, 50, 160)),
+    { width: 100, height: 50 });
+});
+
+test('server-hash marker survives normalise/fingerprint; body hash match', () => {
+  const marker = sync.serverPhotoMarker('abc123==');
+  assert.strictEqual(marker, 'imghash:abc123==');
+  assert.strictEqual(sync.imageMarker(marker), marker, 'marker passthrough');
+  assert.ok(sync.isServerPhotoMarker(marker));
+  assert.ok(!sync.isServerPhotoMarker('data:image/jpeg;base64,AAAA'));
+  const snap = {
+    images: { 'Mr CHAN Tai-man': marker },
+    colleaguesMeta: { 'Mr CHAN Tai-man': { personId: 'p1', imageHash: 'abc123==', imageFileId: 'f1', imageVersion: 1 } }
+  };
+  assert.strictEqual(sync.normaliseSnapshot(snap).images['Mr CHAN Tai-man'], marker);
+  assert.strictEqual(sync.fingerprintSnapshot(snap), sync.fingerprintSnapshot(JSON.parse(JSON.stringify(snap))));
+  const body = 'data:image/jpeg;base64,AAAA';
+  assert.ok(sync.bodyMatchesImageHash(body, sync.imageMarker(body)));
+  assert.ok(!sync.bodyMatchesImageHash(body, 'sha256-digest'));
+  assert.ok(!sync.bodyMatchesImageHash('', sync.imageMarker(body)));
+});
+
+test('buildOps: adopted Drive photo never re-sends; edit/delete still ops', () => {
+  const meta = { personId: 'p1', version: 4, imageVersion: 2, imageHash: 'H1', imageFileId: 'f1' };
+  const base = { images: { 'Mr CHAN Tai-man': 'imghash:H1' }, colleaguesMeta: { 'Mr CHAN Tai-man': meta } };
+  // Cloud photo adopted via feed/canonical (marker changed, no body held).
+  const adopted = { images: { 'Mr CHAN Tai-man': 'imghash:H2' },
+    colleaguesMeta: { 'Mr CHAN Tai-man': { ...meta, imageHash: 'H2', imageVersion: 3 } } };
+  assert.deepStrictEqual(sync.buildOps(base, adopted, { imageBodies: {} }).ops, []);
+  assert.deepStrictEqual(sync.buildOps(base, base, { imageBodies: {} }).ops, []);
+  // Local edit (real body) over a Drive photo -> legacy imageData op.
+  const edited = { images: { 'Mr CHAN Tai-man': 'data:image/jpeg;base64,BBBB' },
+    colleaguesMeta: { 'Mr CHAN Tai-man': meta } };
+  const editOps = sync.buildOps(base, edited,
+    { imageBodies: { 'Mr CHAN Tai-man': 'data:image/jpeg;base64,BBBB' } }).ops;
+  assert.strictEqual(editOps.length, 1);
+  assert.strictEqual(editOps[0].patch.imageData, 'data:image/jpeg;base64,BBBB');
+  assert.strictEqual(editOps[0].baseImageVersion, 2);
+  // Local deletion of a Drive photo -> imageData:'' op.
+  const deleted = { colleaguesMeta: { 'Mr CHAN Tai-man': meta } };
+  const delOps = sync.buildOps(base, deleted, { imageBodies: {} }).ops;
+  assert.strictEqual(delOps.length, 1);
+  assert.strictEqual(delOps[0].patch.imageData, '');
+});
+
+test('applyChangeOps: imageChanged with identity folds in, no full sync', () => {
+  const base = {
+    images: { 'Mr CHAN Tai-man': 'imghash:H1' },
+    colleaguesMeta: { 'Mr CHAN Tai-man': { personId: 'p1', version: 4, imageVersion: 1, imageHash: 'H1', imageFileId: 'f1' } }
+  };
+  const feed = sync.applyChangeOps(base, [
+    { entityType: 'person', entityId: 'p1', kind: 'upsert', newVersion: 5,
+      patch: { imageChanged: true, imageHash: 'H2', imageFileId: 'f2', imageVersion: 2 } }
+  ]);
+  assert.strictEqual(feed.needsFullSync, false);
+  assert.strictEqual(feed.snapshot.images['Mr CHAN Tai-man'], 'imghash:H2');
+  assert.strictEqual(feed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].imageHash, 'H2');
+  assert.strictEqual(feed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].imageVersion, 2);
+  assert.deepStrictEqual(feed.photoInvalidations,
+    [{ personId: 'p1', imageVersion: 2, imageHash: 'H2', imageFileId: 'f2', deleted: false }]);
+  // Deletion via explicit empty hash.
+  const delFeed = sync.applyChangeOps(feed.snapshot, [
+    { entityType: 'person', entityId: 'p1', kind: 'upsert', newVersion: 6,
+      patch: { imageChanged: true, imageHash: '', imageVersion: 3 } }
+  ]);
+  assert.strictEqual(delFeed.needsFullSync, false);
+  assert.strictEqual(delFeed.snapshot.images['Mr CHAN Tai-man'], undefined);
+  assert.strictEqual(delFeed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].imageHash, undefined);
+  // Bare imageChanged (pre-2c feed) still needs full sync + invalidation.
+  const bare = sync.applyChangeOps(base, [
+    { entityType: 'person', entityId: 'p1', kind: 'upsert', newVersion: 5, patch: { imageChanged: true } }
+  ]);
+  assert.strictEqual(bare.needsFullSync, true);
+  assert.strictEqual(bare.photoInvalidations.length, 1);
+});
+
+test('photoInvalidationsFromOps: dedupe last-wins, deletes, ignores others', () => {
+  const inv = sync.photoInvalidationsFromOps([
+    { entityType: 'movement', entityId: 'm1', kind: 'upsert', patch: { imageChanged: true } },
+    { entityType: 'person', entityId: 'p1', kind: 'upsert', patch: { Nickname: 'x' } },
+    { entityType: 'person', entityId: 'p1', kind: 'upsert', patch: { imageChanged: true, imageVersion: 2, imageHash: 'H2' } },
+    { entityType: 'person', entityId: 'p1', kind: 'upsert', patch: { imageChanged: true, imageVersion: 3, imageHash: 'H3' } },
+    { entityType: 'person', entityId: 'p2', kind: 'delete', patch: {} },
+    { entityType: 'person', entityId: 'p3', kind: 'upsert', patch: { imageData: '(redacted)' } }
+  ]);
+  assert.strictEqual(inv.length, 3);
+  assert.strictEqual(inv.find((i) => i.personId === 'p1').imageHash, 'H3');
+  assert.strictEqual(inv.find((i) => i.personId === 'p2').deleted, true);
+  assert.ok(inv.find((i) => i.personId === 'p3'));
+});
+
+test('app.js/index 2c wiring (source assertions)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const index = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const bootstrap = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
+  assert.ok(app.includes("indexedDB.open('postgld-sync', 2)"), 'IDB v2');
+  assert.ok(app.includes("createObjectStore('photos')"), 'photos store added');
+  assert.ok(app.includes("createObjectStore('kv')"), 'kv store preserved on upgrade');
+  assert.ok(app.includes("action: 'imageUpload'") && app.includes("action: 'imageDelete'"));
+  assert.ok(app.includes("action: 'migratePhotos', limit: 20"));
+  assert.ok(app.includes('IMAGE_VERSION_CONFLICT'), 'photo conflict handled');
+  assert.ok(app.includes('_isUnknownActionResult'), 'old-GAS fallback');
+  assert.ok(app.includes('data-person-id'), 'lazy placeholder identity');
+  assert.ok(app.includes('_mergeRemoteImages'), 'canonical GET never wipes bodies');
+  assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
+  assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
+  assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
+  assert.ok(bootstrap.includes("'2c-20261214'"), 'cache-bust 2c');
+  assert.ok(index.includes('login-bootstrap.js?v=2c-20261214'));
+});
+
+test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
+  const base = {
+    images: { 'Mr CHAN Tai-man': 'imghash:H1' },
+    colleaguesMeta: { 'Mr CHAN Tai-man': { personId: 'p1', version: 7, imageVersion: 1, imageHash: 'H1', imageFileId: 'f1' } }
+  };
+  const feed = sync.applyChangeOps(base, [
+    { entityType: 'person', entityId: 'p1', kind: 'image', newVersion: 2,
+      patch: { imageChanged: true, imageHash: 'H2', imageVersion: 2 } }
+  ]);
+  assert.strictEqual(feed.needsFullSync, false);
+  assert.strictEqual(feed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].version, 7);
+  assert.strictEqual(feed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].imageVersion, 2);
+  assert.strictEqual(feed.snapshot.images['Mr CHAN Tai-man'], 'imghash:H2');
+});
