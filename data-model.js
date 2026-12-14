@@ -725,9 +725,15 @@ function clearAdminOverrides() {
   try { localStorage.setItem('sys_admin_overrides_pro', '{}'); } catch(e) {}
 }
 
+// While seedCanonicalFromFlat rebuilds the stores, per-movement validation
+// must NOT run validateMovementV2: that revalidates ALL records, so seeding
+// N movements cost N full validations (1083 x validateAllRecords — the
+// edit-freeze). Seed validates once, in batch, after the loop instead.
+var _seedingCanonical = false;
+
 function validateMovement(rec) {
   var allRecords = typeof records !== 'undefined' ? records : [];
-  if (typeof validateMovementV2 === 'function') {
+  if (!_seedingCanonical && typeof validateMovementV2 === 'function') {
     return validateMovementV2(rec, allRecords);
   }
   var issues = [];
@@ -750,11 +756,35 @@ function validateMovement(rec) {
 function seedCanonicalFromFlat(recordsArray) {
   if (!recordsArray) return;
   PersonStore = {}; PostStore = {}; DeptStore = {}; MovementStore = []; NoticeStore = {};
-  for (var i = 0; i < recordsArray.length; i++) {
-    createMovement(recordsArray[i], 'import');
+  var seeded = [];
+  _seedingCanonical = true;
+  try {
+    for (var i = 0; i < recordsArray.length; i++) {
+      seeded.push(createMovement(recordsArray[i], 'import'));
+    }
+  } finally {
+    _seedingCanonical = false;
   }
   resolveNoticeStatuses();
   applyMetadata();
+  // One batch validation for the whole seed (was: one full validation per
+  // movement inside createMovement). Results are index-aligned with
+  // recordsArray; deduped cores share a movement, last assignment wins.
+  if (typeof validateAllRecords === 'function' && recordsArray.length) {
+    try {
+      var full = validateAllRecords(recordsArray, {
+        adminOverride: (typeof adminOverrides !== 'undefined' ? adminOverrides : {})
+      });
+      for (var j = 0; j < seeded.length && j < full.results.length; j++) {
+        var mov = seeded[j], res = full.results[j];
+        if (!mov || !res) continue;
+        mov.validationStatus = res.severity || 'ok';
+        mov.validationIssues = (res.issues || []).map(function(iss) {
+          return '[' + iss.ruleId + '] ' + iss.message;
+        });
+      }
+    } catch (e) { /* single-record statuses from createMovement remain */ }
+  }
 }
 
 function applyMetadata() {
@@ -805,6 +835,31 @@ function exportCanonicalToFlat() {
   return flat;
 }
 
+// personImages can hold many base64 bodies; JSON.stringify + localStorage
+// write of the whole map on every edit was a visible freeze. Persist only
+// when a cheap sampled signature changes (name + length + head/mid/tail
+// slices per body). Photo upload/remove persist directly in app.js, and
+// Drive/IndexedDB are authoritative for migrated photos, so a sampled
+// signature is safe for this local cache.
+var _lastPersistedImagesSig = null;
+function _personImagesSignature() {
+  var names = Object.keys(personImages || {}).sort();
+  var parts = [String(names.length)];
+  for (var i = 0; i < names.length; i++) {
+    var body = String(personImages[names[i]] || '');
+    var mid = Math.floor(body.length / 2);
+    parts.push(names[i] + ':' + body.length + ':' +
+      body.slice(0, 48) + body.slice(mid, mid + 48) + body.slice(-48));
+  }
+  return parts.join('|');
+}
+function _persistPersonImagesIfChanged() {
+  var sig = _personImagesSignature();
+  if (sig === _lastPersistedImagesSig) return;
+  _lastPersistedImagesSig = sig;
+  try { localStorage.setItem('sys_person_images_pro', JSON.stringify(personImages)); } catch (e) {}
+}
+
 function syncMetadataToLegacy() {
   for (var id in PersonStore) {
     var p = PersonStore[id];
@@ -814,7 +869,7 @@ function syncMetadataToLegacy() {
   }
   localStorage.setItem('sys_person_nicknames_pro', JSON.stringify(personNicknames));
   localStorage.setItem('sys_person_notes_pro',     JSON.stringify(personNotes));
-  localStorage.setItem('sys_person_images_pro',    JSON.stringify(personImages));
+  _persistPersonImagesIfChanged();
   for (var pid in PostStore) {
     var po = PostStore[pid];
     if (po.roleNote && po.title) roleNotes[po.title + '||'] = po.roleNote;
@@ -958,9 +1013,12 @@ function getValidationSummary() {
   return { total: MovementStore.length, ok: ok, warning: warn, error: err, unreviewed: unreviewed, issues: [], errorsBlocking: err };
 }
 
-function syncCanonicalStores(recordsArray) {
+function syncCanonicalStores(recordsArray, options) {
   seedCanonicalFromFlat(recordsArray);
-  syncMetadataToLegacy();
+  // Honour skipMetadataPersist (app.js saveEdit passes it): a movement edit
+  // does not change nicknames/notes/images/role notes, so re-persisting
+  // them (photo bodies included) per edit was pure freeze.
+  if (!options || !options.skipMetadataPersist) syncMetadataToLegacy();
   _persistMovementSupersessionLinks();
 }
 
