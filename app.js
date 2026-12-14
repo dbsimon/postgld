@@ -57,9 +57,244 @@ let syncState = {
     remoteCount: 0,
     localCount: records.length,
     error: null,
+    // Display hint only. The authoritative base for saves is _tabBaseRevision,
+    // bound to the snapshot this tab loaded; shared localStorage is never
+    // re-read at save time (another tab may have advanced it).
     revision: Number(localStorage.getItem('sys_sync_revision') || 0)
 };
 var _pendingSyncConflict = null;
+var _tabId = 'tab-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+var _tabBaseRevision = syncState.revision;
+var _tabRevisionKnown = localStorage.getItem('sys_sync_revision') !== null;
+var _baseStale = false;
+var _baseSnapshot = null;
+var _baseSnapshotRevision = null;
+var _lastRemoteMeta = null;
+var _syncChannel = null;
+
+function _setTabBaseRevision(revision) {
+    if (revision === undefined || revision === null || isNaN(Number(revision))) return;
+    _tabBaseRevision = Number(revision);
+    _tabRevisionKnown = true;
+    _baseStale = false;
+    syncState.revision = _tabBaseRevision;
+    try { localStorage.setItem('sys_sync_revision', String(_tabBaseRevision)); } catch (e) {}
+}
+
+// ---- sync snapshots (Step 1b) ---------------------------------------------
+function _localSyncSnapshot() {
+    var meta = _lastRemoteMeta || {};
+    var metaRecords = meta.recordsById || {};
+    var enriched = (records || []).map(function(r) {
+        var m = (typeof _resolveCanonicalMovement === 'function') ? _resolveCanonicalMovement(r) : null;
+        var id = r._movementId || (m && m.movementId) || '';
+        var rm = (id && metaRecords[id]) || {};
+        var notice = (m && typeof NoticeStore !== 'undefined' && NoticeStore[m.noticeId]) || null;
+        return {
+            _movementId: id, name: r.name, from_post: r.from_post, from_dept: r.from_dept,
+            to_post: r.to_post, to_dept: r.to_dept, date: r.date, dateISO: r.dateISO,
+            remark: r.remark, posting_notice: r.posting_notice,
+            supersededFlag: r.supersededFlag !== undefined ? r.supersededFlag : (m && m.supersededFlag),
+            cancelledFlag: r.cancelledFlag !== undefined ? r.cancelledFlag : (m && m.cancelledFlag),
+            actingFlag: (m && m.actingFlag) || rm.actingFlag,
+            remarkType: (m && m.parsedRemarkType) || rm.remarkType || '',
+            reviewStatus: rm.reviewStatus || (m && m.reviewStatus) || 'unreviewed',
+            validationStatus: rm.validationStatus || (m && m.validationStatus) || 'ok',
+            validationIssues: rm.validationIssues || (m && m.validationIssues) || '',
+            sourceType: rm.sourceType || (m && m.sourceType) || '',
+            noticeStatus: rm.noticeStatus || (notice && notice.status) || '',
+            noticeSupersededBy: rm.noticeSupersededBy || (notice && notice.supersededByNoticeId) || '',
+            personId: (m && m.personId) || rm.personId || '',
+            fromPostId: (m && m.fromPostId) || rm.fromPostId || '',
+            fromDeptId: (m && m.fromDeptId) || rm.fromDeptId || '',
+            toPostId: (m && m.toPostId) || rm.toPostId || '',
+            toDeptId: (m && m.toDeptId) || rm.toDeptId || '',
+            noticeId: (m && m.noticeId) || rm.noticeId || ''
+        };
+    });
+    var colleaguesMeta = {};
+    if (typeof PersonStore !== 'undefined') {
+        Object.keys(PersonStore).forEach(function(id) {
+            var person = PersonStore[id];
+            var rm2 = (meta.colleaguesMeta || {})[person.name] || {};
+            colleaguesMeta[person.name] = {
+                personId: rm2.personId || id,
+                contactUrl: rm2.contactUrl || person.contactUrl || '',
+                inferredRank: rm2.inferredRank || person.inferredRank || '',
+                imageFilename: rm2.imageFilename || ''
+            };
+        });
+    }
+    Object.keys(meta.colleaguesMeta || {}).forEach(function(name) {
+        if (!colleaguesMeta[name]) colleaguesMeta[name] = meta.colleaguesMeta[name];
+    });
+    var postsMeta = {};
+    var occupancy = {};
+    try { if (typeof getCurrentOccupancy === 'function') occupancy = getCurrentOccupancy() || {}; } catch (e) {}
+    var postTitleRank = {};
+    if (typeof PostStore !== 'undefined') {
+        Object.keys(PostStore).forEach(function(id) {
+            var post = PostStore[id];
+            if (post && post.title && !postTitleRank[post.title]) postTitleRank[post.title] = post.rankGroup || '';
+        });
+    }
+    var postKeys = {};
+    Object.keys(occupancy).forEach(function(k) { postKeys[k] = 1; });
+    Object.keys(roleNotes || {}).forEach(function(k) { postKeys[k] = 1; });
+    Object.keys(postOverrides || {}).forEach(function(k) { postKeys[k] = 1; });
+    Object.keys(meta.postsMeta || {}).forEach(function(k) { postKeys[k] = 1; });
+    Object.keys(postKeys).forEach(function(key) {
+        var entry = occupancy[key] || {};
+        var holder = entry.substantiveHolder || entry.actingHolder || null;
+        var rm3 = (meta.postsMeta || {})[key] || {};
+        var title = key.split('||')[0] || '';
+        postsMeta[key] = {
+            postId: rm3.postId || ((typeof hashId === 'function') ? hashId(title + '||' + (key.split('||')[1] || '')) : ''),
+            rankGroup: rm3.rankGroup || postTitleRank[title] || '',
+            status: postOverrides[key] === 'deleted' ? 'deleted' : (rm3.status || 'active'),
+            holder: holder ? (holder.name || '') : (rm3.holder || ''),
+            since: entry.heldSince || rm3.since || ''
+        };
+    });
+    var noticesMeta = {};
+    if (typeof NoticeStore !== 'undefined') {
+        Object.keys(NoticeStore).forEach(function(id) {
+            var n = NoticeStore[id];
+            var rm4 = (meta.noticesMeta || {})[n.noticeNumber] || {};
+            noticesMeta[n.noticeNumber] = {
+                noticeId: rm4.noticeId || id,
+                status: rm4.status || n.status || '',
+                supersededBy: rm4.supersededBy || n.supersededByNoticeId || '',
+                reviewStatus: rm4.reviewStatus || n.reviewStatus || '',
+                sourceFile: rm4.sourceFile || n.sourceFile || ''
+            };
+        });
+    }
+    Object.keys(meta.noticesMeta || {}).forEach(function(pn) {
+        if (!noticesMeta[pn]) noticesMeta[pn] = meta.noticesMeta[pn];
+    });
+    return {
+        records: enriched, nicknames: personNicknames, notes: personNotes,
+        images: personImages, roleNotes: roleNotes, overrides: postOverrides,
+        supersessionLinks: (typeof _supersessionLinks === 'object' ? _supersessionLinks : {}),
+        movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object' ? _movementSupersessionLinks : {}),
+        adminOverrides: (typeof _adminOverrides === 'object' ? _adminOverrides : {}),
+        actingTagOverrides: actingTagOverrides,
+        colleaguesMeta: colleaguesMeta, postsMeta: postsMeta, noticesMeta: noticesMeta
+    };
+}
+
+function _remoteSyncSnapshot(data) {
+    data = data || {};
+    return {
+        records: data.records || [], nicknames: data.nicknames || {}, notes: data.notes || {},
+        images: data.images || {}, roleNotes: data.roleNotes || {}, overrides: data.overrides || {},
+        supersessionLinks: data.supersessionLinks || {},
+        movementSupersessionLinks: data.movementSupersessionLinks || {},
+        // Local-only overrides are not stored in the cloud; mirror current
+        // values so they never appear as a cloud/local difference.
+        adminOverrides: (typeof _adminOverrides === 'object' ? _adminOverrides : {}),
+        actingTagOverrides: actingTagOverrides,
+        colleaguesMeta: data.colleaguesMeta || {}, postsMeta: data.postsMeta || {},
+        noticesMeta: data.noticesMeta || {}
+    };
+}
+
+// ---- base snapshot persistence (IndexedDB, in-memory fallback) -------------
+function _idbBaseSnapshot(mode, value) {
+    return new Promise(function(resolve) {
+        try {
+            if (typeof indexedDB === 'undefined') { resolve(null); return; }
+            var req = indexedDB.open('postgld-sync', 1);
+            req.onupgradeneeded = function() { req.result.createObjectStore('kv'); };
+            req.onerror = function() { resolve(null); };
+            req.onsuccess = function() {
+                try {
+                    var db = req.result;
+                    var tx = db.transaction('kv', mode === 'put' ? 'readwrite' : 'readonly');
+                    var store = tx.objectStore('kv');
+                    var op = mode === 'put' ? store.put(value, 'baseSnapshot') : store.get('baseSnapshot');
+                    op.onsuccess = function() { resolve(op.result || null); db.close(); };
+                    op.onerror = function() { resolve(null); db.close(); };
+                } catch (e) { resolve(null); }
+            };
+        } catch (e) { resolve(null); }
+    });
+}
+
+function _storeBaseSnapshot(snapshot, revision) {
+    if (!snapshot || typeof PostgldSync === 'undefined') return;
+    _baseSnapshot = PostgldSync.normaliseSnapshot(snapshot);
+    _baseSnapshotRevision = (revision === undefined || revision === null) ? _tabBaseRevision : Number(revision);
+    _idbBaseSnapshot('put', { revision: _baseSnapshotRevision, snapshot: _baseSnapshot, savedAt: new Date().toISOString() });
+}
+
+function _loadBaseSnapshot() {
+    _idbBaseSnapshot('get').then(function(stored) {
+        if (stored && stored.snapshot && !_baseSnapshot) {
+            _baseSnapshot = stored.snapshot;
+            _baseSnapshotRevision = stored.revision;
+        }
+    });
+}
+
+// ---- cross-tab notification -------------------------------------------------
+function _onOtherTabSaved(revision) {
+    revision = Number(revision);
+    if (isNaN(revision) || revision === _tabBaseRevision) return;
+    _baseStale = true;
+    setSyncStatus('stale');
+    setGdriveStatus('另一分頁已儲存至雲端版本 #' + revision + '；本分頁仍基於版本 #' + _tabBaseRevision + '。本機編輯未被覆蓋；儲存時會先顯示衝突供你選擇。', 'text-amber-600');
+    showToast('另一分頁已儲存（雲端版本 #' + revision + '）。本分頁資料未被覆蓋。', 'warning', 8000);
+}
+
+function _broadcastSaved(revision) {
+    try {
+        if (_syncChannel) _syncChannel.postMessage({ type: 'saved', revision: Number(revision), tabId: _tabId });
+    } catch (e) {}
+}
+
+function _initSyncChannel() {
+    try {
+        if (typeof BroadcastChannel !== 'undefined') {
+            _syncChannel = new BroadcastChannel('postgld-sync');
+            _syncChannel.onmessage = function(ev) {
+                var msg = ev && ev.data;
+                if (msg && msg.type === 'saved' && msg.tabId !== _tabId) _onOtherTabSaved(msg.revision);
+            };
+        }
+    } catch (e) { _syncChannel = null; }
+    try {
+        window.addEventListener('storage', function(ev) {
+            if (ev && ev.key === 'sys_sync_revision' && ev.newValue !== null) {
+                _onOtherTabSaved(Number(ev.newValue));
+            }
+        });
+    } catch (e) {}
+}
+
+// ---- operationId idempotency -------------------------------------------------
+function _newOperationId() {
+    try {
+        if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+    } catch (e) {}
+    return 'op-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+}
+
+function _pendingOperationId(payloadFingerprint) {
+    try {
+        var stored = JSON.parse(localStorage.getItem('sys_pending_operation') || 'null');
+        if (stored && stored.id && stored.fp === payloadFingerprint) return stored.id;
+    } catch (e) {}
+    var id = _newOperationId();
+    try { localStorage.setItem('sys_pending_operation', JSON.stringify({ id: id, fp: payloadFingerprint })); } catch (e) {}
+    return id;
+}
+
+function _clearPendingOperation() {
+    try { localStorage.removeItem('sys_pending_operation'); } catch (e) {}
+}
+
 
 let _remoteSyncInProgress = false;
 let _startupSyncComplete = false;
@@ -182,14 +417,51 @@ function sliceMovementForStatusCheck(record, noticeId) {
 var _currentTab = null;
 var _renderDirty = { database: true, current: true, history: true };
 var _dateKeyCache = {};
+var _dataVersion = 0;
+var _validatedDataVersion = -1;
+var _validatedOverridesKey = null;
+var _searchTextCache = new Map();
+var _searchTextCacheVersion = -1;
+
+function _bumpDataVersion() {
+    _dataVersion++;
+    _searchTextCache = new Map();
+    _searchTextCacheVersion = _dataVersion;
+}
 
 function _invalidateAllCaches() {
     _canonicalMovementIndex = null;
     _renderDirty.database = true;
     _renderDirty.current = true;
     _renderDirty.history = true;
-    _dateKeyCache = {};
+    // _dateKeyCache is a pure function of the raw date string; keep it.
+    _bumpDataVersion();
     if (typeof invalidateOccupancyCache === 'function') invalidateOccupancyCache();
+}
+
+function _recordSearchText(r) {
+    var cached = _searchTextCache.get(r);
+    if (cached !== undefined) return cached;
+    var text = [r.name, r.from_post, r.from_dept, r.to_post, r.to_dept,
+        personNicknames[r.name], personNotes[r.name]]
+        .map(function(v) { return (v || '').toLowerCase(); }).join('\0');
+    _searchTextCache.set(r, text);
+    return text;
+}
+
+function _currentRowSearchText(r) {
+    var key = [r.name, r.to_post, r.to_dept, r.posting_notice, r.isVacant, r.isDeleted, r.isActing, r.isFutureIncoming, r.onAttachment].join('\0');
+    var cached = _searchTextCache.get(key);
+    if (cached !== undefined) return cached;
+    var text = [r.name, r.to_post, r.to_dept, r.posting_notice,
+        personNicknames[r.name], personNotes[r.name],
+        roleNotes[getRoleKey(r.to_post, r.to_dept)],
+        r.isVacant ? 'vacant' : '', r.isDeleted ? 'obsolete' : '',
+        r.isActing ? 'acting' : '', r.isFutureIncoming ? 'future' : '',
+        r.onAttachment ? 'attachment' : '']
+        .map(function(v) { return (v || '').toLowerCase(); }).join('\0');
+    _searchTextCache.set(key, text);
+    return text;
 }
 
 function _cachedDateKey(raw) {
@@ -208,15 +480,8 @@ function _getMemoDbRows() {
                  _memoDb.dir !== sortState.direction || _memoDb.recordsLen !== records.length ||
                  _renderDirty.database;
     if (dirty) {
-        var filtered = records.filter(function(r) {
-            var note = (personNotes[r.name] || '').toLowerCase();
-            var nick = (personNicknames[r.name] || '').toLowerCase();
-            return (r.name || '').toLowerCase().indexOf(search) >= 0 ||
-                   (r.from_post || '').toLowerCase().indexOf(search) >= 0 ||
-                   (r.from_dept || '').toLowerCase().indexOf(search) >= 0 ||
-                   (r.to_post || '').toLowerCase().indexOf(search) >= 0 ||
-                   (r.to_dept || '').toLowerCase().indexOf(search) >= 0 ||
-                   nick.indexOf(search) >= 0 || note.indexOf(search) >= 0;
+        var filtered = !search ? records.slice() : records.filter(function(r) {
+            return _recordSearchText(r).indexOf(search) >= 0;
         });
         filtered.sort(function(a, b) {
             var va = a[sortState.key] || '';
@@ -297,19 +562,7 @@ function _getMemoCurrentRows() {
         }
         if (search) {
             rows = rows.filter(function(r) {
-                var note = (personNotes[r.name] || '').toLowerCase();
-                var nick = (personNicknames[r.name] || '').toLowerCase();
-                var pnote = (roleNotes[getRoleKey(r.to_post, r.to_dept)] || '').toLowerCase();
-                return (r.name || '').toLowerCase().indexOf(search) >= 0 ||
-                       (r.to_post || '').toLowerCase().indexOf(search) >= 0 ||
-                       (r.to_dept || '').toLowerCase().indexOf(search) >= 0 ||
-                       (r.posting_notice || '').toLowerCase().indexOf(search) >= 0 ||
-                       (r.isVacant && 'vacant'.indexOf(search) >= 0) ||
-                       (r.isDeleted && 'obsolete'.indexOf(search) >= 0) ||
-                       (r.isActing && 'acting'.indexOf(search) >= 0) ||
-                       (r.isFutureIncoming && 'future'.indexOf(search) >= 0) ||
-                       (r.onAttachment && 'attachment'.indexOf(search) >= 0) ||
-                       nick.indexOf(search) >= 0 || note.indexOf(search) >= 0 || pnote.indexOf(search) >= 0;
+                return _currentRowSearchText(r).indexOf(search) >= 0;
             });
         }
         _memoCurrent = { search: search, key: currentSortState.key, dir: currentSortState.direction, dateKey: asOfDate, result: rows, recordsLen: records.length };
@@ -402,36 +655,52 @@ function _scheduleRender(key, fn) {
     });
 }
 
-function _markDirty(section) {
+// View-dirty: search/sort/date-picker changes. Must not clear the date or
+// validation caches, and must not invalidate validation results.
+function _markViewDirty(section) {
     _renderDirty[section] = true;
-    _validationByIndex = {};
-    _dateKeyCache = {};
 }
 
+function _markDirty(section) {
+    _markViewDirty(section);
+}
+
+// Data-dirty: records/metadata changed.
 function _markAllDirty() {
-    _markDirty('database');
-    _markDirty('current');
-    _markDirty('history');
+    _renderDirty.database = true;
+    _renderDirty.current = true;
+    _renderDirty.history = true;
+    _bumpDataVersion();
 }
 
-function revalidateAll() {
+function revalidateAll(force) {
     if (typeof validateAllRecords !== 'function') return;
     // Always re-read overrides from localStorage to ensure freshness
     try {
         var stored = JSON.parse(localStorage.getItem('sys_admin_overrides_pro') || '{}');
         _adminOverrides = stored;
     } catch(e) { _adminOverrides = {}; }
+    var overridesKey = JSON.stringify(_adminOverrides);
+    if (!force && _validationCache &&
+        _validatedDataVersion === _dataVersion &&
+        _validatedOverridesKey === overridesKey) {
+        updateValidationBadge();
+        return _validationCache;
+    }
     _validationCache = validateAllRecords(records, { adminOverride: _adminOverrides });
+    _validatedDataVersion = _dataVersion;
+    _validatedOverridesKey = overridesKey;
     _buildValidationIndex();
     updateValidationBadge();
+    return _validationCache;
 }
 
 function runBackgroundValidation() {
     _scheduleIdle(function() {
         revalidateAll();
-        _markDirty('database');
-        _markDirty('current');
-        _markDirty('history');
+        _markViewDirty('database');
+        _markViewDirty('current');
+        _markViewDirty('history');
         if (_currentTab === 'database') _scheduleRender('db', renderDatabaseTable);
         if (_currentTab === 'history' && historyTarget && historyTarget.value) renderHistoryView();
     });
@@ -680,6 +949,9 @@ function enterAdminMode() {
 }
 
 _onDocumentReady(function() {
+    _initSyncChannel();
+    _initBreakpointListener();
+    _loadBaseSnapshot();
     var savedKey = localStorage.getItem('deepseek_api_key_pro') || '';
     document.getElementById('apiKey').value = savedKey;
 
@@ -890,59 +1162,16 @@ async function fetchAppsScript(url) {
 }
 
 function _syncFingerprint(data) {
-    var source = data || {
-        records: records, nicknames: personNicknames, notes: personNotes,
-        images: personImages, roleNotes: roleNotes, overrides: postOverrides,
-        supersessionLinks: (typeof _supersessionLinks === 'object' ? _supersessionLinks : {}),
-        movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object' ? _movementSupersessionLinks : {})
-    };
-    function nonEmptyObject(value) {
-        var out = {};
-        Object.keys(value || {}).sort().forEach(function(key) {
-            if (value[key] !== '' && value[key] !== null && value[key] !== undefined) out[key] = value[key];
-        });
-        return out;
-    }
-    var normalizedRecords = (source.records || []).map(function(r) {
-        var movement = (!data && typeof _resolveCanonicalMovement === 'function') ? _resolveCanonicalMovement(r) : null;
-        var date = r.dateISO || r.date || '';
-        if (!r.dateISO && date) { try { date = formatEffectiveDate(date); } catch (e) {} }
-        else if (r.dateISO && r.date) { date = r.date; }
-        var item = {
-            name: r.name || '', from_post: r.from_post || '', from_dept: r.from_dept || '',
-            to_post: r.to_post || '', to_dept: r.to_dept || '', date: date,
-            remark: r.remark || '', posting_notice: r.posting_notice || '',
-            supersededFlag: r.supersededFlag !== undefined ? !!r.supersededFlag : !!(movement && movement.supersededFlag),
-            cancelledFlag: r.cancelledFlag !== undefined ? !!r.cancelledFlag : !!(movement && movement.cancelledFlag)
-        };
-        item._sortKey = item.name + '\0' + item.date + '\0' + item.posting_notice + '\0' + item.to_post + '\0' + item.from_post + '\0' + item.to_dept + '\0' + item.from_dept;
-        return item;
-    });
-    normalizedRecords.sort(function(a, b) {
-        if (a._sortKey < b._sortKey) return -1;
-        if (a._sortKey > b._sortKey) return 1;
-        return 0;
-    });
-    for (var ni = 0; ni < normalizedRecords.length; ni++) delete normalizedRecords[ni]._sortKey;
-    var normalized = {
-        records: normalizedRecords,
-        nicknames: nonEmptyObject(source.nicknames || {}),
-        notes: nonEmptyObject(source.notes || {}),
-        images: nonEmptyObject(source.images || {}),
-        roleNotes: nonEmptyObject(source.roleNotes || {}),
-        overrides: nonEmptyObject(source.overrides || {}),
-        supersessionLinks: source.supersessionLinks || {},
-        movementSupersessionLinks: source.movementSupersessionLinks || {}
-    };
-    var text = JSON.stringify(normalized);
-    var hash = 2166136261;
-    for (var i = 0; i < text.length; i++) { hash ^= text.charCodeAt(i); hash = Math.imul(hash, 16777619); }
-    return (hash >>> 0).toString(36);
+    if (typeof PostgldSync === 'undefined') return '';
+    var snapshot = data ? _remoteSyncSnapshot(data) : _localSyncSnapshot();
+    return PostgldSync.fingerprintSnapshot(snapshot);
 }
 
 function _hasLocalSyncChanges(precomputedLocalFp) {
     var baseline = localStorage.getItem('sys_sync_fingerprint');
-    if (!baseline) {
+    if (!baseline || baseline.indexOf('v2:') !== 0) {
+        // No baseline, or a pre-Step-1b fingerprint that cannot be compared:
+        // assume local data may contain unsaved edits (safe direction).
         return (records || []).length > 0 || Object.keys(personNotes || {}).length > 0 ||
             Object.keys(personImages || {}).length > 0 || Object.keys(personNicknames || {}).length > 0 ||
             Object.keys(roleNotes || {}).length > 0 || Object.keys(postOverrides || {}).length > 0 ||
@@ -951,20 +1180,48 @@ function _hasLocalSyncChanges(precomputedLocalFp) {
     return baseline !== (precomputedLocalFp || _syncFingerprint());
 }
 
-function _rememberSyncBaseline(revision) {
+function _rememberSyncBaseline(revision, snapshot) {
     if (revision !== undefined && revision !== null && !isNaN(Number(revision))) {
-        syncState.revision = Number(revision);
-        localStorage.setItem('sys_sync_revision', String(syncState.revision));
+        _setTabBaseRevision(revision);
     }
-    localStorage.setItem('sys_sync_fingerprint', _syncFingerprint());
+    try { localStorage.setItem('sys_sync_fingerprint', _syncFingerprint()); } catch (e) {}
+    _storeBaseSnapshot(snapshot || _localSyncSnapshot(), _tabBaseRevision);
 }
 
-function _renderSyncConflict(message) {
+function _diffSummaryText(diff) {
+    if (!diff) return '';
+    var parts = [
+        '只在本機 ' + diff.onlyLocal + ' 筆',
+        '只在雲端 ' + diff.onlyCloud + ' 筆',
+        '兩邊不同 ' + diff.changed + ' 筆',
+        'metadata 差異 ' + diff.metadataTotal + ' 項'
+    ];
+    if (diff.localChangedSinceBase !== undefined) {
+        parts.push('自上次同步：本機改動 ' + diff.localChangedSinceBase + '、雲端改動 ' + diff.cloudChangedSinceBase);
+    }
+    return '差異：' + parts.join('；') + '。';
+}
+
+function _renderSyncConflict(message, diff) {
     var panel = document.getElementById('syncConflictPanel');
     var detail = document.getElementById('syncConflictMessage');
-    if (detail) detail.textContent = message || '直接按「儲存」會以本機完整快照取代雲端，不會逐筆合併；雲端獨有紀錄可能被移除。如要保留雲端版本，請先採用雲端。';
+    var text = message || '本機與雲端資料不同。請選擇採用雲端版本，或以本機版本覆蓋雲端（覆蓋前會再確認；不會逐筆合併，雲端獨有紀錄可能被移除）。';
+    if (diff) text += ' ' + _diffSummaryText(diff);
+    if (detail) detail.textContent = text;
     if (panel) panel.classList.remove('hidden');
     setSyncStatus('stale');
+}
+
+function _showSyncConflict(data, revision, message) {
+    var diff = null;
+    try {
+        if (typeof PostgldSync !== 'undefined' && data) {
+            diff = PostgldSync.diffSnapshots(_localSyncSnapshot(), _remoteSyncSnapshot(data), _baseSnapshot);
+        }
+    } catch (e) { diff = null; }
+    _pendingSyncConflict = { data: data || null, revision: Number(revision || 0), diff: diff };
+    _renderSyncConflict(message, diff);
+    return _pendingSyncConflict;
 }
 
 function _clearSyncConflict() {
@@ -973,28 +1230,37 @@ function _clearSyncConflict() {
     if (panel) panel.classList.add('hidden');
 }
 
-function _prepareLocalConflictOverwrite() {
-    var pending = _pendingSyncConflict;
-    if (!pending) return false;
-    syncState.revision = Number(pending.revision || 0);
-    localStorage.setItem('sys_sync_revision', String(syncState.revision));
-    _clearSyncConflict();
-    setSyncStatus('draft');
-    return true;
-}
-
 function resolveSyncConflict(choice) {
     var pending = _pendingSyncConflict;
     if (!pending) return;
     if (choice === 'cloud') {
+        if (!pending.data) {
+            showToast('尚未取得雲端資料，請先按「立即同步」再選擇。', 'warning', 6000);
+            return;
+        }
+        if (!window.confirm('確定採用雲端版本 #' + pending.revision + '？\n\n本機未上載的差異將被雲端版本取代，無法還原。' +
+                (pending.diff ? '\n\n' + _diffSummaryText(pending.diff) : ''))) {
+            return;
+        }
         applyRemoteDataToLocal(pending.data);
-        _rememberSyncBaseline(pending.revision);
+        _rememberSyncBaseline(pending.revision, _remoteSyncSnapshot(pending.data));
         _clearSyncConflict();
+        _clearPendingOperation();
         _finalizeReadSync(records.length);
         showToast('已採用雲端版本；原有本機版本已由雲端取代。', 'success', 6000);
         return;
     }
     if (choice === 'local') {
+        // Explicit destructive overwrite: only reachable from the conflict
+        // panel button, never from a plain Save press.
+        if (!window.confirm('確定以本機完整快照覆蓋雲端版本 #' + pending.revision + '？\n\n不會逐筆合併；雲端獨有紀錄及 metadata 可能被移除，無法還原。' +
+                (pending.diff ? '\n\n' + _diffSummaryText(pending.diff) : ''))) {
+            return;
+        }
+        _setTabBaseRevision(pending.revision);
+        _clearSyncConflict();
+        _clearPendingOperation();
+        setGdriveStatus('按你的確認，正以本機完整快照覆蓋雲端。', 'text-amber-600');
         saveAllToSheets(true);
     }
 }
@@ -1065,6 +1331,12 @@ function _buildCanonicalSyncSheets() {
 
 async function saveAllToSheets(manualSave) {
     if (!isAdmin()) return;
+    if (_pendingSyncConflict) {
+        // A plain Save press must never resolve a conflict by overwriting.
+        _renderSyncConflict(null, _pendingSyncConflict.diff);
+        showToast('有未解決的同步衝突。請先在衝突提示中選擇「採用雲端版本」或「以本機版本覆蓋雲端」。', 'warning', 8000);
+        return;
+    }
     revalidateAll();
     if (_validationCache && _validationCache.errorsBlocking > 0) {
         var blockingCount = _validationCache.errorsBlocking;
@@ -1075,18 +1347,15 @@ async function saveAllToSheets(manualSave) {
         }
         showToast('已確認略過阻斷級驗證；正在儲存本機資料。', 'warning', 7000);
     }
-    if (manualSave && _prepareLocalConflictOverwrite()) {
-        setGdriveStatus('按你的儲存要求，系統會以本機完整快照取代雲端；不會逐筆合併。', 'text-amber-600');
-        showToast('本次保存將以本機完整資料覆蓋雲端版本，雲端獨有紀錄可能移除。', 'warning', 8000);
-    }
-    if (!localStorage.getItem('sys_sync_revision')) {
+    if (!_tabRevisionKnown) {
         showToast('請先「立即同步」取得雲端版本號；初次上載前需先讀取，避免覆蓋新資料。', 'warning', 8000);
         return;
     }
-    await doSaveToSheets(!!manualSave, false);
+    await doSaveToSheets(!!manualSave, {});
 }
 
-async function doSaveToSheets(manualSave, retriedAfterConflict) {
+async function doSaveToSheets(manualSave, options) {
+    options = options || {};
     records = normaliseLocalRecordDates(records);
     const url = document.getElementById('gdriveLink') ? document.getElementById('gdriveLink').value.trim() : '';
     if (!url || !url.includes('script.google.com')) {
@@ -1107,29 +1376,55 @@ async function doSaveToSheets(manualSave, retriedAfterConflict) {
                 if (ae && !ae._synced) unsyncedAudit.push({ id: ae.id, eventId: ae.id, timestamp: ae.timestamp, action: ae.action, entityType: ae.entityType, entityId: ae.entityId, entityName: ae.entityName, summary: ae.summary, details: { changeReason: ae.changeReason, fieldsChanged: ae.fieldsChanged, before: ae.before, after: ae.after }, performedBy: ae.performedBy, changeReason: ae.changeReason, recordId: ae.entityId });
             }
         }
-        const payload = JSON.stringify({
+        const operationId = _pendingOperationId(_syncFingerprint());
+        const payloadObj = {
             pwd: localStorage.getItem('sys_api_pwd') || '', schemaVersion: 2, action: 'syncWorkbook',
-            baseRevision: Number(localStorage.getItem('sys_sync_revision')),
+            // Tab-bound base: never re-read shared localStorage here.
+            baseRevision: _tabBaseRevision,
+            operationId: operationId,
             sheets: sheets, auditEvents: unsyncedAudit,
             supersessionLinks: (typeof _supersessionLinks === 'object') ? _supersessionLinks : {},
             movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object') ? _movementSupersessionLinks : {}
-        });
+        };
+        if (options.allowMassDelete) payloadObj.allowMassDelete = true;
+        const payload = JSON.stringify(payloadObj);
         const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: payload, redirect: 'follow', signal: AbortSignal.timeout(120000) });
         const result = await resp.json().catch(() => ({}));
         if (result.success === false) {
             if (result.code === 'REVISION_CONFLICT') {
+                // Stop. Never auto-retry as an overwrite: fetch the cloud
+                // snapshot and let the user choose in the conflict panel.
+                _clearPendingOperation();
                 var conflictRevision = result.currentRevision !== undefined && result.currentRevision !== null
-                    ? result.currentRevision
-                    : (result.revision !== undefined && result.revision !== null ? result.revision : syncState.revision);
-                syncState.revision = Number(conflictRevision);
+                    ? Number(result.currentRevision)
+                    : (result.revision !== undefined && result.revision !== null ? Number(result.revision) : _tabBaseRevision);
                 setSyncStatus('stale', undefined, result.message || result.error);
-                setGdriveStatus('雲端已有較新版本；本機資料未被覆蓋，正在載入供你比較。', 'text-amber-600');
-                _renderSyncConflict('雲端版本已前進至 #' + syncState.revision + '。本機資料完整保留。手動按「儲存」會以本機完整快照取代雲端，不會逐筆合併，雲端獨有紀錄可能被移除；按「採用雲端版本」則會取代本機資料。');
+                setGdriveStatus('雲端已有較新版本 #' + conflictRevision + '；本機資料未被覆蓋，正在載入供你比較。', 'text-amber-600');
                 await autoSyncFromGdrive(url);
-                if (manualSave && !retriedAfterConflict && _prepareLocalConflictOverwrite()) {
-                    setGdriveStatus('依你的手動保存要求，正以本機完整快照更新雲端。', 'text-amber-600');
-                    showToast('雲端剛有新版本；正以本機完整資料重新保存。雲端獨有紀錄可能被取代。', 'warning', 8000);
-                    await doSaveToSheets(true, true);
+                if (!_pendingSyncConflict) {
+                    if (_hasLocalSyncChanges()) {
+                        _showSyncConflict(null, conflictRevision,
+                            '雲端版本已前進至 #' + conflictRevision + '（本分頁基於 #' + _tabBaseRevision + '）。本機資料完整保留。請先「立即同步」取得雲端資料比較，再選擇採用雲端或以本機版本覆蓋。');
+                    } else {
+                        setGdriveStatus('✓ 已同步至雲端版本 #' + _tabBaseRevision, 'text-emerald-600');
+                    }
+                }
+                if (btn) { btn.textContent = '☁️ 儲存至 Sheets'; btn.disabled = false; }
+                return;
+            }
+            if (result.code === 'MASS_DELETE_BLOCKED') {
+                _clearPendingOperation();
+                setSyncStatus('draft', undefined, result.message || result.error);
+                var sheetName = result.sheet || '工作表';
+                var existingRows = result.existingRows;
+                var incomingRows = result.incomingRows;
+                if (btn) { btn.textContent = '☁️ 儲存至 Sheets'; btn.disabled = false; }
+                if (window.confirm('儲存被攔截：' + sheetName + ' 將由 ' + existingRows + ' 行跌至 ' + incomingRows + ' 行。\n\n' +
+                        '這可能是誤刪或本機資料不完整。確定這次大量刪除是有意的，並繼續儲存嗎？')) {
+                    await doSaveToSheets(manualSave, { allowMassDelete: true });
+                } else {
+                    setGdriveStatus('已取消儲存；雲端及本機資料均未被更改。', 'text-amber-600');
+                    showToast('已取消大量刪除儲存；本機資料保留。', 'warning', 6000);
                 }
                 return;
             }
@@ -1141,13 +1436,18 @@ async function doSaveToSheets(manualSave, retriedAfterConflict) {
             _auditLog.forEach(function(ae) { if (ae && acceptedSet.has(String(ae.id))) ae._synced = true; });
             if (typeof _persistAuditLog === 'function') _persistAuditLog();
         }
+        _clearPendingOperation();
+        _lastRemoteMeta = null;
         _rememberSyncBaseline(result.revision);
+        _broadcastSaved(_tabBaseRevision);
         if (btn) { btn.textContent = '✓ 已儲存'; btn.disabled = false; }
         setTimeout(() => { if (btn) btn.textContent = '☁️ 儲存至 Sheets'; }, 3000);
         addLog(`已儲存 ${records.length} 筆記錄至 Google Sheets（版本 #${syncState.revision}）`, 'info');
         setSyncStatus('synced', records.length);
-        setGdriveStatus('✓ 已同步至版本 #' + syncState.revision, 'text-emerald-600');
+        setGdriveStatus('✓ 已同步至版本 #' + syncState.revision + (result.duplicate ? '（重送已確認，未重複寫入）' : ''), 'text-emerald-600');
     } catch(e) {
+        // Keep the pending operationId: if the request reached the server but
+        // the response was lost, a retry with the same ID is deduped by GAS.
         if (btn) { btn.textContent = '⚠ 失敗，重試'; btn.disabled = false; }
         setSyncStatus('failed', undefined, e.message);
         showToast('儲存失敗：' + e.message, 'error', 6000);
@@ -1189,8 +1489,26 @@ function _remoteDate(value) {
 }
 
 function readRemoteData(json) {
-    var result = { records: [], colleagueData: {}, postData: {}, nicknames: {}, notes: {}, images: {}, roleNotes: {}, overrides: {}, supersessionLinks: {}, movementSupersessionLinks: {}, revision: Number(json && (json.revision !== undefined ? json.revision : json._revision) || 0) };
+    var result = { records: [], colleagueData: {}, postData: {}, nicknames: {}, notes: {}, images: {}, roleNotes: {}, overrides: {}, supersessionLinks: {}, movementSupersessionLinks: {}, colleaguesMeta: {}, postsMeta: {}, noticesMeta: {}, revision: Number(json && (json.revision !== undefined ? json.revision : json._revision) || 0) };
     if (!json || typeof json !== 'object') return result;
+    var noticeMetaById = {};
+    var noticesSheet = Array.isArray(json.Notices) ? json.Notices : null;
+    if (noticesSheet && noticesSheet.length > 1) {
+        var nh = noticesSheet[0].map(String);
+        var ni = { id:_remoteColumn(nh,['Notice ID']), pn:_remoteColumn(nh,['PN No.']), status:_remoteColumn(nh,['Status']),
+            review:_remoteColumn(nh,['Review Status']), source:_remoteColumn(nh,['Source File']), supersededBy:_remoteColumn(nh,['Superseded By']) };
+        for (var nr=1; nr<noticesSheet.length; nr++) {
+            var nrow=noticesSheet[nr]; if(!Array.isArray(nrow)) continue;
+            var npn=String(_remoteValue(nrow,ni.pn)||'').trim(); if(!npn) continue;
+            var nstatus=String(_remoteValue(nrow,ni.status)||'').trim();
+            if (nstatus === 'active') nstatus = 'valid';
+            var nmeta={ noticeId:String(_remoteValue(nrow,ni.id)||''), status:nstatus,
+                supersededBy:String(_remoteValue(nrow,ni.supersededBy)||''),
+                reviewStatus:String(_remoteValue(nrow,ni.review)||''), sourceFile:String(_remoteValue(nrow,ni.source)||'') };
+            result.noticesMeta[npn]=nmeta;
+            if (nmeta.noticeId) noticeMetaById[nmeta.noticeId]=nmeta;
+        }
+    }
     var movementSheet = Array.isArray(json.Movements) ? json.Movements : null;
     if (movementSheet && movementSheet.length) {
         var mh = movementSheet[0].map(String);
@@ -1198,11 +1516,26 @@ function readRemoteData(json) {
             name:_remoteColumn(mh,['Name','姓名 (Name)']), fromPost:_remoteColumn(mh,['From Post','原職 (From Post)']), fromDept:_remoteColumn(mh,['From Dept','原部門 (From Dept)']),
             toPost:_remoteColumn(mh,['To Post','現職 (To Post)']), toDept:_remoteColumn(mh,['To Dept','現部門 (To Dept)']), date:_remoteColumn(mh,['Effective Date','生效日期']),
             pn:_remoteColumn(mh,['PN No.']), remark:_remoteColumn(mh,['Raw Remark','Remark','備註 (Remark)']), id:_remoteColumn(mh,['Movement ID']),
-            superseded:_remoteColumn(mh,['Superseded']), cancelled:_remoteColumn(mh,['Cancelled'])
+            superseded:_remoteColumn(mh,['Superseded']), cancelled:_remoteColumn(mh,['Cancelled']),
+            remarkType:_remoteColumn(mh,['Remark Type']), personId:_remoteColumn(mh,['Person ID']),
+            fromPostId:_remoteColumn(mh,['From Post ID']), fromDeptId:_remoteColumn(mh,['From Dept ID']),
+            toPostId:_remoteColumn(mh,['To Post ID']), toDeptId:_remoteColumn(mh,['To Dept ID']),
+            noticeId:_remoteColumn(mh,['Notice ID']), sourceType:_remoteColumn(mh,['Source Type']),
+            reviewStatus:_remoteColumn(mh,['Review Status']), validationStatus:_remoteColumn(mh,['Validation Status']),
+            validationIssues:_remoteColumn(mh,['Validation Issues']), acting:_remoteColumn(mh,['Acting Flag'])
         };
         for (var mr=1; mr<movementSheet.length; mr++) {
             var row=movementSheet[mr]; if(!Array.isArray(row)) continue;
-            var rec={ name:String(_remoteValue(row,mi.name)||''), from_post:String(_remoteValue(row,mi.fromPost)||''), from_dept:String(_remoteValue(row,mi.fromDept)||''), to_post:String(_remoteValue(row,mi.toPost)||''), to_dept:String(_remoteValue(row,mi.toDept)||''), date:_remoteDate(_remoteValue(row,mi.date)), remark:String(_remoteValue(row,mi.remark)||''), posting_notice:String(_remoteValue(row,mi.pn)||''), _movementId:String(_remoteValue(row,mi.id)||''), supersededFlag:_remoteTrue(_remoteValue(row,mi.superseded)), cancelledFlag:_remoteTrue(_remoteValue(row,mi.cancelled)) };
+            var _nid=String(_remoteValue(row,mi.noticeId)||'');
+            var _nmeta=noticeMetaById[_nid]||{};
+            var rec={ name:String(_remoteValue(row,mi.name)||''), from_post:String(_remoteValue(row,mi.fromPost)||''), from_dept:String(_remoteValue(row,mi.fromDept)||''), to_post:String(_remoteValue(row,mi.toPost)||''), to_dept:String(_remoteValue(row,mi.toDept)||''), date:_remoteDate(_remoteValue(row,mi.date)), remark:String(_remoteValue(row,mi.remark)||''), posting_notice:String(_remoteValue(row,mi.pn)||''), _movementId:String(_remoteValue(row,mi.id)||''), supersededFlag:_remoteTrue(_remoteValue(row,mi.superseded)), cancelledFlag:_remoteTrue(_remoteValue(row,mi.cancelled)),
+                actingFlag:_remoteTrue(_remoteValue(row,mi.acting)), remarkType:String(_remoteValue(row,mi.remarkType)||''),
+                reviewStatus:String(_remoteValue(row,mi.reviewStatus)||''), validationStatus:String(_remoteValue(row,mi.validationStatus)||''),
+                validationIssues:String(_remoteValue(row,mi.validationIssues)||''), sourceType:String(_remoteValue(row,mi.sourceType)||''),
+                noticeStatus:_nmeta.status||'', noticeSupersededBy:_nmeta.supersededBy||'',
+                personId:String(_remoteValue(row,mi.personId)||''), fromPostId:String(_remoteValue(row,mi.fromPostId)||''),
+                fromDeptId:String(_remoteValue(row,mi.fromDeptId)||''), toPostId:String(_remoteValue(row,mi.toPostId)||''),
+                toDeptId:String(_remoteValue(row,mi.toDeptId)||''), noticeId:_nid };
             if (rec.name) result.records.push(rec);
         }
     } else {
@@ -1215,12 +1548,12 @@ function readRemoteData(json) {
     }
     var colleagueSheet=json.Colleagues;
     if(Array.isArray(colleagueSheet)&&colleagueSheet.length>1){
-        var ch=colleagueSheet[0].map(String); var ci={name:_remoteColumn(ch,['Name','姓名 (Name)']),nick:_remoteColumn(ch,['Nickname','暱稱 (Nickname)']),notes:_remoteColumn(ch,['Notes','人物備註','Person Remark']),imageFile:_remoteColumn(ch,['Image Filename','人物相片檔名'])};
+        var ch=colleagueSheet[0].map(String); var ci={name:_remoteColumn(ch,['Name','姓名 (Name)']),nick:_remoteColumn(ch,['Nickname','暱稱 (Nickname)']),notes:_remoteColumn(ch,['Notes','人物備註','Person Remark']),imageFile:_remoteColumn(ch,['Image Filename','人物相片檔名']),personId:_remoteColumn(ch,['Person ID']),rank:_remoteColumn(ch,['Inferred Rank']),contact:_remoteColumn(ch,['Contact URL'])};
         var dataCols=[]; for(var c=0;c<ch.length;c++) if(/Image Data \d+|人物相片資料_\d+/.test(ch[c])) dataCols.push(c);
-        for(var cr=1;cr<colleagueSheet.length;cr++){var crow=colleagueSheet[cr];if(!Array.isArray(crow))continue;var name=String(_remoteValue(crow,ci.name)||'').trim();if(!name)continue;var img='';dataCols.forEach(function(idx){img+=String(crow[idx]||'');});result.nicknames[name]=String(_remoteValue(crow,ci.nick)||'');result.notes[name]=String(_remoteValue(crow,ci.notes)||'');result.images[name]=img;}
+        for(var cr=1;cr<colleagueSheet.length;cr++){var crow=colleagueSheet[cr];if(!Array.isArray(crow))continue;var name=String(_remoteValue(crow,ci.name)||'').trim();if(!name)continue;var img='';dataCols.forEach(function(idx){img+=String(crow[idx]||'');});result.nicknames[name]=String(_remoteValue(crow,ci.nick)||'');result.notes[name]=String(_remoteValue(crow,ci.notes)||'');result.images[name]=img;result.colleaguesMeta[name]={personId:String(_remoteValue(crow,ci.personId)||''),contactUrl:String(_remoteValue(crow,ci.contact)||''),inferredRank:String(_remoteValue(crow,ci.rank)||''),imageFilename:String(_remoteValue(crow,ci.imageFile)||'')};}
     }
     var postsSheet=json.Posts;
-    if(Array.isArray(postsSheet)&&postsSheet.length>1){var ph=postsSheet[0].map(String);var pi={post:_remoteColumn(ph,['Post Title','職位 (Post)']),dept:_remoteColumn(ph,['Department','部門 (Department)']),status:_remoteColumn(ph,['Status','狀態 (Status)']),remark:_remoteColumn(ph,['Role Note','崗位備註 (Remark)'])};for(var pr=1;pr<postsSheet.length;pr++){var prow=postsSheet[pr];if(!Array.isArray(prow))continue;var post=String(_remoteValue(prow,pi.post)||'').trim(),dept=String(_remoteValue(prow,pi.dept)||'').trim(),status=String(_remoteValue(prow,pi.status)||'').trim(),remark=String(_remoteValue(prow,pi.remark)||'').trim();if(post||dept){var key=getRoleKey(post,dept);result.postData[key]={post:post,dept:dept,status:status,remark:remark};result.roleNotes[key]=remark;if(status==='deleted')result.overrides[key]='deleted';}}}
+    if(Array.isArray(postsSheet)&&postsSheet.length>1){var ph=postsSheet[0].map(String);var pi={post:_remoteColumn(ph,['Post Title','職位 (Post)']),dept:_remoteColumn(ph,['Department','部門 (Department)']),status:_remoteColumn(ph,['Status','狀態 (Status)']),remark:_remoteColumn(ph,['Role Note','崗位備註 (Remark)']),postId:_remoteColumn(ph,['Post ID']),rank:_remoteColumn(ph,['Rank Group']),holder:_remoteColumn(ph,['Current Holder']),since:_remoteColumn(ph,['Current Since'])};for(var pr=1;pr<postsSheet.length;pr++){var prow=postsSheet[pr];if(!Array.isArray(prow))continue;var post=String(_remoteValue(prow,pi.post)||'').trim(),dept=String(_remoteValue(prow,pi.dept)||'').trim(),status=String(_remoteValue(prow,pi.status)||'').trim(),remark=String(_remoteValue(prow,pi.remark)||'').trim();if(post||dept){var key=getRoleKey(post,dept);result.postData[key]={post:post,dept:dept,status:status,remark:remark};result.roleNotes[key]=remark;result.postsMeta[key]={postId:String(_remoteValue(prow,pi.postId)||''),rankGroup:String(_remoteValue(prow,pi.rank)||''),status:status,holder:String(_remoteValue(prow,pi.holder)||''),since:_remoteDate(_remoteValue(prow,pi.since))};if(status==='deleted')result.overrides[key]='deleted';}}}
     var links=json.supersessionLinks||json._supersessionLinks; if(links&&typeof links==='object')result.supersessionLinks=links;
     var movementLinks=json.movementSupersessionLinks||json._movementSupersessionLinks; if(movementLinks&&typeof movementLinks==='object')result.movementSupersessionLinks=movementLinks;
     return result;
@@ -1228,6 +1561,14 @@ function readRemoteData(json) {
 
 function applyRemoteDataToLocal(data) {
     if (!data || !Array.isArray(data.records)) return 0;
+    var _metaById = {};
+    data.records.forEach(function(r) { if (r && r._movementId) _metaById[r._movementId] = r; });
+    _lastRemoteMeta = {
+        recordsById: _metaById,
+        colleaguesMeta: data.colleaguesMeta || {},
+        postsMeta: data.postsMeta || {},
+        noticesMeta: data.noticesMeta || {}
+    };
     records = normaliseLocalRecordDates(data.records);
     personNicknames = data.nicknames || {};
     personNotes = data.notes || {};
@@ -1292,16 +1633,16 @@ async function autoSyncFromGdrive(rawLink) {
         var localDirty = _hasLocalSyncChanges(localFp);
         var sameSnapshot = _syncFingerprint(data) === localFp;
         if (localDirty && !sameSnapshot) {
-            _pendingSyncConflict = { data: data, revision: data.revision };
-            _renderSyncConflict('本機有未上載或不同的資料；雲端版本 #' + data.revision + '（' + data.records.length + ' 筆），本機 ' + records.length + ' 筆。手動按「儲存」會以本機完整快照取代雲端，不會逐筆合併，雲端獨有紀錄可能被移除；按「採用雲端版本」會放棄本機差異。');
-            setGdriveStatus('⚠ 發現本機／雲端差異；可採用雲端，或明確按「儲存」以本機完整快照更新雲端。', 'text-amber-600');
+            _showSyncConflict(data, data.revision,
+                '本機有未上載或不同的資料；雲端版本 #' + data.revision + '（' + data.records.length + ' 筆），本機 ' + records.length + ' 筆（本分頁基於版本 #' + _tabBaseRevision + '）。請選擇採用雲端版本，或以本機版本覆蓋雲端（覆蓋前會再確認；不會逐筆合併）。');
+            setGdriveStatus('⚠ 發現本機／雲端差異；請在衝突提示中選擇採用雲端或以本機版本覆蓋。', 'text-amber-600');
             _remoteSyncInProgress = false;
             if (!_startupSyncComplete) _startupSyncComplete = true;
             return;
         }
         applyRemoteDataToLocal(data);
         _clearSyncConflict();
-        _rememberSyncBaseline(data.revision);
+        _rememberSyncBaseline(data.revision, _remoteSyncSnapshot(data));
         _finalizeReadSync(data.records.length);
     } catch (err) {
         clearTimeout(timeoutId);
@@ -1332,7 +1673,7 @@ function toggleDbSearchClearBtn() {
 
 function _onDbSearchInput() {
     toggleDbSearchClearBtn();
-    _markDirty('database');
+    _markViewDirty('database');
     _debounce('dbSearch', function() { renderDatabaseTable(); }, 150);
 }
 
@@ -1340,7 +1681,7 @@ function _onCurrentSearchInput() {
     var el = document.getElementById('currentSearch');
     var clearBtn = document.getElementById('currentSearchClearBtn');
     if (clearBtn) { (el && el.value) ? clearBtn.classList.remove('hidden') : clearBtn.classList.add('hidden'); }
-    _markDirty('current');
+    _markViewDirty('current');
     _debounce('currentSearch', function() { renderCurrentTable(); }, 150);
 }
 
@@ -1348,7 +1689,7 @@ function clearDbSearch() {
     var input = document.getElementById('dbSearch');
     if (!input) return;
     input.value = '';
-    _markDirty('database');
+    _markViewDirty('database');
     renderDatabaseTable();
     toggleDbSearchClearBtn();
     input.focus();
@@ -2033,7 +2374,7 @@ Return ONLY a raw JSON array. Fields: name, from_post, from_dept, to_post, to_de
 function sortTable(key) {
     if (sortState.key === key) sortState.direction = sortState.direction === 'asc' ? 'desc' : 'asc';
     else { sortState.key = key; sortState.direction = 'asc'; }
-    _markDirty('database');
+    _markViewDirty('database');
     renderDatabaseTable();
 }
 
@@ -2046,7 +2387,7 @@ function sortCurrentTable(key) {
         currentSortState.key = key;
         currentSortState.direction = key === 'date' || key === 'pn' ? 'desc' : 'asc';
     }
-    _markDirty('current');
+    _markViewDirty('current');
     _debounce('currentSort', function() { renderCurrentTable(); }, 50);
 }
 
@@ -2079,6 +2420,28 @@ function updateCurrentSortIndicators() {
     });
 }
 
+function _isMobileViewport() {
+    try { return window.matchMedia('(max-width: 767px)').matches; }
+    catch (e) { return false; }
+}
+
+var _breakpointListenerInit = false;
+function _initBreakpointListener() {
+    if (_breakpointListenerInit) return;
+    _breakpointListenerInit = true;
+    try {
+        var mq = window.matchMedia('(max-width: 767px)');
+        var onChange = function() {
+            _markViewDirty('current');
+            _markViewDirty('database');
+            if (_currentTab === 'current') _scheduleRender('cur', renderCurrentTable);
+            if (_currentTab === 'database') _scheduleRender('db', renderDatabaseTable);
+        };
+        if (mq.addEventListener) mq.addEventListener('change', onChange);
+        else if (mq.addListener) mq.addListener(onChange);
+    } catch (e) {}
+}
+
 function renderCurrentTable() {
     var search = (document.getElementById('currentSearch')?.value || '').toLowerCase();
     var clearBtn = document.getElementById('currentSearchClearBtn');
@@ -2103,14 +2466,21 @@ function renderCurrentTable() {
     if (!tbody) return;
     tbody.innerHTML = '';
 
+    var mobile = _isMobileViewport();
     if (rows.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" class="px-6 py-12 text-center text-slate-400 text-sm">暫無紀錄</td></tr>';
         var cbody0 = document.getElementById('currentCardBody');
-        if (cbody0) cbody0.innerHTML = '<div class="py-12 text-center text-slate-400 text-sm">暫無紀錄</div>';
+        if (mobile) {
+            tbody.innerHTML = '';
+            if (cbody0) cbody0.innerHTML = '<div class="py-12 text-center text-slate-400 text-sm">暫無紀錄</div>';
+        } else {
+            tbody.innerHTML = '<tr><td colspan="5" class="px-6 py-12 text-center text-slate-400 text-sm">暫無紀錄</td></tr>';
+            if (cbody0) cbody0.innerHTML = '';
+        }
         return;
     }
 
     var tableParts = [];
+    if (!mobile) {
     for (var ri = 0; ri < rows.length; ri++) {
         var r = rows[ri];
         var img = (r.isVacant || r.isDeleted) ? '' : (personImages[r.name] || '');
@@ -2118,7 +2488,7 @@ function renderCurrentTable() {
         var avatarHtml = '';
         if (!r.isVacant && !r.isDeleted) {
             avatarHtml = img
-                ? '<img src="' + img + '" class="w-8 h-8 rounded-full object-cover inline-block mr-2 align-middle" alt="">'
+                ? '<img loading="lazy" decoding="async" src="' + img + '" class="w-8 h-8 rounded-full object-cover inline-block mr-2 align-middle" alt="">'
                 : '<span class="w-8 h-8 rounded-full bg-blue-100 text-blue-600 text-xs font-bold inline-flex items-center justify-center mr-2 align-middle">' + (r.name || '?')[0] + '</span>';
         }
 
@@ -2164,9 +2534,10 @@ function renderCurrentTable() {
         );
     }
     tbody.innerHTML = tableParts.join('');
+    }
 
     var currentCardBody = document.getElementById('currentCardBody');
-    if (currentCardBody) {
+    if (mobile && currentCardBody) {
         var cardParts = [];
         for (var rj = 0; rj < rows.length; rj++) {
             var rc = rows[rj];
@@ -2178,7 +2549,7 @@ function renderCurrentTable() {
             } else if (rc.isVacant) {
                 cav = '<div class="w-10 h-10 rounded-full bg-amber-100 text-amber-600 text-sm flex items-center justify-center shrink-0"><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg></div>';
             } else {
-                cav = cimg ? '<img src="' + cimg + '" class="w-10 h-10 rounded-full object-cover shrink-0" alt="">' : '<div class="w-10 h-10 rounded-full bg-blue-100 text-blue-600 text-sm font-bold flex items-center justify-center shrink-0">' + (rc.name || '?')[0] + '</div>';
+                cav = cimg ? '<img loading="lazy" decoding="async" src="' + cimg + '" class="w-10 h-10 rounded-full object-cover shrink-0" alt="">' : '<div class="w-10 h-10 rounded-full bg-blue-100 text-blue-600 text-sm font-bold flex items-center justify-center shrink-0">' + (rc.name || '?')[0] + '</div>';
             }
 
             var mobBadges = '';
@@ -2210,6 +2581,8 @@ function renderCurrentTable() {
             );
         }
         currentCardBody.innerHTML = cardParts.join('');
+    } else if (currentCardBody) {
+        currentCardBody.innerHTML = '';
     }
 }
 
@@ -2222,10 +2595,16 @@ function renderDatabaseTable() {
     tbody.innerHTML = '';
     var rc = document.getElementById('recordCount'); if (rc) rc.innerText = filtered.length;
 
+    var mobile = _isMobileViewport();
     if (filtered.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="px-6 py-12 text-center text-slate-400 text-sm">暫無紀錄</td></tr>';
         var cb2 = document.getElementById('dbCardBody');
-        if (cb2) cb2.innerHTML = '<div class="py-12 text-center text-slate-400 text-sm">暫無紀錄</div>';
+        if (mobile) {
+            tbody.innerHTML = '';
+            if (cb2) cb2.innerHTML = '<div class="py-12 text-center text-slate-400 text-sm">暫無紀錄</div>';
+        } else {
+            tbody.innerHTML = '<tr><td colspan="7" class="px-6 py-12 text-center text-slate-400 text-sm">暫無紀錄</td></tr>';
+            if (cb2) cb2.innerHTML = '';
+        }
         return;
     }
 
@@ -2264,6 +2643,7 @@ function renderDatabaseTable() {
     }
 
     var CHUNK = 150;
+    if (!mobile) {
     var firstEnd = Math.min(filtered.length, CHUNK);
     var firstParts = [];
     for (var fi = 0; fi < firstEnd; fi++) firstParts.push(buildDbRowHtml(filtered[fi]));
@@ -2282,9 +2662,10 @@ function renderDatabaseTable() {
         }
         requestAnimationFrame(renderNextChunk);
     }
+    }
 
     var cardBody = document.getElementById('dbCardBody');
-    if (cardBody) {
+    if (mobile && cardBody) {
         cardBody.innerHTML = '';
         var cardFirstEnd = Math.min(filtered.length, CHUNK);
         function buildCardHtml(r2) {
@@ -2319,6 +2700,8 @@ function renderDatabaseTable() {
             }
             requestAnimationFrame(renderNextCardChunk);
         }
+    } else if (cardBody) {
+        cardBody.innerHTML = '';
     }
 }
 
@@ -3390,13 +3773,13 @@ function resetAsOfDate() {
     var picker = document.getElementById('asOfDatePicker');
     if (picker) picker.value = '';
     if (typeof invalidateOccupancyCache === 'function') invalidateOccupancyCache();
-    _markDirty('current');
+    _markViewDirty('current');
     renderCurrentTable();
 }
 
 function onAsOfDateChange() {
     if (typeof invalidateOccupancyCache === 'function') invalidateOccupancyCache();
-    _markDirty('current');
+    _markViewDirty('current');
     renderCurrentTable();
 }
 
