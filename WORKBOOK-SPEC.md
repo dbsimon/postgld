@@ -341,3 +341,47 @@ When the front-end POSTs an `overwrite` payload, the Apps Script should:
 The Config sheet stores `SCHEMA_VERSION`.  On first migration:
 - If Config sheet does not exist → create all sheets fresh (version 2)
 - If Config sheet has version 1 → migrate Records→Movements, keep others
+
+### Schema v3 (Step 2a, additive)
+
+Appended after the v2 columns of each master (no column moves):
+
+| Sheet | v3 columns |
+|-------|------------|
+| Movements (AA–AD) | `Version`, `UpdatedBy`, `DeletedAt`, `LastOpId` |
+| Notices (M–P) | `Version`, `UpdatedBy`, `DeletedAt`, `LastOpId` |
+| Posts (K–N) | `Version`, `UpdatedBy`, `DeletedAt`, `LastOpId` |
+| Colleagues (R–Y) | `Version`, `UpdatedBy`, `DeletedAt`, `LastOpId`, `ImageFileId`, `ImageThumbFileId`, `ImageHash`, `ImageVersion` |
+
+`Version` starts at 1 (migration backfill) and increments per accepted
+per-entity op from Step 2b. `DeletedAt` non-empty = tombstone. Legacy
+`Image Data 1..8` columns stay until the Step 2c Drive migration is
+verified; `ImageHash` is the content hash of the joined chunks.
+
+New sheets:
+
+- **Links** — supersession edges: `LinkId, Kind (notice|movement), FromId`
+  (superseded), `ToId` (superseding), `Version, UpdatedBy, DeletedAt,
+  LastOpId, CreatedAt, UpdatedAt`. Migrated from the Config
+  `SUPERSESSION_LINKS` / `MOVEMENT_SUPERSESSION_LINKS` maps (kept in
+  Config during transition; v2 saves re-sync Links, removed edges become
+  tombstones).
+- **SyncOps** — append-only change feed: `RevisionAfter, OpId, BatchId,
+  EntityType, EntityId, Kind, BaseVersion, NewVersion, ActorId, ClientTs,
+  ServerTs, PatchJson`. v2 whole-workbook saves append one coarse
+  `Kind=snapshot` entry; per-entity ops arrive with `applyOps` (Step 2b).
+- **ProcessedBatches** — idempotency (`Operation ID, Result Revision,
+  Accepted Event IDs, Created At, Action`, plus appended
+  `Applied Count, Conflict Count` for Step 2b).
+
+Workbook revision is authoritative in Script Properties
+(`WORKBOOK_REVISION`), mirrored to Config for visibility.
+`SCHEMA_VERSION=3` in Config after migration.
+
+GET modes (password as usual): `?mode=revision` → `{revision, counts,
+snapshotHash}`; `?mode=snapshot` → masters + Links at v3 width with
+Colleagues photo chunks blanked, no Config/readables;
+`?mode=changes&since=N` → SyncOps after N, or `RESYNC_REQUIRED` when the
+feed cannot cover N. Existing default/canonical/full/ping behaviour is
+unchanged; v2 `syncWorkbook`/`overwrite` saves remain accepted
+(response carries `deprecated:true`).
