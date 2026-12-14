@@ -143,19 +143,27 @@
   }
 
   // Canonical snapshot shape used for fingerprint, base storage and diff.
-  function normaliseSnapshot(snapshot) {
+  // options.imagePresenceOnly: collapse photos to presence without hashing
+  // bodies (content fingerprint/diff only need presence; hashing every
+  // base64 body per check was a measurable freeze with many photos).
+  function normaliseSnapshot(snapshot, options) {
     var s = snapshot || {};
+    var presenceOnly = !!(options && options.imagePresenceOnly);
     var records = (s.records || []).map(normaliseRecord);
-    records.sort(function (a, b) {
-      var ka = recordKey(a) + '\0' + stableStringify(a);
-      var kb = recordKey(b) + '\0' + stableStringify(b);
-      return ka < kb ? -1 : (ka > kb ? 1 : 0);
+    // Precompute sort keys once (comparator previously re-stringified both
+    // records on every comparison: O(n log n) stableStringify calls).
+    var decorated = records.map(function (r) {
+      return { r: r, k: recordKey(r) + '\0' + stableStringify(r) };
     });
+    decorated.sort(function (a, b) { return a.k < b.k ? -1 : (a.k > b.k ? 1 : 0); });
+    records = decorated.map(function (d) { return d.r; });
     return {
       records: records,
       nicknames: cleanMap(s.nicknames),
       notes: cleanMap(s.notes),
-      images: cleanMap(s.images, function (v) { return imageMarker(v); }),
+      images: cleanMap(s.images, function (v) {
+        return presenceOnly ? (v ? 'photo' : '') : imageMarker(v);
+      }),
       roleNotes: cleanMap(s.roleNotes),
       overrides: cleanMap(s.overrides),
       supersessionLinks: cleanMetaMap(s.supersessionLinks),
@@ -191,7 +199,7 @@
     noticesMeta: ['version']
   };
   function contentSnapshot(snapshot) {
-    var snap = normaliseSnapshot(snapshot);
+    var snap = normaliseSnapshot(snapshot, { imagePresenceOnly: true });
     snap.records = snap.records.map(function(r) {
       var out = {};
       Object.keys(r).forEach(function(k) {
@@ -577,6 +585,10 @@
       Object.keys(snap.noticesMeta || {}).forEach(function(k) { pns[k] = 1; });
     });
     Object.keys(pns).sort().forEach(function(pn) {
+      // An empty-PN notice is derived from records with no PN; it is not a
+      // real entity and must never generate an op (false conflict panel:
+      // local defaults valid/unreviewed vs identical cloud values).
+      if (!String(pn).trim()) return;
       var b = noticeView(base, pn), l = noticeView(local, pn);
       if (!b && !l) return;
       var entityId = (l && l.noticeId) || (b && b.noticeId) || '';
@@ -594,7 +606,32 @@
         [['status', 'Status'], ['reviewStatus', 'Review Status'],
          ['sourceFile', 'Source File'], ['supersededBy', 'Superseded By']],
         b, l);
-      if (!b) { diff.patch['PN No.'] = pn; diff.localValues['PN No.'] = pn; }
+      // Derived defaults are not user changes: local notice meta routinely
+      // carries status=valid / reviewStatus=unreviewed where base is blank
+      // or missing. Drop default-only differences; genuine changes
+      // (supersededBy, review/status away from default, source file) remain.
+      var NOTICE_DEFAULTS = { 'Status': 'valid', 'Review Status': 'unreviewed' };
+      Object.keys(diff.patch).forEach(function(field) {
+        var def = NOTICE_DEFAULTS[field];
+        if (def === undefined) return;
+        var bv = String(diff.baseValues[field] || '');
+        var lv = String(diff.localValues[field] || '');
+        if ((bv === '' && lv === def) || (bv === def && lv === '')) {
+          delete diff.patch[field];
+          delete diff.baseValues[field];
+          delete diff.localValues[field];
+        }
+      });
+      if (!b) {
+        // Base has no notice row: only create one for genuine non-default
+        // content. A defaults-only notice needs no op (the movement op
+        // already carries the PN text).
+        var genuine = Object.keys(diff.patch).some(function(field) {
+          return String(diff.patch[field] || '') !== '';
+        });
+        if (!genuine) return;
+        diff.patch['PN No.'] = pn; diff.localValues['PN No.'] = pn;
+      }
       if (Object.keys(diff.patch).length) {
         push({ entityType: 'notice', entityId: entityId, kind: 'upsert',
                baseVersion: b ? (b.version || 0) : 0, patch: diff.patch,
