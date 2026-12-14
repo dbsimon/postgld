@@ -1,5 +1,5 @@
 // ==========================================================================
-//  Posting Manager — Schema-Aware Sync Service  v3.0 (Step 2a: schema v3)
+//  Posting Manager — Schema-Aware Sync Service  v3.2 (Step 2c: Drive photos)
 //  Canonical GAS source. The archived Google-App-Script.txt is obsolete:
 //  never redeploy it (it calls an undefined normaliseEffectiveDate).
 // ==========================================================================
@@ -13,6 +13,8 @@
 //                        no Config, no readable sheets
 //       → mode=changes&since=N  SyncOps feed after revision N
 //                        (RESYNC_REQUIRED when N is too old / ahead)
+//       → mode=image&id=<personId>&kind=thumb|full
+//                        one photo body (Drive file, legacy chunks fallback)
 //
 //  POST { pwd, schemaVersion, baseRevision, action, sheets, auditEvents? }
 //       action=overwrite     → legacy payload accepted, mapped to masters
@@ -31,6 +33,11 @@
 //  POST action=applyOps (Step 2b) applies per-entity Version-checked
 //  field patches with partial apply; v2 saves append one coarse SyncOps
 //  entry (Kind='snapshot') so the changes feed can signal a resync.
+//  Step 2c: photos live in Drive folder PostgldPhotos
+//  (<personId>-full.jpg / -thumb.jpg, fileIds + ImageHash/ImageVersion on
+//  the Colleagues row, legacy Image Data chunks cleared only after the
+//  Drive copy is read back and verified). POST action=imageUpload /
+//  imageDelete / migratePhotos; editor function migratePhotosToDrive().
 // ==========================================================================
 
 'use strict';
@@ -52,8 +59,13 @@ var WORKBOOK_REVISION_PROP = 'WORKBOOK_REVISION';
 var SERVER_SCHEMA_VERSION = 3;
 var READABLES_DIRTY_KEY = 'READABLES_DIRTY';
 var SHEET_HASH_PREFIX = 'SHEET_HASH_';
+var PHOTOS_FOLDER_NAME = 'PostgldPhotos';
+var PHOTOS_FOLDER_ID_KEY = 'POSTGLD_PHOTOS_FOLDER_ID';
+var PHOTOS_FOLDER_STATUS_KEY = 'POSTGLD_PHOTOS_FOLDER_STATUS';
+var _photosFolderCache = null;  // per-execution cache of the Drive folder
 
-var ALLOWED_ACTIONS = ['overwrite', 'syncWorkbook', 'applyOps'];
+var ALLOWED_ACTIONS = ['overwrite', 'syncWorkbook', 'applyOps',
+                       'imageUpload', 'imageDelete', 'migratePhotos'];
 
 var REQUIRED_SCHEMA_VERSION = 2;
 
@@ -480,11 +492,48 @@ function mergeV3Tail_(name, sheet, rows) {
     if (tail[0] === '' || tail[0] === null) tail[0] = 1;  // Version
     tail[2] = '';  // row present in a v2 save = alive (clears tombstone)
     if (name === 'Colleagues') {
+      // Step 2c photo rules for v2 snapshot saves. tail[4..7] =
+      // ImageFileId / ImageThumbFileId / ImageHash / ImageVersion.
+      // A v2 payload carries no Drive fields, so they are preserved by ID:
+      //  - incoming chunks empty + existing ImageFileId: keep Drive fields
+      //    (snapshot-blanked clients must not wipe a migrated photo).
+      //  - incoming chunks hash == existing ImageHash + ImageFileId: same
+      //    photo already in Drive; drop the incoming chunks so the legacy
+      //    body is not resurrected alongside the Drive copy.
+      //  - incoming chunks hash != existing ImageHash: legacy photo update
+      //    from an old client; keep chunks, clear the now-stale Drive
+      //    fileIds (the stale Drive copy must never be served), update
+      //    ImageHash and bump ImageVersion. The orphaned Drive files are
+      //    left in the folder unreferenced (no Drive call on this path).
+      //  - no ImageFileId: chunks are the photo; empty chunks = deleted.
       var chunks = out.slice(7, 15).join('');
       var prevChunks = prev ? prev.slice(7, 15).join('') : '';
-      if (chunks && chunks !== prevChunks) tail[6] = hashContent_(chunks);  // ImageHash
-      if (!chunks) tail[6] = tail[6] || '';
-      if (tail[7] === '' || tail[7] === null) tail[7] = chunks ? 1 : 0;    // ImageVersion
+      var prevFileId = prev ? String(prev[v2Width + 4] || '') : '';
+      var prevHash = prev ? String(prev[v2Width + 6] || '') : '';
+      if (!prevHash && prevChunks) prevHash = hashContent_(prevChunks);
+      var prevImageVersion = prev ? (parseInt(prev[v2Width + 7], 10) || 0) : 0;
+      var incomingHash = chunks ? hashContent_(chunks) : '';
+      if (prev && prevFileId && !chunks) {
+        // Preserve Drive fields exactly as they are.
+        tail[6] = prevHash;
+        tail[7] = prevImageVersion;
+      } else if (prev && prevFileId && incomingHash === prevHash) {
+        for (var dc = 7; dc < 15; dc++) out[dc] = '';  // drop duplicate body
+        tail[6] = prevHash;
+        tail[7] = prevImageVersion;
+      } else if (chunks && incomingHash !== prevHash) {
+        tail[4] = ''; tail[5] = '';                    // stale Drive copy
+        tail[6] = incomingHash;
+        tail[7] = prev ? prevImageVersion + 1 : 1;
+      } else if (chunks) {
+        tail[6] = incomingHash;
+        tail[7] = prevImageVersion || 1;
+      } else {
+        // No incoming body and no Drive copy: no photo.
+        tail[4] = ''; tail[5] = ''; tail[6] = '';
+        tail[7] = prev && (prevChunks || prevHash) ? prevImageVersion + 1
+                : (prev ? prevImageVersion : 0);
+      }
     }
     return out.concat(tail);
   });
@@ -1373,9 +1422,21 @@ function buildCanonicalResponse(ss, includeReadables) {
   var masterNames = ['Movements', 'Notices', 'Colleagues', 'Posts'];  // Config is server-owned, never sent
   for (var i = 0; i < masterNames.length; i++) {
     var sheet = ss.getSheetByName(masterNames[i]);
+    var headers = fullHeaders_(masterNames[i]);
     var rawRows = sheet && sheet.getLastRow() > 0 ? sheet.getDataRange().getValues() : [];
+    if (!rawRows.length) rawRows = [headers];
+    // Pad to full v3 width: getDataRange truncates trailing empty cells,
+    // but Colleagues rows must always carry ImageFileId/ImageThumbFileId/
+    // ImageHash/ImageVersion (Step 2c) even when empty. For migrated
+    // people the Image Data chunks are already empty on the sheet.
+    rawRows = rawRows.map(function(r, ri) {
+      if (ri === 0) return headers;
+      var row = r.slice(0, headers.length);
+      while (row.length < headers.length) row.push('');
+      return row;
+    });
     if (rawRows.length > 1) {
-      var delIdx = rawRows[0].indexOf('DeletedAt');
+      var delIdx = headers.indexOf('DeletedAt');
       if (delIdx >= 0) {
         rawRows = [rawRows[0]].concat(rawRows.slice(1).filter(function(r) { return !r[delIdx]; }));
       }
@@ -1917,7 +1978,10 @@ function opFieldAllowlist_(entityType) {
   var headers = SCHEMAS[cfg.sheet].headers;
   var allow = {};
   for (var i = 1; i < headers.length; i++) allow[headers[i]] = true;  // not the ID column
-  if (entityType === 'person') allow.imageData = true;  // pre-2c photo body, this person only
+  if (entityType === 'person') {
+    allow.imageData = true;       // photo body, this person only (Step 2c: routed to Drive)
+    allow.imageThumbData = true;  // optional thumbnail body for the same photo
+  }
   // Server-owned v3 fields are never client-writable.
   ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId', 'ImageFileId',
    'ImageThumbFileId', 'ImageHash', 'ImageVersion', 'CreatedAt', 'UpdatedAt',
@@ -1995,7 +2059,7 @@ function findProcessedBatch_(batchId) {
   return null;
 }
 
-function recordProcessedBatch_(batchId, result) {
+function recordProcessedBatch_(batchId, result, action) {
   var sheet = ensureSheet('ProcessedBatches', SCHEMAS.ProcessedBatches);
   if (String(sheet.getRange(1, 8).getValues()[0][0] || '') !== 'Result Json') {
     sheet.getRange(1, 8).setValue('Result Json');
@@ -2010,10 +2074,13 @@ function recordProcessedBatch_(batchId, result) {
       }
     }
   });
+  var appliedCount = Array.isArray(result.applied) ? result.applied.length
+    : (typeof result.migrated === 'number' ? result.migrated
+    : (result.success ? 1 : 0));
   sheet.getRange(sheet.getLastRow() + 1, 1, 1, 8).setValues([[
     batchId, result.revision, JSON.stringify(result.acceptedEventIds || []),
-    new Date().toISOString(), 'applyOps',
-    (result.applied || []).length, (result.conflicts || []).length,
+    new Date().toISOString(), action || 'applyOps',
+    appliedCount, (result.conflicts || []).length,
     JSON.stringify(stored).substring(0, 45000)
   ]]);
 }
@@ -2125,6 +2192,7 @@ function applyOpsUnderLock_(payload) {
 
   var applied = [], conflicts = [], syncOpRows = [];
   var linksTouched = false;
+  var pendingPhotoTrash = [];  // stale Drive fileIds, trashed after row writes
 
   payload.ops.forEach(function(op) {
     var table = tableFor(op.entityType);
@@ -2171,6 +2239,8 @@ function applyOpsUnderLock_(payload) {
     }
 
     var patch = op.patch || {};
+    var imageFeed = null;    // Step 2c feed patch for a photo change
+    var imageStored = null;  // 'drive' | 'chunks' | 'deleted'
     var isNew = !row;
     if (isNew) {
       row = headers.map(function() { return ''; });
@@ -2187,17 +2257,57 @@ function applyOpsUnderLock_(payload) {
       row[idx.DeletedAt] = nowIso;
     } else {
       Object.keys(patch).forEach(function(field) {
-        if (field === 'imageData') return;
+        if (field === 'imageData' || field === 'imageThumbData') return;
         row[idx[field]] = patch[field] === null ? '' : patch[field];
       });
       row[idx.DeletedAt] = '';
       if (op.entityType === 'person' && patch.imageData !== undefined) {
-        var body = String(patch.imageData || '');
-        for (var c = 0; c < 8; c++) {
-          row[7 + c] = body.slice(c * 45000, (c + 1) * 45000);
+        // Step 2c: route the photo body to Drive when the folder is
+        // available (verified readback inside _storePersonPhotoToDrive_);
+        // fall back to legacy chunks on any Drive failure so the edit is
+        // never lost. imageData ''/null deletes the photo. No extra
+        // revision bump: this op rides the batch revision below.
+        var body = patch.imageData === null ? '' : String(patch.imageData || '');
+        var oldFileId = String(row[idx.ImageFileId] || '');
+        var oldThumbFileId = String(row[idx.ImageThumbFileId] || '');
+        var newImageVersion = (parseInt(row[idx.ImageVersion], 10) || 0) + 1;
+        if (!body) {
+          for (var dc = 0; dc < 8; dc++) row[7 + dc] = '';
+          row[6] = '';  // Image Filename
+          row[idx.ImageFileId] = ''; row[idx.ImageThumbFileId] = '';
+          row[idx.ImageHash] = ''; row[idx.ImageVersion] = newImageVersion;
+          if (oldFileId) pendingPhotoTrash.push(oldFileId);
+          if (oldThumbFileId) pendingPhotoTrash.push(oldThumbFileId);
+          imageStored = 'deleted';
+          imageFeed = { imageChanged: true, imageDeleted: true,
+                        imageHash: '', imageVersion: newImageVersion };
+        } else {
+          var storedPhoto = null;
+          try {
+            storedPhoto = _storePersonPhotoToDrive_(op.entityId, body,
+              patch.imageThumbData ? String(patch.imageThumbData) : null);
+          } catch (driveErr) { storedPhoto = null; }
+          if (storedPhoto) {
+            for (var cc = 0; cc < 8; cc++) row[7 + cc] = '';
+            row[idx.ImageFileId] = storedPhoto.imageFileId;
+            row[idx.ImageThumbFileId] = storedPhoto.imageThumbFileId;
+            row[idx.ImageHash] = storedPhoto.imageHash;
+            imageStored = 'drive';
+          } else {
+            for (var fc = 0; fc < 8; fc++) {
+              row[7 + fc] = body.slice(fc * 45000, (fc + 1) * 45000);
+            }
+            // Chunks are now the photo; stale Drive ids must not be served.
+            row[idx.ImageFileId] = ''; row[idx.ImageThumbFileId] = '';
+            row[idx.ImageHash] = hashContent_(body);
+            imageStored = 'chunks';
+          }
+          row[idx.ImageVersion] = newImageVersion;
+          if (oldFileId) pendingPhotoTrash.push(oldFileId);
+          if (oldThumbFileId) pendingPhotoTrash.push(oldThumbFileId);
+          imageFeed = { imageChanged: true, imageHash: row[idx.ImageHash],
+                        imageVersion: newImageVersion };
         }
-        row[idx.ImageHash] = body ? hashContent_(body) : '';
-        row[idx.ImageVersion] = (parseInt(row[idx.ImageVersion], 10) || 0) + 1;
       }
       if (op.entityType === 'link') {
         table.byId[String(row[1]) + '|' + String(row[2]) + '|' + String(row[3])] = rowIndex;
@@ -2211,13 +2321,18 @@ function applyOpsUnderLock_(payload) {
     if (idx.UpdatedAt !== undefined) row[idx.UpdatedAt] = nowIso;
     table.dirtyRows[rowIndex] = true;
     if (op.entityType === 'link') linksTouched = true;
-    applied.push({ opId: op.opId, entityType: op.entityType,
-      entityId: op.entityId, newVersion: newVersion });
+    var appliedEntry = { opId: op.opId, entityType: op.entityType,
+      entityId: op.entityId, newVersion: newVersion };
+    if (imageStored) appliedEntry.imageStored = imageStored;
+    applied.push(appliedEntry);
     var feedPatch = {};
     Object.keys(patch).forEach(function(field) {
-      if (field === 'imageData') { feedPatch.imageChanged = true; return; }
+      if (field === 'imageData' || field === 'imageThumbData') return;  // no bodies in feed
       feedPatch[field] = patch[field];
     });
+    if (imageFeed) {
+      Object.keys(imageFeed).forEach(function(k) { feedPatch[k] = imageFeed[k]; });
+    }
     syncOpRows.push({
       revisionAfter: null, opId: op.opId, batchId: batchId,
       entityType: op.entityType, entityId: op.entityId, kind: op.kind,
@@ -2245,6 +2360,23 @@ function applyOpsUnderLock_(payload) {
       // Invalidate the v2 unchanged-sheet hash: content changed under it.
       deleteProp_(SHEET_HASH_PREFIX + name);
     });
+    // Rows are persisted: now trash stale Drive photo files (never one
+    // still referenced by a colleague row, e.g. a later op in this batch
+    // re-pointed the person at a file an earlier op had queued).
+    if (pendingPhotoTrash.length) {
+      var liveFileIds = {};
+      if (tables.Colleagues) {
+        var cIdx = {};
+        tables.Colleagues.headers.forEach(function(h, i) { cIdx[h] = i; });
+        tables.Colleagues.rows.forEach(function(r) {
+          if (r[cIdx.ImageFileId]) liveFileIds[String(r[cIdx.ImageFileId])] = true;
+          if (r[cIdx.ImageThumbFileId]) liveFileIds[String(r[cIdx.ImageThumbFileId])] = true;
+        });
+      }
+      pendingPhotoTrash.forEach(function(fid) {
+        if (!liveFileIds[fid]) _trashDriveFile_(fid);
+      });
+    }
     var syncSheet = ensureSheet('SyncOps', SCHEMAS.SyncOps);
     syncSheet.getRange(syncSheet.getLastRow() + 1, 1, syncOpRows.length,
       SCHEMAS.SyncOps.headers.length).setValues(syncOpRows.map(function(e) {
@@ -2283,6 +2415,638 @@ function applyOpsUnderLock_(payload) {
 }
 
 
+
+// ---- Drive photos (Step 2c) ------------------------------------------------
+// Photos live in Drive folder PostgldPhotos as <personId>-full.jpg and
+// <personId>-thumb.jpg (owned by the GAS deployer, served as base64 via
+// mode=image — no public links). The Colleagues row carries ImageFileId /
+// ImageThumbFileId / ImageHash / ImageVersion; legacy Image Data 1..8
+// chunks are cleared ONLY after the Drive copy has been read back and
+// verified (byte size + re-encoded base64 equality). ImageHash keeps the
+// existing scheme: hashContent_(dataUrl) over the full photo data URL,
+// exactly as mergeV3Tail_/applyOps computed it for chunk bodies.
+// Photo changes version separately (ImageVersion) from the entity
+// Version, so a photo upload never conflicts with a nickname/notes edit.
+
+function _imageError_(code, message) {
+  var err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function _driveIteratorToArray_(it) {
+  var out = [];
+  if (!it) return out;
+  if (Array.isArray(it)) return it.slice();
+  while (it.hasNext()) out.push(it.next());
+  return out;
+}
+
+/**
+ * Get the PostgldPhotos folder, creating it when create=true. The folder
+ * id is cached in Script Properties (POSTGLD_PHOTOS_FOLDER_ID) and the
+ * last known status in POSTGLD_PHOTOS_FOLDER_STATUS ('ok' / 'error: …').
+ * With create=false any Drive failure returns null (folder unavailable);
+ * with create=true failures throw so callers can surface IMAGE_DRIVE_ERROR.
+ */
+function _getPhotosFolder_(create) {
+  if (_photosFolderCache) return _photosFolderCache;
+  try {
+    if (typeof DriveApp === 'undefined') throw new Error('DriveApp is unavailable');
+    var storedId = getProp_(PHOTOS_FOLDER_ID_KEY);
+    if (storedId) {
+      try {
+        var byId = DriveApp.getFolderById(storedId);
+        if (byId && !(byId.isTrashed && byId.isTrashed())) {
+          if (getProp_(PHOTOS_FOLDER_STATUS_KEY) !== 'ok') {
+            setProp_(PHOTOS_FOLDER_STATUS_KEY, 'ok');
+          }
+          _photosFolderCache = byId;
+          return byId;
+        }
+      } catch (staleErr) { /* stored id stale: fall through to name search */ }
+    }
+    var found = _driveIteratorToArray_(DriveApp.getFoldersByName(PHOTOS_FOLDER_NAME));
+    for (var i = 0; i < found.length; i++) {
+      if (found[i].isTrashed && found[i].isTrashed()) continue;
+      setProp_(PHOTOS_FOLDER_ID_KEY, found[i].getId());
+      setProp_(PHOTOS_FOLDER_STATUS_KEY, 'ok');
+      _photosFolderCache = found[i];
+      return found[i];
+    }
+    if (!create) return null;
+    var folder = DriveApp.createFolder(PHOTOS_FOLDER_NAME);
+    setProp_(PHOTOS_FOLDER_ID_KEY, folder.getId());
+    setProp_(PHOTOS_FOLDER_STATUS_KEY, 'ok');
+    _photosFolderCache = folder;
+    return folder;
+  } catch (e) {
+    if (!create) return null;
+    throw e;
+  }
+}
+
+/**
+ * Parse a photo body: a data URL (data:<mime>;base64,…) or raw base64
+ * (assumed image/jpeg). Returns {mime, base64, bytes, dataUrl, hash, size}
+ * where hash = hashContent_(dataUrl) — the pre-2c ImageHash scheme.
+ * Throws INVALID_IMAGE_DATA for anything that is not decodable base64.
+ */
+function _parseImageData_(data) {
+  var text = String(data === null || data === undefined ? '' : data).trim();
+  if (!text) throw _imageError_('INVALID_IMAGE_DATA', 'image data is empty');
+  var mime = 'image/jpeg';
+  var base64 = text;
+  var dataUrl = text;
+  var match = text.match(/^data:([^;,]+)?(;base64)?,([\s\S]*)$/);
+  if (match) {
+    if (!match[2]) {
+      throw _imageError_('INVALID_IMAGE_DATA', 'only base64 data URLs are supported');
+    }
+    mime = match[1] || mime;
+    base64 = match[3];
+  } else if (text.indexOf('data:') === 0) {
+    throw _imageError_('INVALID_IMAGE_DATA', 'malformed data URL');
+  } else {
+    dataUrl = 'data:' + mime + ';base64,' + text.replace(/\s+/g, '');
+  }
+  var clean = base64.replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean) || clean.length % 4 === 1) {
+    throw _imageError_('INVALID_IMAGE_DATA', 'image data is not valid base64');
+  }
+  var padded = clean;
+  while (padded.length % 4) padded += '=';
+  var bytes;
+  try { bytes = Utilities.base64Decode(padded); }
+  catch (e) { throw _imageError_('INVALID_IMAGE_DATA', 'base64 decode failed: ' + e); }
+  if (!bytes || !bytes.length) {
+    throw _imageError_('INVALID_IMAGE_DATA', 'image data decodes to zero bytes');
+  }
+  // Round-trip check: catches non-canonical input the decoder tolerated.
+  var reEncoded = Utilities.base64Encode(bytes).replace(/\s+/g, '');
+  if (reEncoded.replace(/=+$/, '') !== clean.replace(/=+$/, '')) {
+    throw _imageError_('INVALID_IMAGE_DATA', 'image data is not canonical base64');
+  }
+  return { mime: mime, base64: clean, bytes: bytes, dataUrl: dataUrl,
+           hash: hashContent_(dataUrl), size: bytes.length };
+}
+
+/** Read a Drive file back and verify it holds exactly the parsed bytes. */
+function _verifyDriveFile_(file, parsed) {
+  var blob = file.getBlob();
+  var bytes = blob.getBytes();
+  if (!bytes || bytes.length !== parsed.size) {
+    throw _imageError_('IMAGE_VERIFY_FAILED',
+      'Drive readback size mismatch for ' + file.getName() + ': expected ' +
+      parsed.size + ' bytes, got ' + (bytes ? bytes.length : 0));
+  }
+  var reEncoded = Utilities.base64Encode(bytes).replace(/\s+/g, '');
+  if (reEncoded.replace(/=+$/, '') !== parsed.base64.replace(/=+$/, '')) {
+    throw _imageError_('IMAGE_VERIFY_FAILED',
+      'Drive readback content mismatch for ' + file.getName());
+  }
+}
+
+/**
+ * Write full + thumb Drive files for a person and verify both by reading
+ * them back. Does NOT touch the Colleagues row: callers update the row
+ * (and clear legacy chunks) only after this returns, and trash the old
+ * files only after the row is persisted — so any failure here leaves the
+ * row and chunks untouched. New files created before a failure are
+ * trashed best-effort. thumbData absent = thumb is a copy of the full
+ * image (separate file, same bytes).
+ */
+function _storePersonPhotoToDrive_(personId, imageData, thumbData) {
+  var parsed = _parseImageData_(imageData);
+  var thumbParsed = thumbData ? _parseImageData_(thumbData) : parsed;
+  var folder = _getPhotosFolder_(true);
+  var created = [];
+  try {
+    var fullFile = folder.createFile(Utilities.newBlob(
+      parsed.bytes, parsed.mime, personId + '-full.jpg'));
+    created.push(fullFile);
+    var thumbFile = folder.createFile(Utilities.newBlob(
+      thumbParsed.bytes, thumbParsed.mime, personId + '-thumb.jpg'));
+    created.push(thumbFile);
+    _verifyDriveFile_(fullFile, parsed);
+    _verifyDriveFile_(thumbFile, thumbParsed);
+    return { imageFileId: fullFile.getId(),
+             imageThumbFileId: thumbFile.getId(),
+             imageHash: parsed.hash, mime: parsed.mime,
+             size: parsed.size, thumbSize: thumbParsed.size };
+  } catch (e) {
+    created.forEach(function(f) {
+      try { f.setTrashed(true); } catch (ignore) {}
+    });
+    if (!e.code) e.code = 'IMAGE_DRIVE_ERROR';
+    throw e;
+  }
+}
+
+/** Best-effort trash of one Drive file by id. Returns true when trashed. */
+function _trashDriveFile_(fileId) {
+  if (!fileId) return false;
+  try {
+    var file = DriveApp.getFileById(String(fileId));
+    if (file && file.setTrashed) { file.setTrashed(true); return true; }
+  } catch (e) {}
+  return false;
+}
+
+function _colleagueIdx_(headers) {
+  var idx = {};
+  headers.forEach(function(h, i) { idx[h] = i; });
+  return idx;
+}
+
+/** Locate a Colleagues row by Person ID at full v3 width, or null. */
+function _findColleague_(personId) {
+  var sheet = ensureSheet('Colleagues', SCHEMAS.Colleagues);
+  var headers = fullHeaders_('Colleagues');
+  if (sheet.getLastRow() <= 1) return null;
+  var width = Math.max(sheet.getLastColumn(), headers.length);
+  var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
+  for (var i = 0; i < data.length; i++) {
+    if (String(data[i][0]) === String(personId)) {
+      var row = data[i].slice(0, headers.length);
+      while (row.length < headers.length) row.push('');
+      return { sheet: sheet, headers: headers, idx: _colleagueIdx_(headers),
+               row: row, sheetRow: i + 2 };
+    }
+  }
+  return null;
+}
+
+function _writeColleagueRow_(found) {
+  found.sheet.getRange(found.sheetRow, 1, 1, found.headers.length)
+    .setNumberFormat('@').setValues([found.row]);
+}
+
+function _photoBatchId_(payload) {
+  return String(payload.batchId || payload.operationId || '').trim();
+}
+
+function _photoActorLabel_(payload) {
+  return String(payload.actorName || payload.actorId || payload.actor || '')
+    .substring(0, 200);
+}
+
+/**
+ * Idempotent replay via ProcessedBatches: a known batchId returns its
+ * stored result (duplicate:true) without re-applying. Only successful
+ * results are recorded, so a conflict/error retry re-evaluates.
+ */
+function _replayPhotoBatch_(batchId) {
+  if (!batchId) return null;
+  var processed = findProcessedBatch_(batchId);
+  if (!processed) return null;
+  if (processed.result) {
+    var replay = processed.result;
+    replay.duplicate = true;
+    return replay;
+  }
+  return { success: true, duplicate: true, batchId: batchId,
+           schemaVersion: SERVER_SCHEMA_VERSION, revision: processed.revision };
+}
+
+function _imageVersionConflict_(personId, found, revision) {
+  var idx = found.idx;
+  return { success: false, code: 'IMAGE_VERSION_CONFLICT', personId: personId,
+           serverImageVersion: parseInt(found.row[idx.ImageVersion], 10) || 0,
+           serverImageHash: String(found.row[idx.ImageHash] || ''),
+           revision: revision,
+           message: 'Photo changed since it was read; refresh and retry.' };
+}
+
+/** POST action=imageUpload (already under the script lock). */
+function _imageUploadUnderLock_(payload) {
+  ensureAllMasterSheets();
+  ensureSchemaV3_();
+  var batchId = _photoBatchId_(payload);
+  var replay = _replayPhotoBatch_(batchId);
+  if (replay) return replay;
+  var personId = String(payload.personId || '').trim();
+  var revision = getWorkbookRevision();
+  var found = _findColleague_(personId);
+  if (!found || found.row[found.idx.DeletedAt]) {
+    return { success: false, code: 'PERSON_NOT_FOUND', personId: personId,
+             revision: revision, message: 'No colleague with Person ID ' + personId };
+  }
+  var idx = found.idx;
+  var serverImageVersion = parseInt(found.row[idx.ImageVersion], 10) || 0;
+  if (Number(payload.baseImageVersion) !== serverImageVersion) {
+    return _imageVersionConflict_(personId, found, revision);
+  }
+  var oldFileId = String(found.row[idx.ImageFileId] || '');
+  var oldThumbFileId = String(found.row[idx.ImageThumbFileId] || '');
+  var stored;
+  try {
+    stored = _storePersonPhotoToDrive_(personId,
+      payload.imageData || payload.fullData || payload.fullBase64,
+      payload.thumbData || payload.thumbBase64 || null);
+  } catch (e) {
+    // Row and legacy chunks are untouched; batch not recorded, so the
+    // client may retry the same batchId once Drive is available.
+    return { success: false, code: e.code || 'IMAGE_DRIVE_ERROR',
+             personId: personId, revision: revision,
+             message: String(e.message || e) };
+  }
+  // Drive copy verified — only now clear chunks and point the row at it.
+  var nowIso = new Date().toISOString();
+  var newImageVersion = serverImageVersion + 1;
+  for (var c = 7; c < 15; c++) found.row[c] = '';
+  found.row[idx.ImageFileId] = stored.imageFileId;
+  found.row[idx.ImageThumbFileId] = stored.imageThumbFileId;
+  found.row[idx.ImageHash] = stored.imageHash;
+  found.row[idx.ImageVersion] = newImageVersion;
+  found.row[idx['Updated At']] = nowIso;
+  found.row[idx.UpdatedBy] = _photoActorLabel_(payload);
+  found.row[idx.LastOpId] = batchId;
+  _writeColleagueRow_(found);
+  var newRevision = revision + 1;
+  appendSyncOp_({
+    revisionAfter: newRevision, opId: batchId, batchId: batchId,
+    entityType: 'person', entityId: personId, kind: 'image',
+    baseVersion: serverImageVersion, newVersion: newImageVersion,
+    actorId: _photoActorLabel_(payload),
+    clientTs: payload.clientTs ? String(payload.clientTs) : '',
+    patch: { imageChanged: true, imageHash: stored.imageHash,
+             imageVersion: newImageVersion }
+  });
+  markReadablesDirty_();
+  deleteProp_(SHEET_HASH_PREFIX + 'Colleagues');
+  setWorkbookRevision_(newRevision);
+  if (oldFileId && oldFileId !== stored.imageFileId) _trashDriveFile_(oldFileId);
+  if (oldThumbFileId && oldThumbFileId !== stored.imageThumbFileId) {
+    _trashDriveFile_(oldThumbFileId);
+  }
+  var result = { success: true, schemaVersion: SERVER_SCHEMA_VERSION,
+    batchId: batchId, personId: personId, revision: newRevision,
+    imageVersion: newImageVersion, imageHash: stored.imageHash,
+    imageFileId: stored.imageFileId,
+    imageThumbFileId: stored.imageThumbFileId };
+  recordProcessedBatch_(batchId, result, 'imageUpload');
+  return result;
+}
+
+/** POST action=imageDelete (already under the script lock). */
+function _imageDeleteUnderLock_(payload) {
+  ensureAllMasterSheets();
+  ensureSchemaV3_();
+  var batchId = _photoBatchId_(payload);
+  var replay = _replayPhotoBatch_(batchId);
+  if (replay) return replay;
+  var personId = String(payload.personId || '').trim();
+  var revision = getWorkbookRevision();
+  var found = _findColleague_(personId);
+  if (!found || found.row[found.idx.DeletedAt]) {
+    return { success: false, code: 'PERSON_NOT_FOUND', personId: personId,
+             revision: revision, message: 'No colleague with Person ID ' + personId };
+  }
+  var idx = found.idx;
+  var serverImageVersion = parseInt(found.row[idx.ImageVersion], 10) || 0;
+  if (Number(payload.baseImageVersion) !== serverImageVersion) {
+    return _imageVersionConflict_(personId, found, revision);
+  }
+  var oldFileId = String(found.row[idx.ImageFileId] || '');
+  var oldThumbFileId = String(found.row[idx.ImageThumbFileId] || '');
+  var newImageVersion = serverImageVersion + 1;
+  for (var c = 7; c < 15; c++) found.row[c] = '';
+  found.row[6] = '';  // Image Filename
+  found.row[idx.ImageFileId] = '';
+  found.row[idx.ImageThumbFileId] = '';
+  found.row[idx.ImageHash] = '';
+  found.row[idx.ImageVersion] = newImageVersion;
+  found.row[idx['Updated At']] = new Date().toISOString();
+  found.row[idx.UpdatedBy] = _photoActorLabel_(payload);
+  found.row[idx.LastOpId] = batchId;
+  _writeColleagueRow_(found);
+  var newRevision = revision + 1;
+  appendSyncOp_({
+    revisionAfter: newRevision, opId: batchId, batchId: batchId,
+    entityType: 'person', entityId: personId, kind: 'image',
+    baseVersion: serverImageVersion, newVersion: newImageVersion,
+    actorId: _photoActorLabel_(payload),
+    clientTs: payload.clientTs ? String(payload.clientTs) : '',
+    patch: { imageChanged: true, imageDeleted: true, imageHash: '',
+             imageVersion: newImageVersion }
+  });
+  markReadablesDirty_();
+  deleteProp_(SHEET_HASH_PREFIX + 'Colleagues');
+  setWorkbookRevision_(newRevision);
+  // Trash after the row no longer references the files (best effort: a
+  // file that cannot be trashed stays as an unreferenced orphan).
+  var trashed = 0;
+  if (_trashDriveFile_(oldFileId)) trashed++;
+  if (oldThumbFileId && oldThumbFileId !== oldFileId &&
+      _trashDriveFile_(oldThumbFileId)) trashed++;
+  var result = { success: true, schemaVersion: SERVER_SCHEMA_VERSION,
+    batchId: batchId, personId: personId, revision: newRevision,
+    imageVersion: newImageVersion, imageHash: '', imageDeleted: true,
+    trashedFiles: trashed };
+  recordProcessedBatch_(batchId, result, 'imageDelete');
+  return result;
+}
+
+/**
+ * GET mode=image&id=<personId>&kind=thumb|full. Drive file when fileIds
+ * exist (thumb falls back to the full file when no thumb id), otherwise
+ * the legacy chunks joined. IMAGE_NOT_FOUND when the person has no photo.
+ */
+function buildImageResponse_(params) {
+  var personId = String(params.id || params.personId || '').trim();
+  var kind = String(params.kind || 'full');
+  if (kind !== 'thumb' && kind !== 'full') {
+    return { success: false, code: 'INVALID_IMAGE_KIND',
+             message: 'kind must be thumb or full' };
+  }
+  if (!personId) {
+    return { success: false, code: 'IMAGE_NOT_FOUND', message: 'id is required' };
+  }
+  var found = _findColleague_(personId);
+  if (!found || found.row[found.idx.DeletedAt]) {
+    return { success: false, code: 'IMAGE_NOT_FOUND', personId: personId,
+             message: 'No colleague with Person ID ' + personId };
+  }
+  var idx = found.idx;
+  var hash = String(found.row[idx.ImageHash] || '');
+  var imageVersion = parseInt(found.row[idx.ImageVersion], 10) || 0;
+  var chunks = found.row.slice(7, 15).join('');
+  var fileId = kind === 'thumb'
+    ? String(found.row[idx.ImageThumbFileId] || found.row[idx.ImageFileId] || '')
+    : String(found.row[idx.ImageFileId] || '');
+  if (fileId) {
+    try {
+      var file = DriveApp.getFileById(fileId);
+      if (file.isTrashed && file.isTrashed()) throw new Error('Drive file is trashed');
+      var blob = file.getBlob();
+      var base64 = Utilities.base64Encode(blob.getBytes()).replace(/\s+/g, '');
+      var mime = (blob.getContentType && blob.getContentType()) || 'image/jpeg';
+      return { success: true, schemaVersion: SERVER_SCHEMA_VERSION,
+        revision: getWorkbookRevision(), personId: personId, kind: kind,
+        base64: base64, dataUrl: 'data:' + mime + ';base64,' + base64,
+        hash: hash, imageVersion: imageVersion, source: 'drive' };
+    } catch (e) {
+      if (!chunks) {
+        return { success: false, code: 'IMAGE_DRIVE_ERROR', personId: personId,
+                 kind: kind, hash: hash, imageVersion: imageVersion,
+                 message: String(e.message || e) };
+      }
+      // Legacy body still present: serve it rather than failing.
+    }
+  }
+  if (chunks) {
+    var match = chunks.match(/^data:([^;,]+)?(;base64)?,([\s\S]*)$/);
+    var legacyBase64 = match ? match[3].replace(/\s+/g, '') : chunks.replace(/\s+/g, '');
+    var legacyMime = (match && match[1]) || 'image/jpeg';
+    return { success: true, schemaVersion: SERVER_SCHEMA_VERSION,
+      revision: getWorkbookRevision(), personId: personId, kind: kind,
+      base64: legacyBase64,
+      dataUrl: match ? chunks : 'data:' + legacyMime + ';base64,' + legacyBase64,
+      hash: hash || hashContent_(chunks), imageVersion: imageVersion,
+      source: 'legacy' };
+  }
+  return { success: false, code: 'IMAGE_NOT_FOUND', personId: personId,
+           kind: kind, hash: hash, imageVersion: imageVersion,
+           message: 'No photo for Person ID ' + personId };
+}
+
+/**
+ * Migrate legacy chunk photos to Drive (already under the script lock).
+ * Candidates: alive colleagues with non-empty chunks and no ImageFileId.
+ * Per person: upload full (thumb = full copy initially — a real thumbnail
+ * is written on the next imageUpload), verify readback, then set fields
+ * and clear chunks; a per-person failure leaves that person untouched and
+ * the run continues. Rows are written per person so progress survives a
+ * timeout and re-runs resume where they left off (idempotent: migrated
+ * people are no longer candidates). One revision bump for the whole run,
+ * with one SyncOps 'image' entry per migrated person at that revision.
+ * skipped = alive colleagues with nothing to migrate (already in Drive
+ * or no photo) plus tombstones; remaining = candidates still to migrate
+ * after this run (over the limit + failed). The lock is held for the
+ * whole batch, so keep limit modest (default 20, cap 100): each person
+ * is two Drive creates + two readbacks, and GAS executions cap at ~6 min.
+ */
+function _migratePhotosUnderLock_(limitRaw, actorLabel, batchId) {
+  ensureAllMasterSheets();
+  ensureSchemaV3_();
+  if (batchId) {
+    var replay = _replayPhotoBatch_(batchId);
+    if (replay) return replay;
+  }
+  var limit = (limitRaw === undefined || limitRaw === null || limitRaw === '')
+    ? 20 : Math.floor(Number(limitRaw));
+  if (!isFinite(limit)) limit = 20;
+  limit = Math.max(0, Math.min(100, limit));
+  var revision = getWorkbookRevision();
+
+  var sheet = ensureSheet('Colleagues', SCHEMAS.Colleagues);
+  var headers = fullHeaders_('Colleagues');
+  var idx = _colleagueIdx_(headers);
+  var candidates = [];
+  var skipped = 0;
+  if (sheet.getLastRow() > 1) {
+    var width = Math.max(sheet.getLastColumn(), headers.length);
+    var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
+    for (var i = 0; i < data.length; i++) {
+      var row = data[i].slice(0, headers.length);
+      while (row.length < headers.length) row.push('');
+      if (row[0] === '' || row[0] === null || row[0] === undefined) continue;
+      var chunks = row.slice(7, 15).join('');
+      if (!row[idx.DeletedAt] && chunks && !row[idx.ImageFileId]) {
+        candidates.push({ sheet: sheet, headers: headers, idx: idx, row: row,
+                          sheetRow: i + 2, chunks: chunks });
+      } else {
+        skipped++;
+      }
+    }
+  }
+
+  var result = { success: true, schemaVersion: SERVER_SCHEMA_VERSION,
+    revision: revision, limit: limit, migrated: 0, skipped: skipped,
+    failed: 0, remaining: candidates.length, errors: [] };
+  if (!candidates.length || limit === 0) {
+    if (batchId) recordProcessedBatch_(batchId, result, 'migratePhotos');
+    return result;
+  }
+  try {
+    _getPhotosFolder_(true);  // preflight: fail once, not per person
+  } catch (folderErr) {
+    result.success = false;
+    result.code = 'IMAGE_DRIVE_ERROR';
+    result.message = String(folderErr.message || folderErr);
+    result.errors.push({ personId: '', code: 'IMAGE_DRIVE_ERROR',
+                         message: result.message.substring(0, 300) });
+    return result;  // not recorded: same batchId may retry
+  }
+
+  var syncEntries = [];
+  var attempted = candidates.slice(0, limit);
+  attempted.forEach(function(cand) {
+    var personId = String(cand.row[0]);
+    try {
+      var stored = _storePersonPhotoToDrive_(personId, cand.chunks, null);
+      var oldImageVersion = parseInt(cand.row[idx.ImageVersion], 10) || 0;
+      var newImageVersion = Math.max(1, oldImageVersion + 1);
+      for (var c = 7; c < 15; c++) cand.row[c] = '';
+      cand.row[idx.ImageFileId] = stored.imageFileId;
+      cand.row[idx.ImageThumbFileId] = stored.imageThumbFileId;
+      cand.row[idx.ImageHash] = stored.imageHash;
+      cand.row[idx.ImageVersion] = newImageVersion;
+      cand.row[idx['Updated At']] = new Date().toISOString();
+      cand.row[idx.UpdatedBy] = actorLabel || '';
+      cand.row[idx.LastOpId] = batchId || 'migratePhotos';
+      _writeColleagueRow_(cand);
+      result.migrated++;
+      syncEntries.push({ personId: personId, baseVersion: oldImageVersion,
+        newVersion: newImageVersion, imageHash: stored.imageHash });
+    } catch (e) {
+      // This person is untouched (chunks intact); continue with the rest.
+      result.failed++;
+      result.errors.push({ personId: personId,
+        code: e.code || 'IMAGE_DRIVE_ERROR',
+        message: String(e.message || e).substring(0, 300) });
+    }
+  });
+  result.remaining = candidates.length - result.migrated;
+
+  if (result.migrated > 0) {
+    var newRevision = revision + 1;
+    syncEntries.forEach(function(entry) {
+      appendSyncOp_({
+        revisionAfter: newRevision,
+        opId: (batchId || 'migratePhotos') + ':' + entry.personId,
+        batchId: batchId || 'migratePhotos',
+        entityType: 'person', entityId: entry.personId, kind: 'image',
+        baseVersion: entry.baseVersion, newVersion: entry.newVersion,
+        actorId: actorLabel || '', clientTs: '',
+        patch: { imageChanged: true, imageHash: entry.imageHash,
+                 imageVersion: entry.newVersion }
+      });
+    });
+    markReadablesDirty_();
+    deleteProp_(SHEET_HASH_PREFIX + 'Colleagues');
+    setWorkbookRevision_(newRevision);
+    result.revision = newRevision;
+  }
+  if (batchId) recordProcessedBatch_(batchId, result, 'migratePhotos');
+  return result;
+}
+
+/**
+ * Editor entry point: migrate up to `limit` legacy photos (default 20,
+ * cap 100) to Drive. Run repeatedly until remaining is 0. Safe to
+ * re-run; already-migrated people are skipped.
+ */
+function migratePhotosToDrive(limit) {
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+  } catch (lockErr) {
+    return { success: false, code: 'LOCK_TIMEOUT',
+             message: 'Workbook is busy; run migratePhotosToDrive again.' };
+  }
+  try {
+    var result = _migratePhotosUnderLock_(limit, 'editor', '');
+    Logger.log('migratePhotosToDrive: migrated=' + result.migrated +
+      ' skipped=' + result.skipped + ' failed=' + result.failed +
+      ' remaining=' + result.remaining + ' revision=' + result.revision);
+    return result;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Structural validation for the Step 2c photo actions (pre-lock). */
+function validatePhotoActionStructure_(payload) {
+  var action = String(payload.action || '');
+  function isNonNegInt(v) {
+    var n = Number(v);
+    return v !== undefined && v !== null && v !== '' && isFinite(n) &&
+      n >= 0 && Math.floor(n) === n;
+  }
+  if (action === 'migratePhotos') {
+    if (payload.limit !== undefined && payload.limit !== null &&
+        !isFinite(Number(payload.limit))) {
+      return 'limit must be a number';
+    }
+    if (payload.batchId !== undefined && payload.batchId !== null &&
+        (typeof payload.batchId !== 'string' || payload.batchId.length > 200)) {
+      return 'batchId must be a string (max 200 chars)';
+    }
+    return '';
+  }
+  // imageUpload / imageDelete
+  if (!payload.personId || typeof payload.personId !== 'string' ||
+      !payload.personId.trim() || payload.personId.length > 300) {
+    return 'personId must be a non-empty string (max 300 chars)';
+  }
+  var batchId = _photoBatchId_(payload);
+  if (!batchId || batchId.length > 200) {
+    return 'batchId must be a non-empty string (max 200 chars)';
+  }
+  if (!isNonNegInt(payload.baseImageVersion)) {
+    return 'baseImageVersion must be a non-negative integer';
+  }
+  if (action === 'imageUpload') {
+    var imageData = payload.imageData || payload.fullData || payload.fullBase64;
+    if (!imageData || typeof imageData !== 'string') {
+      return 'imageData must be a non-empty data URL string';
+    }
+    if (imageData.length > 8000000) return 'imageData too large (max 8M chars)';
+    var thumbData = payload.thumbData || payload.thumbBase64;
+    if (thumbData !== undefined && thumbData !== null &&
+        (typeof thumbData !== 'string' || thumbData.length > 2000000)) {
+      return 'thumbData must be a data URL string (max 2M chars)';
+    }
+    if (payload.imageHash !== undefined && payload.imageHash !== null &&
+        typeof payload.imageHash !== 'string') {
+      return 'imageHash must be a string';
+    }
+  }
+  return '';
+}
+
 function doGet(e) {
   try {
     // ---- diagnostic ping (no auth, no spreadsheet required) ----
@@ -2291,7 +3055,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.1-step2b',
+        version: '3.2-step2c',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
@@ -2320,6 +3084,7 @@ function doGet(e) {
     // ---- schema v3 GET modes (Step 2a) ----
     if (mode === 'revision') return jsonResp(buildRevisionResponse_());
     if (mode === 'changes') return jsonResp(buildChangesResponse_(e.parameter.since));
+    if (mode === 'image') return jsonResp(buildImageResponse_(e.parameter));
     if (mode === 'snapshot') {
       // Consistent read: revision before/after, retry once if it moved.
       var snap = null;
@@ -2390,7 +3155,10 @@ function doPost(e) {
   if (schemaErr) return errorResp(schemaErr);
   var structureErr = (payload.action === 'applyOps')
     ? validateApplyOpsStructure_(payload)
-    : validatePayloadStructure_(payload);
+    : (payload.action === 'imageUpload' || payload.action === 'imageDelete' ||
+       payload.action === 'migratePhotos')
+      ? validatePhotoActionStructure_(payload)
+      : validatePayloadStructure_(payload);
   if (structureErr) return errorResp(structureErr);
 
   var lock = LockService.getScriptLock();
@@ -2409,8 +3177,15 @@ function doPost(e) {
 }
 
 function doPostUnderLock(payload) {
-  if ((payload.action || '').toString() === 'applyOps') {
+  var postAction = (payload.action || '').toString();
+  if (postAction === 'applyOps') {
     return applyOpsUnderLock_(payload);
+  }
+  if (postAction === 'imageUpload') return jsonResp(_imageUploadUnderLock_(payload));
+  if (postAction === 'imageDelete') return jsonResp(_imageDeleteUnderLock_(payload));
+  if (postAction === 'migratePhotos') {
+    return jsonResp(_migratePhotosUnderLock_(payload.limit,
+      _photoActorLabel_(payload), _photoBatchId_(payload)));
   }
   // Idempotent retry: a known operationId returns its stored result even
   // though its baseRevision is now stale (response-lost retries are safe).
@@ -2680,7 +3455,24 @@ function setup() {
   try { refreshAllReadableSheets(); } finally { _formattingMode = false; }
   installReadableRefreshTrigger();
   createGlossarySheet();
-  Logger.log('Posting Manager v3.0 (Step 2a) setup complete: schema v3 migration + formatting + 5-min readable refresh trigger.');
+  // Step 2c: ensure the Drive photo folder. Drive may not be authorised
+  // yet on first run — record the status and carry on; setup as a whole
+  // must not fail, and the folder is created lazily on first upload.
+  var photosNote;
+  var photosFolderId = '';
+  try {
+    var photosFolder = _getPhotosFolder_(true);
+    photosFolderId = photosFolder.getId();
+    photosNote = 'Drive folder ' + PHOTOS_FOLDER_NAME + ' ready (' + photosFolderId + ').';
+  } catch (driveErr) {
+    setProp_(PHOTOS_FOLDER_STATUS_KEY, 'error: ' + String(driveErr.message || driveErr));
+    photosNote = 'Drive folder ' + PHOTOS_FOLDER_NAME + ' NOT created: ' +
+      String(driveErr.message || driveErr) +
+      ' — authorise Drive access and re-run setup(), or it will be ' +
+      'created on the first photo upload. Setup otherwise complete.';
+  }
+  Logger.log('Posting Manager v3.2 (Step 2c) setup complete: schema v3 migration + formatting + 5-min readable refresh trigger. ' + photosNote);
+  return { success: true, photosFolderId: photosFolderId, note: photosNote };
 }
 
 // ==========================================================================
