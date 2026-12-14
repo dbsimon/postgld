@@ -465,10 +465,59 @@ function validateAllRecords(records, options) {
       summary.ok++;
     }
 
-    results.push({ index: i, severity: finalSeverity, issues: issues, overridden: isOverridden });
+    results.push({ index: i, movementId: rec._movementId || rec.movementId || '',
+      recordKey: validationRecordKey(rec),
+      severity: finalSeverity, issues: issues, overridden: isOverridden });
   }
 
   return { summary: summary, results: results, errorsBlocking: errorsBlocking };
+}
+
+
+// ---- identity-keyed validation lookup --------------------------------------
+// Results are aligned to the records array they were computed from. Looking
+// them up by array index against a *replaced/reordered* records array (e.g.
+// right after a sync-apply, before idle revalidation) shows another
+// record's issues. Key by movementId / stable record key / object identity
+// instead, and verify the key matches before returning a result.
+function validationRecordKey(rec) {
+  rec = rec || {};
+  return [normalizeKey(rec.name || ''), valParseDateKey(rec.date || rec.dateISO || ''),
+    normalizeKey(rec.posting_notice || ''), normalizeKey(rec.to_post || ''),
+    normalizeKey(rec.to_dept || ''), normalizeKey(rec.from_post || ''),
+    normalizeKey(rec.from_dept || '')].join('||');
+}
+
+function buildValidationLookup(recordsAtValidation, results) {
+  var byId = {}, byKey = {}, byObject = (typeof Map !== 'undefined') ? new Map() : null;
+  (results || []).forEach(function(result, i) {
+    var rec = (recordsAtValidation || [])[i];
+    if (rec && byObject) byObject.set(rec, result);
+    var id = result.movementId || (rec && (rec._movementId || rec.movementId)) || '';
+    if (id && !byId[id]) byId[id] = result;
+    var key = result.recordKey || (rec ? validationRecordKey(rec) : '');
+    if (key && !byKey[key]) byKey[key] = result;
+  });
+  return { byId: byId, byKey: byKey, byObject: byObject };
+}
+
+function lookupValidation(lookup, rec) {
+  var empty = { severity: 'ok', issues: [], overridden: false };
+  if (!lookup || !rec) return empty;
+  if (lookup.byObject && lookup.byObject.has(rec)) return lookup.byObject.get(rec);
+  var id = rec._movementId || rec.movementId || '';
+  if (id && lookup.byId[id]) {
+    // Guard: never return a result whose stable key disagrees with rec
+    // (ID reused for different data after a replace).
+    var key = validationRecordKey(rec);
+    if (!lookup.byId[id].recordKey || lookup.byId[id].recordKey === key) {
+      return lookup.byId[id];
+    }
+    return empty;
+  }
+  var recKey = validationRecordKey(rec);
+  if (lookup.byKey[recKey]) return lookup.byKey[recKey];
+  return empty;
 }
 
 /**
