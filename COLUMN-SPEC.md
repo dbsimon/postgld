@@ -225,3 +225,23 @@ Applied automatically by `ensureSheet()` and `writeMasterSheet()`:
 **Backward-compatible GET:**  `doGet` returns `Records`, `Colleagues`, `Posts` with the same shape as v1 so the front-end `autoSyncFromGdrive` needs **zero changes**.
 
 **Backward-compatible POST:**  `doPost` accepts the old `sheets.Records` / `sheets.Colleagues` / `sheets.Posts` flat arrays and transparently writes them into the v2 master structure.  No front-end payload changes required.
+
+## Schema v3 appended columns (Step 2a)
+
+All v3 columns are appended after the v2 columns; v2 payloads do not
+carry them and the server preserves them by entity ID on v2 saves
+(new rows default `Version=1`).
+
+| Sheet | Cols | Columns |
+|-------|------|---------|
+| Movements | AA–AD | `Version` (int, from 1), `UpdatedBy` (actorId), `DeletedAt` (ISO tombstone, empty = alive), `LastOpId` |
+| Notices | M–P | same four |
+| Posts | K–N | same four |
+| Colleagues | R–Y | same four, then `ImageFileId`, `ImageThumbFileId` (Drive, Step 2c), `ImageHash` (hash of joined `Image Data 1..8`), `ImageVersion` (0 = no photo, 1 = migrated photo) |
+
+New sheets: **Links** (`LinkId, Kind, FromId, ToId, Version, UpdatedBy,
+DeletedAt, LastOpId, CreatedAt, UpdatedAt`; FromId = superseded,
+ToId = superseding), **SyncOps** (`RevisionAfter, OpId, BatchId,
+EntityType, EntityId, Kind, BaseVersion, NewVersion, ActorId, ClientTs,
+ServerTs, PatchJson`), **ProcessedBatches** gains appended
+`Applied Count, Conflict Count`.
