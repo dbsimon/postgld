@@ -270,6 +270,53 @@ test('C07 overlapping-tenure message names the record\u2019s own post and people
     'unrelated SO/HKO row carries no PAU/NAM message');
 });
 
+// ---- superseded records must not create cross-record errors -----------------
+test('superseded same-day movement: neither row gets C02/C03 (screenshot case)', () => {
+  const ctx = loadValidationEngine();
+  const survivor = { _movementId: 'mv14', name: 'Mr WONG Kam-yiu', from_post: 'CSO(PStores)', from_dept: 'HKPF',
+    to_post: 'CSO(SV-1)', to_dept: 'GLD', date: '18.08.2020', remark: '', posting_notice: '14/2020' };
+  const superseded = { _movementId: 'mv13', name: 'Mr WONG Kam-yiu', from_post: 'CSO(PStores)', from_dept: 'HKPF',
+    to_post: 'CSO(SV-2)', to_dept: 'GLD', date: '18.08.2020', remark: '', posting_notice: '13/2020',
+    supersededFlag: true, noticeStatus: 'superseded' };
+  // Another active holder into SV-2 same day (the C03 the screenshot showed).
+  const otherHolder = { _movementId: 'mvX', name: 'Ms OTHER', from_post: 'ASO', from_dept: 'WSD',
+    to_post: 'CSO(SV-2)', to_dept: 'GLD', date: '18.08.2020', remark: '', posting_notice: '15/2020' };
+  const result = ctx.validateAllRecords([survivor, superseded, otherHolder]);
+  for (const r of result.results) {
+    assert.ok(!r.issues.some((i) => i.ruleId === 'C02'), 'no C02: ' + JSON.stringify(r.issues));
+    assert.ok(!r.issues.some((i) => i.ruleId === 'C03'), 'no C03: ' + JSON.stringify(r.issues));
+  }
+  assert.strictEqual(result.results[0].severity, 'ok');
+  assert.strictEqual(result.results[1].severity, 'ok', 'superseded row shows no conflict ERROR');
+  // noticeStatus alone (no flag) also counts as inactive.
+  const byStatus = Object.assign({}, superseded, { supersededFlag: false });
+  const r2 = ctx.validateAllRecords([survivor, byStatus]);
+  assert.ok(!r2.results[0].issues.some((i) => i.ruleId === 'C02'));
+  assert.ok(!r2.results[1].issues.some((i) => i.ruleId === 'C02'));
+});
+
+test('genuine active same-day / multi-holder conflicts still error', () => {
+  const ctx = loadValidationEngine();
+  const a = { _movementId: 'a1', name: 'Mr WONG Kam-yiu', from_post: 'CSO(PStores)', from_dept: 'HKPF',
+    to_post: 'CSO(SV-1)', to_dept: 'GLD', date: '18.08.2020', remark: '', posting_notice: '14/2020' };
+  const b = { _movementId: 'b1', name: 'Mr WONG Kam-yiu', from_post: 'CSO(PStores)', from_dept: 'HKPF',
+    to_post: 'CSO(SV-2)', to_dept: 'GLD', date: '18.08.2020', remark: '', posting_notice: '13/2020' };
+  const c = { _movementId: 'c1', name: 'Ms OTHER', from_post: 'ASO', from_dept: 'WSD',
+    to_post: 'CSO(SV-2)', to_dept: 'GLD', date: '18.08.2020', remark: '', posting_notice: '15/2020' };
+  const result = ctx.validateAllRecords([a, b, c]);
+  assert.ok(result.results[0].issues.some((i) => i.ruleId === 'C02' && i.severity === 'error'));
+  assert.ok(result.results[1].issues.some((i) => i.ruleId === 'C02' && i.severity === 'error'));
+  assert.ok(result.results[1].issues.some((i) => i.ruleId === 'C03' && i.severity === 'error'));
+  assert.ok(result.results[2].issues.some((i) => i.ruleId === 'C03' && i.severity === 'error'));
+  // Duplicate of a superseded record is not C01; duplicate of active is.
+  const dupSuperseded = Object.assign({}, a, { _movementId: 'd1', supersededFlag: true });
+  const r2 = ctx.validateAllRecords([a, dupSuperseded]);
+  assert.ok(!r2.results[0].issues.some((i) => i.ruleId === 'C01'));
+  const dupActive = Object.assign({}, a, { _movementId: 'd2' });
+  const r3 = ctx.validateAllRecords([a, dupActive]);
+  assert.ok(r3.results[1].issues.some((i) => i.ruleId === 'C01' && i.severity === 'error'));
+});
+
 test('app.js validation lookup is identity-keyed and stale-guarded (source)', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   assert.ok(!app.includes('_validationByIndex'), 'index-based lookup removed');
@@ -407,8 +454,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'2c-20261214'"), 'cache-bust 2c');
-  assert.ok(index.includes('login-bootstrap.js?v=2c-20261214'));
+  assert.ok(bootstrap.includes("'2c-20261214b'"), 'cache-bust 2c');
+  assert.ok(index.includes('login-bootstrap.js?v=2c-20261214b'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
