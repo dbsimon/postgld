@@ -17,13 +17,15 @@
 
 ## 2. 把最新程式碼放入綁定專案
 
-1. 從 Postgld repository 的 `main` 分支取得 `Google-App-Script.txt`。本次版本為 commit `dca91fc`。檔案是完整 Apps Script 原始碼，不要連同 Markdown 程式碼圍欄一起複製。
+1. 從 Postgld repository 的 `main` 分支取得 `google_app_script.txt`（小寫，Step 1a 起的唯一 canonical GAS 原始檔）。檔案是完整 Apps Script 原始碼，不要連同 Markdown 程式碼圍欄一起複製。**切勿部署 `archive/Google-App-Script.txt`**：那是已淘汰的舊版，呼叫了未定義的 `normaliseEffectiveDate`，canonical 保存會在伺服器端出錯；它只保留作歷史參考。
 2. 在目標 Google 試算表選擇「擴充功能」→「Apps Script」。從試算表內開啟專案，可避免把 Web App 綁到錯誤的工作簿。
 3. 在 Apps Script 編輯器先複製現有程式碼，存作離線備份；也可以先記下目前部署使用的版本號，方便回復程式版本。
-4. 開啟主要 `.gs` 檔，將內容更新為 `Google-App-Script.txt` 的完整程式碼，再按「儲存專案」。若專案有多個 `.gs` 檔，先確認沒有重複的 `doGet`、`doPost` 或同名函式，否則執行結果可能不確定。
+4. 開啟主要 `.gs` 檔，將內容更新為 `google_app_script.txt` 的完整程式碼，再按「儲存專案」。若專案有多個 `.gs` 檔，先確認沒有重複的 `doGet`、`doPost` 或同名函式，否則執行結果可能不確定。
 5. 確認編輯器沒有顯示語法錯誤。不要在正式工作簿手動執行 `doPost`，也不要用測試資料直接呼叫正式環境的寫入函式。
 
-程式會保留既有 Config 值，並在缺少時新增 `WORKBOOK_REVISION`、`SUPERSESSION_LINKS` 和 `MOVEMENT_SUPERSESSION_LINKS`。不要刪除或重建 Config 工作表來「重設」同步版本。
+程式會保留既有 Config 值，並在缺少時新增 `WORKBOOK_REVISION`、`SUPERSESSION_LINKS` 和 `MOVEMENT_SUPERSESSION_LINKS`。不要刪除或重建 Config 工作表來「重設」同步版本。Config 由伺服器管理：前端不會、亦不應寫入 Config 工作表，伺服器會拒絕這類 payload；canonical GET 亦不再回傳 Config 內容。
+
+部署新版本後，在 Apps Script 編輯器**手動執行一次 `setup()`**（先在測試工作簿做）：它會強制檢查 master sheets、套用全部格式（欄寬、隱藏技術欄、凍結、篩選、條件格式 — 這些自 Step 1a 起不在每次保存時重做），並安裝每 5 分鐘執行 `regenerateReadableSheetsIfDirty` 的時間觸發器。首次執行可能要求額外授權（觸發器管理），以部署者帳戶批准即可。日常保存只會把衍生頁標記為待更新（`READABLES_DIRTY`），由觸發器在 5 分鐘內重新產生；以 `mode=full` 讀取時若衍生頁待更新，會先即時重新產生才回傳，所以不會讀到舊衍生資料。
 
 ## 3. 更新原有 Web App 部署
 
@@ -54,7 +56,7 @@ Google 的 `/dev` 測試部署會執行最近儲存的程式碼，而且只供�
 4. 在「Google Sheets 自動同步」欄位貼上 `/exec` 網址，按「儲存連結」，再按「診斷連結」。成功訊息代表前端取得可解析的 JSON 回應；接著仍要用「立即同步」確認正式 canonical 資料與 revision。
 5. 如果診斷訊息的工作表行數顯示 `NaN`，以連線成功與下一步同步結果為準。現有診斷畫面會把 revision 和 supersession metadata 一併計入回應物件，行數提示未必是有效的工作表列數。
 
-GET 讀取時程式也會檢查或建立 master sheets 和 Config 預設列。因此第一次驗收應先使用備份或測試工作簿。
+第一次 GET/POST 時程式會檢查或建立 master sheets 和 Config 預設列，之後以 Script Properties 旗標（`SETUP_DONE_SCHEMA_2`）跳過重複檢查，GET 變為唯讀。因此第一次驗收應先使用備份或測試工作簿；如手動刪除了工作表，執行 `setup()` 重新檢查。
 
 ## 5. 驗證初次讀取與本機／雲端衝突
 
@@ -66,12 +68,12 @@ GET 讀取時程式也會檢查或建立 master sheets 和 Config 預設列。�
 
 ## 6. 在測試工作簿驗證正常保存
 
-不要以正式工作簿測試會清空或整批覆寫資料的行為。前端送出的 canonical payload 是 master sheets 快照；空陣列也代表清空相應工作表的資料列。
+不要以正式工作簿測試會清空或整批覆寫資料的行為。前端送出的 canonical payload 是 master sheets 快照。自 Step 1a 起有大量刪除保護：把非空工作表清空、或令資料列跌至現有 80% 以下且減少超過 10 列的保存，會被伺服器以 `MASS_DELETE_BLOCKED` 拒絕（不寫入任何資料）；確實要大量刪除時，payload 須明確附上 `allowMassDelete:true`。
 
 1. 在測試工作簿的前端測試環境先按「立即同步」，取得目前 revision。
 2. 透過正常管理員操作新增一筆清楚標記為測試的紀錄，或修改一項可安全還原的測試資料。保存前先確認沒有阻斷級驗證錯誤。
 3. 按「儲存至 Sheets」。預期成功回應包含新的 `revision`，其數字較保存前增加 `1`；`Config` 的 `WORKBOOK_REVISION` 應一致增加。
-4. 檢查 `Movements`、`Notices`、`Colleagues`、`Posts` 的欄位標題與資料列。Apps Script 會在保存後重新產生 `Current View`、`Future Movements`、`Notice Review`、`Department Summary` 和 `Exceptions` 等衍生頁。
+4. 檢查 `Movements`、`Notices`、`Colleagues`、`Posts` 的欄位標題與資料列。衍生頁（`Current View`、`Future Movements`、`Notice Review`、`Department Summary`、`Exceptions`）自 Step 1a 起延遲重新產生：保存回應會帶 `readablesDirty:true`，5 分鐘觸發器或下一次 `mode=full` 讀取時才更新；驗收時可等觸發器、在編輯器執行 `regenerateReadableSheetsIfDirty()`，或以 `mode=full` 讀取一次。
 5. 檢查 `Audit Log` 是否新增一次同步事件。由前端送出的事件會寫入 `Client Event ID` 欄；同一個事件 ID 不應重複新增。
 6. 再按一次「立即同步」，確認剛才的紀錄和 metadata 能從雲端讀回，且畫面狀態仍是已同步。
 
@@ -113,6 +115,8 @@ GET 讀取時程式也會檢查或建立 master sheets 和 Config 預設列。�
 - **`REVISION_CONFLICT`**：雲端已經前進到新 revision。明確按「儲存」會讀取最新 revision，並以本機完整快照重試一次；這會取代雲端快照，不會逐筆合併。背景自動同步不會自動重試。若要保留雲端資料，按「採用雲端版本」。
 - **`INVALID_BASE_REVISION`**：revision 必須是非負整數。重新按「立即同步」後再保存。
 - **`LOCK_TIMEOUT`**：等候其他寫入完成，重新讀取 revision 後再試。
+- **`MASS_DELETE_BLOCKED`**：保存會令某工作表資料列大量減少（清空非空表，或跌至 80% 以下且減少超過 10 列），伺服器未寫入任何資料。先確認本機資料是否完整（例如未同步就保存、匯入了不完整檔案）；確實要刪才以 `allowMassDelete:true` 重送。
+- **`operationId` 重送**：payload 可附穩定 `operationId`；同一 ID 重送（例如回應遺失後重試）會回傳已儲存的結果（`duplicate:true`、原 revision），不會重複寫入。已處理 ID 記錄在自動建立的 `ProcessedBatches` 工作表。
 - **Schema version mismatch**：確認 Apps Script 與前端都使用 Postgld 最新程式碼。此版要求 schema version `2`。
 - **HTTP 401／403、權限或登入頁**：確認部署存取設定為「所有人」，並確認 Web App 執行身分為部署者本人。企業 Workspace 可能由管理員限制公開部署。
 - **找不到試算表或回傳空資料**：從正確試算表的「擴充功能」→「Apps Script」開啟專案，檢查專案是否綁定正確工作簿，再以 `/exec` 測試。
