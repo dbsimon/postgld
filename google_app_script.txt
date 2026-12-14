@@ -28,7 +28,8 @@
 //  from the Step 1b frontend keep working: the server preserves v3 column
 //  values by entity ID and defaults Version=1 for new rows. Workbook
 //  revision is authoritative in Script Properties, mirrored to Config.
-//  POST action=applyOps is Step 2b; v2 saves append one coarse SyncOps
+//  POST action=applyOps (Step 2b) applies per-entity Version-checked
+//  field patches with partial apply; v2 saves append one coarse SyncOps
 //  entry (Kind='snapshot') so the changes feed can signal a resync.
 // ==========================================================================
 
@@ -52,7 +53,7 @@ var SERVER_SCHEMA_VERSION = 3;
 var READABLES_DIRTY_KEY = 'READABLES_DIRTY';
 var SHEET_HASH_PREFIX = 'SHEET_HASH_';
 
-var ALLOWED_ACTIONS = ['overwrite', 'syncWorkbook'];
+var ALLOWED_ACTIONS = ['overwrite', 'syncWorkbook', 'applyOps'];
 
 var REQUIRED_SCHEMA_VERSION = 2;
 
@@ -477,6 +478,7 @@ function mergeV3Tail_(name, sheet, rows) {
       tail.push(prev && prev[v2Width + c] !== undefined ? prev[v2Width + c] : '');
     }
     if (tail[0] === '' || tail[0] === null) tail[0] = 1;  // Version
+    tail[2] = '';  // row present in a v2 save = alive (clears tombstone)
     if (name === 'Colleagues') {
       var chunks = out.slice(7, 15).join('');
       var prevChunks = prev ? prev.slice(7, 15).join('') : '';
@@ -863,6 +865,7 @@ function readSheetData(name) {
   var result = [];
   for (var r = 1; r < data.length; r++) {
     var row = data[r];
+    if (idx['DeletedAt'] !== undefined && row[idx['DeletedAt']]) continue;
     result.push({
       // movements
       movId:       row[idx['Movement ID']],
@@ -1370,7 +1373,14 @@ function buildCanonicalResponse(ss, includeReadables) {
   var masterNames = ['Movements', 'Notices', 'Colleagues', 'Posts'];  // Config is server-owned, never sent
   for (var i = 0; i < masterNames.length; i++) {
     var sheet = ss.getSheetByName(masterNames[i]);
-    result[masterNames[i]] = sheet && sheet.getLastRow() > 0 ? sheet.getDataRange().getValues() : [];
+    var rawRows = sheet && sheet.getLastRow() > 0 ? sheet.getDataRange().getValues() : [];
+    if (rawRows.length > 1) {
+      var delIdx = rawRows[0].indexOf('DeletedAt');
+      if (delIdx >= 0) {
+        rawRows = [rawRows[0]].concat(rawRows.slice(1).filter(function(r) { return !r[delIdx]; }));
+      }
+    }
+    result[masterNames[i]] = rawRows;
   }
   result._schemaVersion = REQUIRED_SCHEMA_VERSION;
   result._migrationMode = getMigrationMode();
@@ -1807,6 +1817,7 @@ function buildSnapshotResponse_(ss) {
         var row = data[r].slice(0, headers.length);
         while (row.length < headers.length) row.push('');
         if (row[0] === '' || row[0] === null || row[0] === undefined) continue;
+        if (row[headers.indexOf('DeletedAt')]) continue;  // tombstone
         if (name === 'Colleagues') {
           var chunks = row.slice(7, 15).join('');
           if (chunks && !row[23]) row[23] = hashContent_(chunks);  // ImageHash
@@ -1887,6 +1898,391 @@ function buildChangesResponse_(sinceRaw) {
 }
 
 
+// ---- delta ops (Step 2b) ---------------------------------------------------
+// POST action=applyOps: per-entity Version-checked field patches with
+// partial apply. Non-conflicting ops apply; conflicting ops return with the
+// server row for per-item UI resolution. batchId idempotency via
+// ProcessedBatches (stored result replayed, never double-applied).
+
+var OP_ENTITY_CONFIG_ = {
+  movement: { sheet: 'Movements' },
+  notice:   { sheet: 'Notices' },
+  person:   { sheet: 'Colleagues' },
+  post:     { sheet: 'Posts' },
+  link:     { sheet: 'Links' }
+};
+
+function opFieldAllowlist_(entityType) {
+  var cfg = OP_ENTITY_CONFIG_[entityType];
+  var headers = SCHEMAS[cfg.sheet].headers;
+  var allow = {};
+  for (var i = 1; i < headers.length; i++) allow[headers[i]] = true;  // not the ID column
+  if (entityType === 'person') allow.imageData = true;  // pre-2c photo body, this person only
+  // Server-owned v3 fields are never client-writable.
+  ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId', 'ImageFileId',
+   'ImageThumbFileId', 'ImageHash', 'ImageVersion', 'CreatedAt', 'UpdatedAt',
+   'Created At', 'Updated At'].forEach(function(f) { delete allow[f]; });
+  return allow;
+}
+
+function validateApplyOpsStructure_(payload) {
+  if (!payload.batchId || typeof payload.batchId !== 'string' ||
+      !payload.batchId.trim() || payload.batchId.length > 200) {
+    return 'batchId must be a non-empty string (max 200 chars)';
+  }
+  if (!Array.isArray(payload.ops)) return 'ops must be an array';
+  if (payload.ops.length > 5000) return 'ops batch too large (max 5000)';
+  var seenOpIds = {};
+  for (var i = 0; i < payload.ops.length; i++) {
+    var op = payload.ops[i];
+    if (!op || typeof op !== 'object' || Array.isArray(op)) return 'ops[' + i + '] must be an object';
+    if (!op.opId || typeof op.opId !== 'string' || op.opId.length > 200) {
+      return 'ops[' + i + '].opId must be a non-empty string';
+    }
+    if (seenOpIds[op.opId]) return 'duplicate opId in batch: ' + op.opId;
+    seenOpIds[op.opId] = true;
+    if (!OP_ENTITY_CONFIG_[op.entityType]) return 'ops[' + i + '] unknown entityType: ' + op.entityType;
+    if (!op.entityId || typeof op.entityId !== 'string' || op.entityId.length > 300) {
+      return 'ops[' + i + '].entityId must be a non-empty string';
+    }
+    if (op.kind !== 'upsert' && op.kind !== 'delete') return 'ops[' + i + '].kind must be upsert or delete';
+    var bv = Number(op.baseVersion);
+    if (!isFinite(bv) || bv < 0 || Math.floor(bv) !== bv) {
+      return 'ops[' + i + '].baseVersion must be a non-negative integer';
+    }
+    var patch = op.patch === undefined ? {} : op.patch;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return 'ops[' + i + '].patch must be an object';
+    }
+    var allow = opFieldAllowlist_(op.entityType);
+    var fields = Object.keys(patch);
+    for (var f = 0; f < fields.length; f++) {
+      if (!allow[fields[f]]) {
+        return 'ops[' + i + '] field not allowed for ' + op.entityType + ': ' + fields[f];
+      }
+      var v = patch[fields[f]];
+      if (v !== null && typeof v === 'object') return 'ops[' + i + '].patch.' + fields[f] + ' must be a scalar';
+      if (typeof v === 'string' && v.length > 400000) return 'ops[' + i + '].patch.' + fields[f] + ' too large';
+    }
+    if (op.kind === 'upsert' && fields.length === 0) return 'ops[' + i + '] upsert patch is empty';
+  }
+  var auditEvents = payload.auditEvents === undefined ? [] : payload.auditEvents;
+  if (!Array.isArray(auditEvents)) return 'auditEvents must be an array';
+  for (var ae = 0; ae < auditEvents.length; ae++) {
+    var event = auditEvents[ae];
+    var eventId = event && (event.eventId !== undefined ? event.eventId : event.id);
+    eventId = eventId === undefined || eventId === null ? '' : String(eventId).trim();
+    if (!event || typeof event !== 'object' || !eventId) {
+      return 'Every auditEvents item must include a stable id or eventId.';
+    }
+  }
+  return '';
+}
+
+function findProcessedBatch_(batchId) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('ProcessedBatches');
+  if (!sheet || sheet.getLastRow() <= 1) return null;
+  var lastRow = sheet.getLastRow();
+  var startRow = Math.max(2, lastRow - 4999);
+  var data = sheet.getRange(startRow, 1, lastRow - startRow + 1, 8).getValues();
+  for (var i = data.length - 1; i >= 0; i--) {
+    if (String(data[i][0]) === batchId) {
+      var result = null;
+      try { result = data[i][7] ? JSON.parse(data[i][7]) : null; } catch (e) {}
+      return { revision: parseInt(data[i][1], 10) || 0, result: result };
+    }
+  }
+  return null;
+}
+
+function recordProcessedBatch_(batchId, result) {
+  var sheet = ensureSheet('ProcessedBatches', SCHEMAS.ProcessedBatches);
+  if (String(sheet.getRange(1, 8).getValues()[0][0] || '') !== 'Result Json') {
+    sheet.getRange(1, 8).setValue('Result Json');
+  }
+  var stored = JSON.parse(JSON.stringify(result));
+  // Never persist photo bodies in the stored result.
+  (stored.conflicts || []).forEach(function(c) {
+    if (c.serverEntity) {
+      for (var k = 7; k < 15; k++) {
+        var h = SCHEMAS.Colleagues.headers[k];
+        if (c.serverEntity[h]) c.serverEntity[h] = '';
+      }
+    }
+  });
+  sheet.getRange(sheet.getLastRow() + 1, 1, 1, 8).setValues([[
+    batchId, result.revision, JSON.stringify(result.acceptedEventIds || []),
+    new Date().toISOString(), 'applyOps',
+    (result.applied || []).length, (result.conflicts || []).length,
+    JSON.stringify(stored).substring(0, 45000)
+  ]]);
+}
+
+/** Rebuild Config supersession maps from the Links sheet (after link ops). */
+function syncConfigMapsFromLinks_() {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Links');
+  var noticeLinks = {}, movementLinks = {};
+  if (sheet && sheet.getLastRow() > 1) {
+    var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, SCHEMAS.Links.headers.length).getValues();
+    data.forEach(function(row) {
+      if (row[6]) return;  // tombstone
+      var kind = String(row[1]), fromId = String(row[2]), toId = String(row[3]);
+      if (kind === 'notice') {
+        noticeLinks[fromId] = noticeLinks[fromId] || {};
+        noticeLinks[fromId].supersededByNoticeId = toId;
+        noticeLinks[toId] = noticeLinks[toId] || {};
+        noticeLinks[toId].supersedesNoticeIds = noticeLinks[toId].supersedesNoticeIds || [];
+        if (noticeLinks[toId].supersedesNoticeIds.indexOf(fromId) === -1) {
+          noticeLinks[toId].supersedesNoticeIds.push(fromId);
+        }
+      } else if (kind === 'movement') {
+        movementLinks[fromId] = movementLinks[fromId] || {};
+        movementLinks[fromId].supersededByMovementId = toId;
+      }
+    });
+  }
+  setConfigValues({
+    'SUPERSESSION_LINKS': JSON.stringify(noticeLinks),
+    'MOVEMENT_SUPERSESSION_LINKS': JSON.stringify(movementLinks)
+  }, {});
+  _configCache = null; _configRowIndex = null;
+}
+
+function applyOpsUnderLock_(payload) {
+  var batchId = String(payload.batchId).trim();
+  var processed = findProcessedBatch_(batchId);
+  if (processed && processed.result) {
+    var replay = processed.result;
+    replay.duplicate = true;
+    return jsonResp(replay);
+  }
+  if (processed && !processed.result) {
+    return jsonResp({ success: true, duplicate: true, batchId: batchId,
+      schemaVersion: SERVER_SCHEMA_VERSION, revision: processed.revision,
+      applied: [], conflicts: [], acceptedEventIds: [] });
+  }
+
+  ensureAllMasterSheets();
+  ensureSchemaV3_();
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var actorId = payload.actorId ? String(payload.actorId).substring(0, 200) : '';
+  var actorLabel = payload.actorName ? String(payload.actorName).substring(0, 100) : actorId;
+  var nowIso = new Date().toISOString();
+  var currentRevision = getWorkbookRevision();
+
+  // Load affected sheets once: rows + ID index.
+  var tables = {};
+  function tableFor(entityType) {
+    var name = OP_ENTITY_CONFIG_[entityType].sheet;
+    if (tables[name]) return tables[name];
+    var sheet = ensureSheet(name, SCHEMAS[name]);
+    var headers = entityType === 'link' ? SCHEMAS.Links.headers : fullHeaders_(name);
+    var rows = [];
+    if (sheet.getLastRow() > 1) {
+      var width = Math.max(sheet.getLastColumn(), headers.length);
+      rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues()
+        .map(function(r) {
+          var row = r.slice(0, headers.length);
+          while (row.length < headers.length) row.push('');
+          return row;
+        });
+    }
+    var byId = {};
+    rows.forEach(function(row, i) {
+      if (row[0] !== '' && row[0] !== null && row[0] !== undefined) byId[String(row[0])] = i;
+      if (entityType === 'link') {
+        byId[String(row[1]) + '|' + String(row[2]) + '|' + String(row[3])] = i;
+      }
+    });
+    tables[name] = { sheet: sheet, headers: headers, rows: rows, byId: byId,
+                     dirtyRows: {}, appended: [] };
+    return tables[name];
+  }
+  payload.ops.forEach(function(op) { tableFor(op.entityType); });
+
+  // Mass-delete guard equivalent: deleting >20%+10 of a type in one batch.
+  if (payload.allowMassDelete !== true) {
+    var deleteCounts = {};
+    payload.ops.forEach(function(op) {
+      if (op.kind === 'delete') deleteCounts[op.entityType] = (deleteCounts[op.entityType] || 0) + 1;
+    });
+    for (var dt in deleteCounts) {
+      var table = tableFor(dt);
+      var alive = table.rows.filter(function(r) {
+        var delIdx = table.headers.indexOf('DeletedAt');
+        return r[0] !== '' && !(delIdx >= 0 && r[delIdx]);
+      }).length;
+      var del = deleteCounts[dt];
+      if (alive > 0 && del > 10 && del > alive * 0.2) {
+        return jsonResp({ success: false, code: 'MASS_DELETE_BLOCKED',
+          currentRevision: currentRevision, sheet: OP_ENTITY_CONFIG_[dt].sheet,
+          existingRows: alive, incomingRows: alive - del,
+          message: 'Batch would delete ' + del + ' of ' + alive + ' ' + dt +
+            ' entities. Resend with allowMassDelete:true only if intentional.' });
+      }
+    }
+  }
+
+  var applied = [], conflicts = [], syncOpRows = [];
+  var linksTouched = false;
+
+  payload.ops.forEach(function(op) {
+    var table = tableFor(op.entityType);
+    var headers = table.headers;
+    var idx = {};
+    headers.forEach(function(h, i) { idx[h] = i; });
+    var rowIndex = table.byId[op.entityId];
+    var row = rowIndex !== undefined ? table.rows[rowIndex] : null;
+    var serverVersion = row ? (parseInt(row[idx.Version], 10) || 0) : 0;
+    var serverDeleted = row ? !!row[idx.DeletedAt] : false;
+    var baseVersion = Number(op.baseVersion) || 0;
+
+    function conflict(reason) {
+      var serverEntity = null;
+      if (row) {
+        serverEntity = {};
+        headers.forEach(function(h, i) {
+          // Photo bodies never travel in conflict payloads.
+          if (/^Image Data \d+$/.test(h)) { serverEntity[h] = ''; return; }
+          serverEntity[h] = row[i];
+        });
+        serverEntity.version = serverVersion;
+        serverEntity.updatedBy = row[idx.UpdatedBy] || '';
+        serverEntity.deletedAt = row[idx.DeletedAt] || '';
+      }
+      conflicts.push({ opId: op.opId, entityType: op.entityType,
+        entityId: op.entityId, kind: op.kind, code: 'OP_CONFLICT',
+        reason: reason, serverVersion: serverVersion,
+        serverEntity: serverEntity });
+    }
+
+    if (!row && baseVersion !== 0) { conflict('unknown-entity'); return; }
+    if (row && baseVersion === 0 && op.kind === 'upsert' && !serverDeleted) {
+      conflict('already-exists'); return;
+    }
+    if (row && baseVersion !== serverVersion) { conflict('version-mismatch'); return; }
+    if (serverDeleted && op.kind === 'upsert' && baseVersion === serverVersion && baseVersion !== 0) {
+      // Edit based on the tombstone version itself: resurrect explicitly.
+    } else if (serverDeleted && op.kind === 'delete') {
+      // Already deleted at the version the client saw: idempotent success.
+      applied.push({ opId: op.opId, entityType: op.entityType,
+        entityId: op.entityId, newVersion: serverVersion });
+      return;
+    }
+
+    var patch = op.patch || {};
+    var isNew = !row;
+    if (isNew) {
+      row = headers.map(function() { return ''; });
+      row[0] = op.entityType === 'link' ? ('link-' + hashIdLocal(op.entityId)) : op.entityId;
+      if (idx['Created At'] !== undefined) row[idx['Created At']] = nowIso;
+      if (idx.CreatedAt !== undefined) row[idx.CreatedAt] = nowIso;
+      rowIndex = table.rows.length;
+      table.rows.push(row);
+      table.byId[op.entityId] = rowIndex;
+      table.byId[String(row[0])] = rowIndex;
+      table.appended.push(rowIndex);
+    }
+    if (op.kind === 'delete') {
+      row[idx.DeletedAt] = nowIso;
+    } else {
+      Object.keys(patch).forEach(function(field) {
+        if (field === 'imageData') return;
+        row[idx[field]] = patch[field] === null ? '' : patch[field];
+      });
+      row[idx.DeletedAt] = '';
+      if (op.entityType === 'person' && patch.imageData !== undefined) {
+        var body = String(patch.imageData || '');
+        for (var c = 0; c < 8; c++) {
+          row[7 + c] = body.slice(c * 45000, (c + 1) * 45000);
+        }
+        row[idx.ImageHash] = body ? hashContent_(body) : '';
+        row[idx.ImageVersion] = (parseInt(row[idx.ImageVersion], 10) || 0) + 1;
+      }
+      if (op.entityType === 'link') {
+        table.byId[String(row[1]) + '|' + String(row[2]) + '|' + String(row[3])] = rowIndex;
+      }
+    }
+    var newVersion = serverVersion + 1;
+    row[idx.Version] = newVersion;
+    row[idx.UpdatedBy] = actorLabel;
+    row[idx.LastOpId] = op.opId;
+    if (idx['Updated At'] !== undefined) row[idx['Updated At']] = nowIso;
+    if (idx.UpdatedAt !== undefined) row[idx.UpdatedAt] = nowIso;
+    table.dirtyRows[rowIndex] = true;
+    if (op.entityType === 'link') linksTouched = true;
+    applied.push({ opId: op.opId, entityType: op.entityType,
+      entityId: op.entityId, newVersion: newVersion });
+    var feedPatch = {};
+    Object.keys(patch).forEach(function(field) {
+      if (field === 'imageData') { feedPatch.imageChanged = true; return; }
+      feedPatch[field] = patch[field];
+    });
+    syncOpRows.push({
+      revisionAfter: null, opId: op.opId, batchId: batchId,
+      entityType: op.entityType, entityId: op.entityId, kind: op.kind,
+      baseVersion: baseVersion, newVersion: newVersion,
+      actorId: actorLabel, clientTs: op.clientTs || '', patch: feedPatch
+    });
+  });
+
+  var newRevision = currentRevision;
+  var acceptedEventIds = [];
+  if (applied.length) {
+    newRevision = currentRevision + 1;
+    // Write dirty rows only (one setValues per contiguous dirty row;
+    // appended rows are contiguous at the tail in practice).
+    Object.keys(tables).forEach(function(name) {
+      var table = tables[name];
+      Object.keys(table.dirtyRows).forEach(function(r) {
+        var rowIndex = Number(r);
+        table.sheet.getRange(rowIndex + 2, 1, 1, table.headers.length)
+          .setNumberFormat('@').setValues([table.rows[rowIndex]]);
+        if (name === 'Movements') {
+          table.sheet.getRange(rowIndex + 2, 7, 1, 1).setNumberFormat('dd.MM.yyyy');
+        }
+      });
+      // Invalidate the v2 unchanged-sheet hash: content changed under it.
+      deleteProp_(SHEET_HASH_PREFIX + name);
+    });
+    var syncSheet = ensureSheet('SyncOps', SCHEMAS.SyncOps);
+    syncSheet.getRange(syncSheet.getLastRow() + 1, 1, syncOpRows.length,
+      SCHEMAS.SyncOps.headers.length).setValues(syncOpRows.map(function(e) {
+        return [newRevision, e.opId, e.batchId, e.entityType, e.entityId,
+          e.kind, e.baseVersion, e.newVersion, e.actorId, e.clientTs,
+          nowIso, JSON.stringify(e.patch)];
+      }));
+    markReadablesDirty_();
+    setWorkbookRevision_(newRevision);
+    if (linksTouched) syncConfigMapsFromLinks_();
+  }
+
+  // Audit events (deduped, batched) — same contract as v2 saves.
+  var auditEvents = payload.auditEvents || [];
+  if (auditEvents.length) {
+    var auditSheet = ss.getSheetByName('Audit Log') || ensureSheet('Audit Log', SCHEMAS['Audit Log']);
+    var storedIds = getStoredAuditEventIds(auditSheet);
+    var seenIds = {}, auditRows = [];
+    auditEvents.forEach(function(event) {
+      var id = String(event.eventId !== undefined ? event.eventId : event.id).trim();
+      if (seenIds[id]) return;
+      seenIds[id] = true;
+      acceptedEventIds.push(id);
+      if (!storedIds[id]) { auditRows.push(clientAuditRow_(event, id)); storedIds[id] = true; }
+    });
+    appendAuditRows_(auditSheet, auditRows);
+  }
+
+  var result = {
+    success: true, schemaVersion: SERVER_SCHEMA_VERSION, batchId: batchId,
+    revision: newRevision, applied: applied, conflicts: conflicts,
+    acceptedEventIds: acceptedEventIds, readablesDirty: applied.length > 0
+  };
+  recordProcessedBatch_(batchId, result);
+  return jsonResp(result);
+}
+
+
 function doGet(e) {
   try {
     // ---- diagnostic ping (no auth, no spreadsheet required) ----
@@ -1895,7 +2291,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.0-step2a',
+        version: '3.1-step2b',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
@@ -1992,7 +2388,9 @@ function doPost(e) {
   if (!validatePassword(pwd)) return errorResp('密碼錯誤');
   var schemaErr = validateSchemaVersion(payload);
   if (schemaErr) return errorResp(schemaErr);
-  var structureErr = validatePayloadStructure_(payload);
+  var structureErr = (payload.action === 'applyOps')
+    ? validateApplyOpsStructure_(payload)
+    : validatePayloadStructure_(payload);
   if (structureErr) return errorResp(structureErr);
 
   var lock = LockService.getScriptLock();
@@ -2011,6 +2409,9 @@ function doPost(e) {
 }
 
 function doPostUnderLock(payload) {
+  if ((payload.action || '').toString() === 'applyOps') {
+    return applyOpsUnderLock_(payload);
+  }
   // Idempotent retry: a known operationId returns its stored result even
   // though its baseRevision is now stale (response-lost retries are safe).
   var operationId = payload.operationId ? String(payload.operationId).trim() : '';
