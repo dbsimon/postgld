@@ -176,3 +176,12 @@ Step 2b 同時改 GAS（`google_app_script.txt` v3.1-step2b，新增 `POST actio
 
 [1]: https://developers.google.com/apps-script/concepts/deployments "Create and manage deployments"
 [2]: https://developers.google.com/apps-script/guides/web "Web Apps"
+
+## Step 2c — Photo Drive migration
+
+- Paste new `google_app_script.txt`, run `setup()` once: it creates/ensures Drive folder `PostgldPhotos` (id in Script Properties). First run needs Drive scope authorisation — approve it; if denied, setup still completes and photo actions return `IMAGE_DRIVE_ERROR` until authorised.
+- Deploy new Web App version (same /exec URL). Ping should report `3.2-step2c`.
+- Migrate in batches: frontend Settings → 「遷移相片到 Drive」 (20 per batch, loops with progress), or run `migratePhotosToDrive(20)` in the Apps Script editor repeatedly until `remaining: 0`. Each person: Drive full+thumb written and read-back verified BEFORE legacy `Image Data 1..8` chunks are cleared; a failed person is left untouched and reported.
+- Thumb initially equals full copy for migrated photos; new uploads generate a ≤160px thumb in the browser. GAS cannot resize images server-side.
+- Rollback: pointing deployment back to pre-2c GAS keeps working for unmigrated people, but migrated photos exist only in Drive — old GAS/frontend cannot display them (chunks cleared). Do not roll back after migration unless you first restore chunks from backup. Keep the dated workbook backup until migration is verified.
+- Drive quota: photos count against the script owner's Drive storage.
