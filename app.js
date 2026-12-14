@@ -826,7 +826,7 @@ async function _uploadPersonPhoto(name, body, thumb) {
     }
     if (_isUnknownActionResult(result)) {
         _clearPendingPhotoBatch();
-        setGdriveStatus('⟳ GAS 未支援 imageUpload（舊版本）；相片保留在本機，儲存時以舊格式（chunks）上載。', 'text-amber-600');
+        setGdriveStatus('⟳ GAS 未支援 imageUpload（舊版本）；相片保留在本機，儲存時以 delta op 附 chunks 上載（舊 GAS 會明確拒絕，不會整表覆蓋）。', 'text-amber-600');
         addLog('imageUpload unsupported by GAS; legacy photo path for ' + name, 'info');
         return 'legacy';
     }
@@ -1838,9 +1838,12 @@ function _syncFingerprint(data) {
 
 function _hasLocalSyncChanges(precomputedLocalFp) {
     var baseline = localStorage.getItem('sys_sync_fingerprint');
-    if (!baseline || baseline.indexOf('v2:') !== 0) {
-        // No baseline, or a pre-Step-1b fingerprint that cannot be compared:
-        // assume local data may contain unsaved edits (safe direction).
+    if (!baseline || baseline.indexOf('v3:') !== 0) {
+        // No baseline, or a pre-Step-3 (v2:) fingerprint that included
+        // version tokens/derived fields and cannot be compared: assume
+        // local data may contain unsaved edits (safe direction). The
+        // content-equal check in autoSync still prevents a false banner
+        // when local content matches the cloud.
         return (records || []).length > 0 || Object.keys(personNotes || {}).length > 0 ||
             Object.keys(personImages || {}).length > 0 || Object.keys(personNicknames || {}).length > 0 ||
             Object.keys(roleNotes || {}).length > 0 || Object.keys(postOverrides || {}).length > 0 ||
@@ -1877,7 +1880,7 @@ function _diffSummaryText(diff) {
 function _renderSyncConflict(message, diff) {
     var panel = document.getElementById('syncConflictPanel');
     var detail = document.getElementById('syncConflictMessage');
-    var text = message || '本機與雲端資料不同。請選擇採用雲端版本，或以本機版本覆蓋雲端（覆蓋前會再確認；不會逐筆合併，雲端獨有紀錄可能被移除）。';
+    var text = message || '本機與雲端資料不同。請選擇採用雲端版本，或以本機版本還原雲端（管理員還原，需輸入 RESTORE 確認；不會逐筆合併，雲端獨有紀錄可能被移除）。';
     if (diff) text += ' ' + _diffSummaryText(diff);
     if (detail) detail.textContent = text;
     if (panel) panel.classList.remove('hidden');
@@ -1923,17 +1926,27 @@ function resolveSyncConflict(choice) {
         return;
     }
     if (choice === 'local') {
-        // Explicit destructive overwrite: only reachable from the conflict
-        // panel button, never from a plain Save press.
-        if (!window.confirm('確定以本機完整快照覆蓋雲端版本 #' + pending.revision + '？\n\n不會逐筆合併；雲端獨有紀錄及 metadata 可能被移除，無法還原。' +
+        // Admin restore (Step 3): only reachable from the conflict panel
+        // button, never from a plain Save press. Double confirmation:
+        // diff-count confirm, then type RESTORE.
+        if (!isAdmin()) {
+            showToast('還原雲端只限管理員模式。', 'warning', 6000);
+            return;
+        }
+        if (!window.confirm('確定以本機完整快照還原（覆蓋）雲端版本 #' + pending.revision + '？\n\n不會逐筆合併；雲端獨有紀錄及 metadata 可能被移除，無法還原。Drive 相片會按人物保留（空白相片欄不會刪除 Drive 相片）。' +
                 (pending.diff ? '\n\n' + _diffSummaryText(pending.diff) : ''))) {
+            return;
+        }
+        var typed = window.prompt('最後確認：請輸入 RESTORE 以執行管理員還原。');
+        if (typeof PostgldSync === 'undefined' || !PostgldSync.restoreConfirmationOk(typed)) {
+            showToast('已取消還原（未輸入 RESTORE）；雲端及本機資料均未被更改。', 'warning', 6000);
             return;
         }
         _setTabBaseRevision(pending.revision);
         _clearSyncConflict();
         _clearPendingOperation();
-        setGdriveStatus('按你的確認，正以本機完整快照覆蓋雲端。', 'text-amber-600');
-        doSaveToSheets(true, { forceSnapshot: true });
+        setGdriveStatus('按你的確認，正以本機完整快照還原雲端。', 'text-amber-600');
+        _restoreLocalSnapshotToCloud({});
     }
 }
 
@@ -1967,8 +1980,8 @@ function _buildCanonicalSyncSheets() {
         var person = PersonStore[id];
         var image = person.image || personImages[person.name] || '';
         // Drive-migrated photo with no unsaved local edit: chunks stay empty
-        // (identity travels in the preserved tail columns), so a snapshot
-        // fallback does not resurrect the chunk payload.
+        // (identity travels in the preserved tail columns), so an admin
+        // restore does not resurrect the chunk payload.
         var photoMeta = _personMeta(person.name);
         if (photoMeta && photoMeta.imageFileId && !_photoDirtyNames[person.name] &&
             (!image || _bodyMatchesMeta(person.name, image, photoMeta))) {
@@ -2014,7 +2027,7 @@ async function saveAllToSheets(manualSave) {
     if (_pendingSyncConflict) {
         // A plain Save press must never resolve a conflict by overwriting.
         _renderSyncConflict(null, _pendingSyncConflict.diff);
-        showToast('有未解決的同步衝突。請先在衝突提示中選擇「採用雲端版本」或「以本機版本覆蓋雲端」。', 'warning', 8000);
+        showToast('有未解決的同步衝突。請先在衝突提示中選擇「採用雲端版本」或「以本機版本還原雲端」。', 'warning', 8000);
         return;
     }
     revalidateAll();
@@ -2034,11 +2047,13 @@ async function saveAllToSheets(manualSave) {
     await doSaveToSheets(!!manualSave, {});
 }
 
-// ---- delta sync (Step 2b) ---------------------------------------------------
+// ---- delta sync (Step 2b; Step 3: delta is the ONLY normal save) -----------
 // Save = diff(base, local) -> ops -> POST action=applyOps (partial apply,
-// per-item conflicts). Falls back to the v2 snapshot save when there is no
-// usable base, the diff has unsupported parts, or the deployed GAS does not
-// know applyOps yet. The status line always says which path was used.
+// per-item conflicts). There is no v2 snapshot fallback anymore: no usable
+// base, an unsupported diff, or an old GAS that does not know applyOps all
+// stop with a clear error and write nothing. The whole-workbook snapshot
+// survives only as the explicit admin restore (_restoreLocalSnapshotToCloud,
+// action=restoreSnapshot + confirm RESTORE).
 var _pendingOpConflicts = [];
 var _lastSavePath = '';
 
@@ -2330,11 +2345,18 @@ async function resolveOpConflict(index, choice) {
     }
 }
 
-// Returns true when the delta path handled the save (success or conflict
-// panel shown), false to fall back to the v2 snapshot save.
+// Delta save. Returns true when handled (success, no-change, or conflict
+// panel shown); throws a clear error otherwise. Never falls back to a
+// whole-workbook overwrite (Step 3).
 async function _tryDeltaSave(url, manualSave, options) {
-    if (typeof PostgldSync === 'undefined' || !_baseSnapshot) return false;
-    if (_baseSnapshotRevision === null || Number(_baseSnapshotRevision) !== Number(_tabBaseRevision)) return false;
+    if (typeof PostgldSync === 'undefined' || !_baseSnapshot) {
+        throw new Error('尚未有同步基線，無法 delta 儲存，資料未被儲存。請先「立即同步」取得雲端版本；' +
+            '如要以本機資料覆蓋雲端，請用設定內的「管理員還原」。');
+    }
+    if (_baseSnapshotRevision === null || Number(_baseSnapshotRevision) !== Number(_tabBaseRevision)) {
+        throw new Error('本機基線版本與雲端版本不一致，無法 delta 儲存，資料未被儲存。請先「立即同步」；' +
+            '如要以本機資料覆蓋雲端，請用設定內的「管理員還原」。');
+    }
     if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
     var localSnap = _localSyncSnapshot();
     var built = PostgldSync.buildOps(_baseSnapshot, localSnap, {
@@ -2342,8 +2364,9 @@ async function _tryDeltaSave(url, manualSave, options) {
         idGen: function() { return _newOperationId(); }
     });
     if (built.unsupported.length) {
-        addLog('Delta save fallback (unsupported diff: ' + built.unsupported.join('; ') + ')', 'info');
-        return false;
+        addLog('Delta save blocked (unsupported diff: ' + built.unsupported.join('; ') + ')', 'info');
+        throw new Error('部分改動無法以 delta 儲存（' + built.unsupported.join('; ') +
+            '），資料未被儲存。請「立即同步」後重試；如屬災難復原，請用設定內的「管理員還原」。');
     }
     var auditEvents = _unsyncedAuditEvents();
     if (!built.ops.length && !auditEvents.length) {
@@ -2379,11 +2402,14 @@ async function _tryDeltaSave(url, manualSave, options) {
     var result = await resp.json().catch(function() { return {}; });
     if (result.success === false) {
         var msg = String(result.message || result.error || '');
-        if (/不支援的操作|unknown action/i.test(msg)) {
-            // Old GAS deployment without applyOps: v2 snapshot fallback.
+        var clearMsg = (typeof PostgldSync !== 'undefined')
+            ? PostgldSync.saveFailureMessage(result) : '';
+        if (clearMsg) {
+            // Old GAS without applyOps, or v2 retired: stop clearly.
+            // Never silently whole-workbook overwrite (Step 3).
             _clearPendingOperation();
-            addLog('Delta save fallback (GAS does not support applyOps yet)', 'info');
-            return false;
+            addLog('Delta save rejected: ' + (result.code || msg), 'info');
+            throw new Error(clearMsg);
         }
         if (result.code === 'MASS_DELETE_BLOCKED') {
             _clearPendingOperation();
@@ -2438,6 +2464,7 @@ async function _tryDeltaSave(url, manualSave, options) {
         .filter(function(op) { return conflictByOpId[op.opId]; })
         .map(function(op) { return { op: op, conflict: conflictByOpId[op.opId] }; });
     _rememberSyncBaseline(result.revision, newBase, newBase);
+    _refreshRemoteMetaFromSnapshot(newBase);
     _broadcastSaved(_tabBaseRevision);
     _renderOpConflicts();
     var appliedCount = (result.applied || []).length;
@@ -2456,6 +2483,8 @@ async function _tryDeltaSave(url, manualSave, options) {
     return true;
 }
 
+// Normal save (Step 3): delta applyOps only. No v2 snapshot fallback —
+// failures stop with a clear error and write nothing.
 async function doSaveToSheets(manualSave, options) {
     options = options || {};
     records = normaliseLocalRecordDates(records);
@@ -2469,111 +2498,196 @@ async function doSaveToSheets(manualSave, options) {
     if (btn) { btn.textContent = '⏳ 儲存中…'; btn.disabled = true; }
     await new Promise(function(resolve) { setTimeout(resolve, 0); });
     try {
-        if (!options.forceSnapshot) {
-            var deltaHandled = false;
-            try {
-                deltaHandled = await _tryDeltaSave(url, manualSave, options);
-            } catch (deltaErr) {
-                // Network/unknown delta failure: keep pending batchId for a
-                // deduped retry; do not silently fall back to a full
-                // overwrite that could mask a half-applied batch.
-                throw deltaErr;
-            }
-            if (deltaHandled) {
-                if (btn) { btn.textContent = _pendingOpConflicts.length ? '△ 部分衝突' : '✓ 已儲存'; btn.disabled = false; }
-                setTimeout(() => { if (btn) btn.textContent = '☁️ 儲存至 Sheets'; }, 3000);
-                return;
-            }
-            _lastSavePath = 'snapshot (v2 fallback)';
-            setGdriveStatus('⟳ 以完整快照儲存（v2 fallback）…', 'text-blue-500');
-        }
-        if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
-        const sheets = _buildCanonicalSyncSheets();
-        const unsyncedAudit = [];
-        if (typeof _auditLog !== 'undefined') {
-            for (var ai = 0; ai < _auditLog.length && unsyncedAudit.length < 200; ai++) {
-                var ae = _auditLog[ai];
-                if (ae && !ae._synced) unsyncedAudit.push({ id: ae.id, eventId: ae.id, timestamp: ae.timestamp, action: ae.action, entityType: ae.entityType, entityId: ae.entityId, entityName: ae.entityName, summary: ae.summary, details: { changeReason: ae.changeReason, fieldsChanged: ae.fieldsChanged, before: ae.before, after: ae.after }, performedBy: ae.performedBy, changeReason: ae.changeReason, recordId: ae.entityId });
-            }
-        }
-        const operationId = _pendingOperationId(_syncFingerprint());
-        const payloadObj = {
-            pwd: localStorage.getItem('sys_api_pwd') || '', schemaVersion: 2, action: 'syncWorkbook',
-            // Tab-bound base: never re-read shared localStorage here.
-            baseRevision: _tabBaseRevision,
-            operationId: operationId,
-            sheets: sheets, auditEvents: unsyncedAudit,
-            supersessionLinks: (typeof _supersessionLinks === 'object') ? _supersessionLinks : {},
-            movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object') ? _movementSupersessionLinks : {}
-        };
-        if (options.allowMassDelete) payloadObj.allowMassDelete = true;
-        const payload = JSON.stringify(payloadObj);
-        const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: payload, redirect: 'follow', signal: AbortSignal.timeout(120000) });
-        const result = await resp.json().catch(() => ({}));
-        if (result.success === false) {
-            if (result.code === 'REVISION_CONFLICT') {
-                // Stop. Never auto-retry as an overwrite: fetch the cloud
-                // snapshot and let the user choose in the conflict panel.
-                _clearPendingOperation();
-                var conflictRevision = result.currentRevision !== undefined && result.currentRevision !== null
-                    ? Number(result.currentRevision)
-                    : (result.revision !== undefined && result.revision !== null ? Number(result.revision) : _tabBaseRevision);
-                setSyncStatus('stale', undefined, result.message || result.error);
-                setGdriveStatus('雲端已有較新版本 #' + conflictRevision + '；本機資料未被覆蓋，正在載入供你比較。', 'text-amber-600');
-                await autoSyncFromGdrive(url);
-                if (!_pendingSyncConflict) {
-                    if (_hasLocalSyncChanges()) {
-                        _showSyncConflict(null, conflictRevision,
-                            '雲端版本已前進至 #' + conflictRevision + '（本分頁基於 #' + _tabBaseRevision + '）。本機資料完整保留。請先「立即同步」取得雲端資料比較，再選擇採用雲端或以本機版本覆蓋。');
-                    } else {
-                        setGdriveStatus('✓ 已同步至雲端版本 #' + _tabBaseRevision, 'text-emerald-600');
-                    }
-                }
-                if (btn) { btn.textContent = '☁️ 儲存至 Sheets'; btn.disabled = false; }
-                return;
-            }
-            if (result.code === 'MASS_DELETE_BLOCKED') {
-                _clearPendingOperation();
-                setSyncStatus('draft', undefined, result.message || result.error);
-                var sheetName = result.sheet || '工作表';
-                var existingRows = result.existingRows;
-                var incomingRows = result.incomingRows;
-                if (btn) { btn.textContent = '☁️ 儲存至 Sheets'; btn.disabled = false; }
-                if (window.confirm('儲存被攔截：' + sheetName + ' 將由 ' + existingRows + ' 行跌至 ' + incomingRows + ' 行。\n\n' +
-                        '這可能是誤刪或本機資料不完整。確定這次大量刪除是有意的，並繼續儲存嗎？')) {
-                    await doSaveToSheets(manualSave, { allowMassDelete: true });
-                } else {
-                    setGdriveStatus('已取消儲存；雲端及本機資料均未被更改。', 'text-amber-600');
-                    showToast('已取消大量刪除儲存；本機資料保留。', 'warning', 6000);
-                }
-                return;
-            }
-            throw new Error(result.message || result.error || '未知錯誤');
-        }
-        const accepted = result.acceptedEventIds || result.acceptedAuditEventIds || result.acceptedAuditIds || [];
-        if (typeof _auditLog !== 'undefined' && accepted.length) {
-            var acceptedSet = new Set(accepted.map(String));
-            _auditLog.forEach(function(ae) { if (ae && acceptedSet.has(String(ae.id))) ae._synced = true; });
-            if (typeof _persistAuditLog === 'function') _persistAuditLog();
-        }
-        _clearPendingOperation();
-        _lastRemoteMeta = null;
-        _photoDirtyNames = {};
-        _rememberSyncBaseline(result.revision);
-        _broadcastSaved(_tabBaseRevision);
-        if (btn) { btn.textContent = '✓ 已儲存'; btn.disabled = false; }
+        // Network/unknown delta failure: keep pending batchId for a deduped
+        // retry; never fall back to a full overwrite that could mask a
+        // half-applied batch.
+        await _tryDeltaSave(url, manualSave, options);
+        if (btn) { btn.textContent = _pendingOpConflicts.length ? '△ 部分衝突' : '✓ 已儲存'; btn.disabled = false; }
         setTimeout(() => { if (btn) btn.textContent = '☁️ 儲存至 Sheets'; }, 3000);
-        addLog(`已儲存 ${records.length} 筆記錄至 Google Sheets（版本 #${syncState.revision}）`, 'info');
-        setSyncStatus('synced', records.length);
-        setGdriveStatus('✓ 已同步至版本 #' + syncState.revision + '（完整快照 v2）' + (result.duplicate ? '（重送已確認，未重複寫入）' : ''), 'text-emerald-600');
     } catch(e) {
         // Keep the pending operationId: if the request reached the server but
         // the response was lost, a retry with the same ID is deduped by GAS.
         if (btn) { btn.textContent = '⚠ 失敗，重試'; btn.disabled = false; }
         setSyncStatus('failed', undefined, e.message);
-        showToast('儲存失敗：' + e.message, 'error', 6000);
+        setGdriveStatus('⚠ 儲存失敗：' + e.message, 'text-red-500');
+        showToast('儲存失敗：' + e.message, 'error', 8000);
     } finally {
         if (btn) btn.disabled = false;
+    }
+}
+
+// Refresh _lastRemoteMeta from a snapshot we know matches the cloud (after
+// delta save / restore), so local meta versions/Drive IDs are not stale.
+function _refreshRemoteMetaFromSnapshot(snapshot) {
+    if (!snapshot || typeof PostgldSync === 'undefined') return;
+    var snap = PostgldSync.normaliseSnapshot(snapshot);
+    var recordsById = {};
+    snap.records.forEach(function(r) { if (r.id) recordsById[r.id] = r; });
+    _lastRemoteMeta = {
+        recordsById: recordsById,
+        colleaguesMeta: snap.colleaguesMeta || {},
+        postsMeta: snap.postsMeta || {},
+        noticesMeta: snap.noticesMeta || {}
+    };
+}
+
+// Admin restore sender (Step 3): whole-workbook snapshot overwrite via
+// action=restoreSnapshot + confirm:"RESTORE". Callers must already have
+// done the destructive confirmations (diff counts + type RESTORE).
+// options: { allowMassDelete } — only after its own explicit confirm.
+async function _restoreLocalSnapshotToCloud(options) {
+    options = options || {};
+    if (!isAdmin()) { showToast('還原雲端只限管理員模式。', 'warning', 6000); return false; }
+    records = normaliseLocalRecordDates(records);
+    const url = _gasScriptUrl();
+    if (!url) { showToast('請先在「設定」面板設定 Apps Script 連結。', 'warning'); return false; }
+    setSyncStatus('loading');
+    const btn = document.getElementById('restoreSnapshotBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ 還原中…'; }
+    try {
+        if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
+        const sheets = _buildCanonicalSyncSheets();
+        const actor = _actorIdentity();
+        const operationId = _pendingOperationId('restore:' + _syncFingerprint());
+        const payloadObj = {
+            pwd: localStorage.getItem('sys_api_pwd') || '', schemaVersion: 3,
+            action: 'restoreSnapshot', confirm: 'RESTORE',
+            // Tab-bound base: never re-read shared localStorage here. The
+            // Settings entry point refreshes this from the cloud first.
+            baseRevision: _tabBaseRevision,
+            operationId: operationId,
+            actorId: actor.actorId, actorName: actor.actorName,
+            sheets: sheets, auditEvents: _unsyncedAuditEvents(),
+            supersessionLinks: (typeof _supersessionLinks === 'object') ? _supersessionLinks : {},
+            movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object') ? _movementSupersessionLinks : {}
+        };
+        if (options.allowMassDelete) payloadObj.allowMassDelete = true;
+        const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' },
+            body: JSON.stringify(payloadObj), redirect: 'follow',
+            signal: AbortSignal.timeout(120000) });
+        const result = await resp.json().catch(() => ({}));
+        if (result.success === false) {
+            var clearMsg = (typeof PostgldSync !== 'undefined')
+                ? PostgldSync.saveFailureMessage(result) : '';
+            if (clearMsg) { _clearPendingOperation(); throw new Error(clearMsg); }
+            if (result.code === 'REVISION_CONFLICT') {
+                // Cloud moved since the diff was shown: stop, reload for a
+                // fresh comparison. Never auto-retry as an overwrite.
+                _clearPendingOperation();
+                var conflictRevision = result.currentRevision !== undefined && result.currentRevision !== null
+                    ? Number(result.currentRevision) : _tabBaseRevision;
+                setSyncStatus('stale', undefined, result.message || result.error);
+                setGdriveStatus('雲端已有較新版本 #' + conflictRevision + '；還原未執行，正在載入供你比較。', 'text-amber-600');
+                await autoSyncFromGdrive(url);
+                if (!_pendingSyncConflict && _hasLocalSyncChanges()) {
+                    _showSyncConflict(null, conflictRevision,
+                        '雲端版本已前進至 #' + conflictRevision + '（本分頁基於 #' + _tabBaseRevision + '）。本機資料完整保留。請先「立即同步」取得雲端資料比較，再選擇採用雲端或以本機版本還原。');
+                }
+                return false;
+            }
+            if (result.code === 'MASS_DELETE_BLOCKED') {
+                _clearPendingOperation();
+                setSyncStatus('draft', undefined, result.message || result.error);
+                if (window.confirm('還原被攔截：' + (result.sheet || '工作表') + ' 將由 ' +
+                        result.existingRows + ' 行跌至 ' + result.incomingRows + ' 行。\n\n' +
+                        '這可能是誤刪或本機資料不完整。確定這次大量刪除是有意的，並繼續還原嗎？')) {
+                    return _restoreLocalSnapshotToCloud({ allowMassDelete: true });
+                }
+                setGdriveStatus('已取消還原；雲端及本機資料均未被更改。', 'text-amber-600');
+                showToast('已取消大量刪除還原；本機資料保留。', 'warning', 6000);
+                return false;
+            }
+            throw new Error(result.message || result.error || '未知錯誤');
+        }
+        _markAuditAccepted(result.acceptedEventIds || []);
+        _clearPendingOperation();
+        _clearSyncConflict();
+        _pendingOpConflicts = [];
+        _renderOpConflicts();
+        _photoDirtyNames = {};
+        _lastSavePath = 'restoreSnapshot';
+        var localSnap = _localSyncSnapshot();
+        _rememberSyncBaseline(result.revision, localSnap, localSnap);
+        _refreshRemoteMetaFromSnapshot(localSnap);
+        _broadcastSaved(_tabBaseRevision);
+        addLog('Admin restore: ' + records.length + ' records, revision #' + result.revision, 'info');
+        setSyncStatus('synced', records.length);
+        setGdriveStatus('✓ 已還原雲端至版本 #' + result.revision + '（管理員 restoreSnapshot）' +
+            (result.duplicate ? '（重送已確認，未重複寫入）' : ''), 'text-emerald-600');
+        showToast('管理員還原完成：雲端版本 #' + result.revision + '。其他裝置將於下次同步取得還原後資料。', 'success', 8000);
+        return true;
+    } catch(e) {
+        setSyncStatus('failed', undefined, e.message);
+        setGdriveStatus('⚠ 還原失敗：' + e.message, 'text-red-500');
+        showToast('還原失敗：' + e.message, 'error', 8000);
+        return false;
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '以本機快照還原雲端（管理員）'; }
+    }
+}
+
+// Settings entry point (admin only): fetch the cloud, show diff counts vs
+// local, require type-RESTORE (plus a separate mass-delete confirm when a
+// sheet would trip the guard), then restore. Disaster recovery / seeding
+// only — normal save is delta.
+async function restoreSnapshotFromLocal() {
+    if (!isAdmin()) { showToast('還原雲端只限管理員模式。', 'warning', 6000); return; }
+    var url = _gasScriptUrl();
+    if (!url) { showToast('請先設定 Apps Script 連結。', 'warning'); return; }
+    if (typeof PostgldSync === 'undefined') { showToast('同步模組未載入。', 'error'); return; }
+    var status = document.getElementById('restoreSnapshotStatus');
+    function setStatus(text) {
+        if (status) { status.textContent = text; status.classList.remove('hidden'); }
+    }
+    setStatus('⟳ 正在讀取雲端資料以計算差異…');
+    try {
+        var fetchUrl = new URL(url);
+        fetchUrl.searchParams.set('mode', 'snapshot');
+        var json = await fetchAppsScript(fetchUrl.toString(), { allowErrorJson: true });
+        if (!json || json.success === false || !Array.isArray(json.Movements)) {
+            throw new Error((json && (json.message || json.error)) ||
+                '無法讀取雲端快照（Apps Script 版本太舊？請先部署 Step 3 GAS）。');
+        }
+        var data = readRemoteData(json, url);
+        var plan = PostgldSync.planRestore(
+            _localSyncSnapshot(), _remoteSyncSnapshot(data), _baseSnapshot);
+        var countsText = plan.drops.map(function(d) {
+            return d.sheet + '：本機 ' + d.local + ' / 雲端 ' + d.cloud +
+                (d.blocked ? '（大量刪除）' : '');
+        }).join('\n');
+        if (!window.confirm('管理員還原：以本機完整快照覆蓋雲端版本 #' + data.revision + '？\n\n' +
+                _diffSummaryText(plan.diff) + '\n\n' + countsText + '\n\n' +
+                '不會逐筆合併；雲端獨有紀錄可能被移除，無法還原。' +
+                'Drive 相片按人物保留：空白相片欄不會刪除 Drive 相片，' +
+                '與已遷移相片相同的舊 chunks 不會被復活。')) {
+            setStatus('已取消還原；雲端及本機資料均未被更改。');
+            return;
+        }
+        var typed = window.prompt('最後確認：請輸入 RESTORE 以執行管理員還原。');
+        if (!PostgldSync.restoreConfirmationOk(typed)) {
+            setStatus('已取消還原（未輸入 RESTORE）；雲端及本機資料均未被更改。');
+            showToast('已取消還原（未輸入 RESTORE）。', 'warning', 6000);
+            return;
+        }
+        var allowMassDelete = false;
+        if (plan.requiresMassDelete) {
+            var blockedText = plan.drops.filter(function(d) { return d.blocked; })
+                .map(function(d) { return d.sheet + ' ' + d.cloud + ' → ' + d.local + ' 行'; })
+                .join('；');
+            if (!window.confirm('大量刪除警告：' + blockedText + '。\n\n確定這是刻意的還原，並容許大量刪除嗎？')) {
+                setStatus('已取消還原（未確認大量刪除）；雲端及本機資料均未被更改。');
+                return;
+            }
+            allowMassDelete = true;
+        }
+        _setTabBaseRevision(data.revision);
+        setStatus('⟳ 正在還原雲端…');
+        var ok = await _restoreLocalSnapshotToCloud({ allowMassDelete: allowMassDelete });
+        setStatus(ok ? '✓ 還原完成，雲端版本 #' + _tabBaseRevision + '。'
+                     : '⚠ 還原未完成，請看上方狀態訊息。');
+    } catch(e) {
+        setStatus('⚠ 還原中止：' + e.message);
+        showToast('還原中止：' + e.message, 'error', 8000);
     }
 }
 
@@ -2811,6 +2925,19 @@ async function autoSyncFromGdrive(rawLink) {
         var localFp = _syncFingerprint();
         var localDirty = _hasLocalSyncChanges(localFp);
         var sameSnapshot = _syncFingerprint(data) === localFp;
+        // Same revision as this tab's base snapshot: the cloud has not
+        // moved, so any content difference is unsaved local edits, not a
+        // conflict. Keep local data; delta save will upload it.
+        if (localDirty && !sameSnapshot && _tabRevisionKnown && _baseSnapshot &&
+            Number(data.revision) === Number(_tabBaseRevision) &&
+            Number(_baseSnapshotRevision) === Number(_tabBaseRevision)) {
+            clearTimeout(timeoutId);
+            _remoteSyncInProgress = false;
+            if (!_startupSyncComplete) _startupSyncComplete = true;
+            setSyncStatus('draft');
+            setGdriveStatus('雲端版本 #' + data.revision + ' 未有改變；本機有未上載改動，保留不覆蓋。按「儲存」以 delta 上載。', 'text-amber-600');
+            return;
+        }
         if (localDirty && !sameSnapshot && _isPhotoMetaOnlyDiff(data)) {
             // Only Drive photo identity/marker format changed (migration):
             // adopt cloud meta, keep matching local bodies, re-baseline.
@@ -2819,8 +2946,8 @@ async function autoSyncFromGdrive(rawLink) {
         }
         if (localDirty && !sameSnapshot) {
             _showSyncConflict(data, data.revision,
-                '本機有未上載或不同的資料；雲端版本 #' + data.revision + '（' + data.records.length + ' 筆），本機 ' + records.length + ' 筆（本分頁基於版本 #' + _tabBaseRevision + '）。請選擇採用雲端版本，或以本機版本覆蓋雲端（覆蓋前會再確認；不會逐筆合併）。');
-            setGdriveStatus('⚠ 發現本機／雲端差異；請在衝突提示中選擇採用雲端或以本機版本覆蓋。', 'text-amber-600');
+                '本機有未上載或不同的資料；雲端版本 #' + data.revision + '（' + data.records.length + ' 筆），本機 ' + records.length + ' 筆（本分頁基於版本 #' + _tabBaseRevision + '）。請選擇採用雲端版本，或以本機版本還原雲端（管理員還原，需輸入 RESTORE；不會逐筆合併）。');
+            setGdriveStatus('⚠ 發現本機／雲端差異；請在衝突提示中選擇採用雲端或以本機版本還原。', 'text-amber-600');
             _remoteSyncInProgress = false;
             if (!_startupSyncComplete) _startupSyncComplete = true;
             return;
