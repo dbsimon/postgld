@@ -227,6 +227,12 @@
                         <button onclick="clearAllRecords()" class="admin-only text-sm text-red-500 hover:bg-red-50 px-3 py-2 rounded-lg font-bold transition-all">清空全部</button>
                     </div>
                 </div>
+                <div id="opConflictPanel" class="sync-conflict-panel hidden mx-4 md:mx-6 mb-5" role="alert" aria-live="assertive">
+                    <div class="sync-conflict-mark">!</div>
+                    <div class="sync-conflict-content"><strong>逐項同步衝突</strong>
+                    <p>以下改動與雲端版本衝突；其餘改動已成功上載。請逐項選擇採用雲端或保留本機。</p>
+                    <div id="opConflictList"></div></div>
+                </div>
                 <!-- Desktop table -->
                 <div class="hidden md:block overflow-x-auto">
                     <table class="w-full text-left border-collapse">
