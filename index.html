@@ -284,10 +284,10 @@
                 </div>
                 <div id="syncConflictPanel" class="sync-conflict-panel hidden mx-4 md:mx-6 mb-5" role="alert" aria-live="assertive">
                     <div class="sync-conflict-mark">!</div>
-                    <div class="sync-conflict-content"><strong>同步衝突：本機與雲端資料不同</strong><p id="syncConflictMessage">直接按「儲存」會以本機完整快照取代雲端，不會逐筆合併；雲端獨有紀錄可能被移除。如要保留雲端版本，請先採用雲端。</p></div>
+                    <div class="sync-conflict-content"><strong>同步衝突：本機與雲端資料不同</strong><p id="syncConflictMessage">本機與雲端資料不同。請選擇採用雲端版本，或以本機版本覆蓋雲端（覆蓋前會再確認；不會逐筆合併，雲端獨有紀錄可能被移除）。</p></div>
                     <div class="sync-conflict-actions">
                         <button type="button" onclick="resolveSyncConflict('cloud')" class="conflict-cloud-btn">採用雲端版本</button>
-                        <button type="button" onclick="resolveSyncConflict('local')" class="conflict-local-btn">以本機版本立即儲存</button>
+                        <button type="button" onclick="resolveSyncConflict('local')" class="conflict-local-btn">以本機版本覆蓋雲端</button>
                     </div>
                 </div>
                 <!-- Desktop table -->
@@ -324,7 +324,7 @@
                                 <p id="currentFocusType" class="text-xs text-blue-700 mt-1 uppercase font-bold">請從數據庫點擊對象</p>
                                 <div id="personImagePanel" class="hidden mt-3 flex justify-center">
                                     <div class="rounded-xl border-2 border-dashed border-blue-200 bg-white/80 overflow-hidden" style="width:120px;height:150px;flex-shrink:0;">
-                                        <img id="personImagePreview" class="w-full h-full object-cover object-top" alt="人物相片預覽">
+                                        <img loading="lazy" decoding="async" id="personImagePreview" class="w-full h-full object-cover object-top" alt="人物相片預覽">
                                     </div>
                                 </div>
                                 <div class="mt-3 flex flex-wrap gap-2">
@@ -569,7 +569,7 @@
         </div>
     </div>
 
-    <script src="login-bootstrap.js"></script>
+    <script src="login-bootstrap.js?v=1b-20261214"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
