@@ -1,5 +1,7 @@
 (function() {
+    var ASSET_VERSION = '1b-20261214';
     var appScripts = [
+        'sync-utils.js',
         'remark-parser.js',
         'data-model.js',
         'validation-engine.js',
@@ -11,12 +13,13 @@
     var moduleLoadPromise = null;
     var bootstrapUnlock;
 
-    function loadScript(src) {
+    function loadScript(src, ordered) {
         if (scriptPromises[src]) return scriptPromises[src];
         scriptPromises[src] = new Promise(function(resolve, reject) {
             var script = document.createElement('script');
-            script.src = src;
-            script.async = true;
+            script.src = /^https?:\/\//.test(src) ? src : src + '?v=' + ASSET_VERSION;
+            // async=false: downloads in parallel, executes in insertion order.
+            script.async = !ordered;
             script.onload = resolve;
             script.onerror = function() {
                 delete scriptPromises[src];
@@ -83,9 +86,9 @@
                 });
                 var timeoutId;
                 try {
-                    for (var i = 0; i < appScripts.length; i++) {
-                        await loadScript(appScripts[i]);
-                    }
+                    await Promise.all(appScripts.map(function(src) {
+                        return loadScript(src, true);
+                    }));
                     await Promise.race([
                         appReadyPromise,
                         new Promise(function(_, reject) {
