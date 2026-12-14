@@ -1362,15 +1362,62 @@ function revalidateAll(force) {
     return _validationCache;
 }
 
+var _bgValidationScheduled = false;
 function runBackgroundValidation() {
+    if (_bgValidationScheduled) return;
+    _bgValidationScheduled = true;
     _scheduleIdle(function() {
+        _bgValidationScheduled = false;
         revalidateAll();
         _markViewDirty('database');
         _markViewDirty('current');
         _markViewDirty('history');
         if (_currentTab === 'database') _scheduleRender('db', renderDatabaseTable);
-        if (_currentTab === 'history' && historyTarget && historyTarget.value) renderHistoryView();
+        else if (_currentTab === 'current') _scheduleRender('cur', renderCurrentTable);
+        else if (_currentTab === 'history' && historyTarget && historyTarget.value) renderHistoryView();
     });
+}
+
+// Coalesced post-edit heavy work: canonical rebuild + revalidation run once
+// at idle, latest-wins, however many edits happened meanwhile. The edit
+// handler itself only updates state, persists records (small) and renders
+// the visible tab; validation badges refresh when this completes.
+var _canonicalSyncScheduled = false;
+var _canonicalSyncSkipMeta = true;
+function _scheduleCanonicalSync(skipMetadataPersist) {
+    // If any queued caller needs metadata persisted, persist it.
+    _canonicalSyncSkipMeta = _canonicalSyncScheduled
+        ? (_canonicalSyncSkipMeta && !!skipMetadataPersist)
+        : !!skipMetadataPersist;
+    if (_canonicalSyncScheduled) return;
+    _canonicalSyncScheduled = true;
+    _scheduleIdle(function() {
+        _canonicalSyncScheduled = false;
+        var skip = _canonicalSyncSkipMeta;
+        _canonicalSyncSkipMeta = true;
+        if (typeof syncCanonicalStores === 'function') {
+            syncCanonicalStores(records, skip ? { skipMetadataPersist: true } : undefined);
+        }
+        if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
+        _markViewDirty('database');
+        _markViewDirty('current');
+        _markViewDirty('history');
+        if (_currentTab === 'current') _scheduleRender('cur', renderCurrentTable);
+        // Validation in its own idle slice so rebuild + validate + render
+        // never form one long main-thread block.
+        runBackgroundValidation();
+    });
+}
+
+// Render only the visible tab; hidden tabs re-render on switch (dirty flags
+// already set by _markAllDirty). Rendering database+current+history after
+// every small edit was a major freeze contributor.
+function _renderVisibleTab() {
+    if (_currentTab === 'database') _scheduleRender('db', renderDatabaseTable);
+    else if (_currentTab === 'current') _scheduleRender('cur', renderCurrentTable);
+    else if (_currentTab === 'history' && historyTarget && historyTarget.value) {
+        _scheduleRender('hist', renderHistoryView);
+    }
 }
 
 function getValidationForRecord(rec) {
@@ -1383,13 +1430,23 @@ function getValidationForRecord(rec) {
 }
 
 function getValidationForRecordByIndex(idx) {
-    _ensureFreshValidation();
+    // Render path (database/history rows): never revalidate synchronously
+    // here — the first row used to trigger a full 1083-record validation
+    // inside render, freezing the page after every edit. Serve the keyed
+    // lookup (movementId/stable-key guarded, so a stale result can never
+    // attach to the wrong record; an edited record simply shows no issues
+    // until background validation lands and re-renders the visible tab).
+    if (!_validationCache || _validatedDataVersion !== _dataVersion) {
+        runBackgroundValidation();
+    }
     if (!_validationCache || idx < 0 || idx >= records.length) {
         return { severity: 'ok', issues: [], overridden: false };
     }
-    // Resolve through the record object itself, never the raw index into
-    // a possibly stale results array.
-    return getValidationForRecord(records[idx]);
+    var rec = records[idx];
+    if (typeof lookupValidation === 'function' && _validationLookup) {
+        return lookupValidation(_validationLookup, rec);
+    }
+    return { severity: 'ok', issues: [], overridden: false };
 }
 
 function renderValidationBadge(severity, overridden) {
@@ -2187,10 +2244,38 @@ function _escapeHtmlText(v) {
         .replace(/"/g, '&quot;');
 }
 
+// Belt-and-braces: a conflict where local == cloud on every field is not a
+// conflict (derived defaults vs identical server values). Never show it;
+// ingestion also folds the server version into base so it cannot recur.
+function _isIdenticalOpConflict(entry) {
+    var op = entry && entry.op, conflict = entry && entry.conflict;
+    var server = conflict && conflict.serverEntity;
+    if (!op || !server || server.deletedAt || op.kind !== 'upsert') return false;
+    var fields = {};
+    Object.keys(op.localValues || {}).forEach(function(f) { fields[f] = 1; });
+    Object.keys(op.patch || {}).forEach(function(f) {
+        if (f !== 'imageThumbData') fields[f] = 1;
+    });
+    var names = Object.keys(fields);
+    if (!names.length) return false;
+    return names.every(function(f) {
+        var localVal = (op.localValues || {})[f];
+        if (localVal === undefined) localVal = (op.patch || {})[f];
+        var cloudVal = f === 'imageData'
+            ? (server.ImageHash ? '(photo)' : '')
+            : server[f];
+        return String(localVal === null || localVal === undefined ? '' : localVal) ===
+               String(cloudVal === null || cloudVal === undefined ? '' : cloudVal);
+    });
+}
+
 function _renderOpConflicts() {
     var panel = document.getElementById('opConflictPanel');
     var list = document.getElementById('opConflictList');
     if (!panel || !list) return;
+    _pendingOpConflicts = _pendingOpConflicts.filter(function(entry) {
+        return !_isIdenticalOpConflict(entry);
+    });
     if (!_pendingOpConflicts.length) { panel.classList.add('hidden'); list.innerHTML = ''; return; }
     panel.classList.remove('hidden');
     list.innerHTML = _pendingOpConflicts.map(function(entry, i) {
@@ -2462,7 +2547,19 @@ async function _tryDeltaSave(url, manualSave, options) {
     });
     _pendingOpConflicts = built.ops
         .filter(function(op) { return conflictByOpId[op.opId]; })
-        .map(function(op) { return { op: op, conflict: conflictByOpId[op.opId] }; });
+        .map(function(op) { return { op: op, conflict: conflictByOpId[op.opId] }; })
+        .filter(function(entry) {
+            var identical = _isIdenticalOpConflict(entry);
+            if (identical) {
+                // Local already equals cloud: adopt the server version
+                // into base so the same op is not rebuilt (and
+                // re-conflicted) on the next save against an older GAS
+                // without the no-op rule.
+                _setEntityVersionInSnapshot(newBase, entry.op,
+                    entry.conflict.serverVersion);
+            }
+            return !identical;
+        });
     _rememberSyncBaseline(result.revision, newBase, newBase);
     _refreshRemoteMetaFromSnapshot(newBase);
     _broadcastSaved(_tabBaseRevision);
@@ -3167,8 +3264,7 @@ function togglePostDeletion() {
     localStorage.setItem('sys_post_overrides', JSON.stringify(postOverrides));
     _markAllDirty();
     updateSelectionRemarkPanel();
-    if (document.getElementById('currentTableBody')) renderCurrentTable();
-    if (document.getElementById('historyTableContainer')) renderHistoryView();
+    _renderVisibleTab();
 
     _scheduleIdle(function() {
         var gdriveUrl = document.getElementById('gdriveLink') ? document.getElementById('gdriveLink').value.trim() : '';
@@ -3197,9 +3293,7 @@ function saveSelectionRemark() {
         addLog('已保存人物資料：' + historyTarget.value, 'info');
 
         _markAllDirty();
-        renderDatabaseTable();
-        if (document.getElementById('currentTableBody')) renderCurrentTable();
-        renderHistoryView();
+        _renderVisibleTab();
         return;
     }
 
@@ -3292,7 +3386,6 @@ function addManualRecord() {
 
         saveAndSync();
         updateUndoButton();
-        renderDatabaseTable();
     clearManualForm();
     updateUndoButton();
     addLog('已人手新增/更新紀錄：' + rec.name, 'info');
@@ -3831,7 +3924,27 @@ function _initBreakpointListener() {
     } catch (e) {}
 }
 
+// Insert prebuilt row/card HTML in chunks across frames: one innerHTML
+// with ~300 rows (plus Tailwind CDN's MutationObserver rescanning the
+// churn) blocked the main thread after every edit. All rows still render
+// (search/print semantics unchanged), just spread over a few frames.
+var _curRenderToken = 0;
+function _insertHtmlChunked(el, parts, token) {
+    var CHUNK = 100;
+    el.innerHTML = parts.slice(0, CHUNK).join('');
+    if (parts.length <= CHUNK) return;
+    var cursor = CHUNK;
+    function next() {
+        if (token !== _curRenderToken) return;
+        el.insertAdjacentHTML('beforeend', parts.slice(cursor, cursor + CHUNK).join(''));
+        cursor += CHUNK;
+        if (cursor < parts.length) requestAnimationFrame(next);
+    }
+    requestAnimationFrame(next);
+}
+
 function renderCurrentTable() {
+    var curToken = ++_curRenderToken;
     var search = (document.getElementById('currentSearch')?.value || '').toLowerCase();
     var clearBtn = document.getElementById('currentSearchClearBtn');
     if (clearBtn) { search ? clearBtn.classList.remove('hidden') : clearBtn.classList.add('hidden'); }
@@ -3922,7 +4035,7 @@ function renderCurrentTable() {
             '</td></tr>'
         );
     }
-    tbody.innerHTML = tableParts.join('');
+    _insertHtmlChunked(tbody, tableParts, curToken);
     }
 
     var currentCardBody = document.getElementById('currentCardBody');
@@ -3971,7 +4084,7 @@ function renderCurrentTable() {
                 '</div></div>'
             );
         }
-        currentCardBody.innerHTML = cardParts.join('');
+        _insertHtmlChunked(currentCardBody, cardParts, curToken);
     } else if (currentCardBody) {
         currentCardBody.innerHTML = '';
     }
@@ -4583,8 +4696,7 @@ function deleteRecord(name, pn) {
         _invalidateAllCaches();
         saveAndSync();
         if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
-        _scheduleRender('db', renderDatabaseTable);
-        if (historyTarget && historyTarget.value) renderHistoryView();
+        _renderVisibleTab();
         updateUndoButton();
         addLog('已刪除 ' + name + ' 的紀錄', 'info');
     }
@@ -4665,14 +4777,7 @@ function saveAndSync(skipMetadataPersist) {
     _markAllDirty();
     _invalidateAllCaches();
 
-    _scheduleIdle(function() {
-        if (typeof syncCanonicalStores === 'function') {
-            syncCanonicalStores(records, skipMetadataPersist ? { skipMetadataPersist: true } : undefined);
-        }
-        _scheduleIdle(function() {
-            if (typeof revalidateAll === 'function') revalidateAll();
-        });
-    });
+    _scheduleCanonicalSync(skipMetadataPersist);
 }
 
 function _saveLocalOnly() {
@@ -4783,14 +4888,9 @@ function linkSupersession() {
     _invalidateAllCaches();
     if (typeof invalidateOccupancyCache === 'function') invalidateOccupancyCache();
 
-    _scheduleIdle(function() {
-        if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
-        if (typeof revalidateAll === 'function') revalidateAll();
-    });
+    _scheduleCanonicalSync(false);
 
-    if (document.getElementById('dbTableBody')) _scheduleRender('db', renderDatabaseTable);
-    if (document.getElementById('currentTableBody')) _scheduleRender('cur', renderCurrentTable);
-    if (historyTarget && historyTarget.value) renderHistoryView();
+    _renderVisibleTab();
     _renderSupersessionChain();
 }
 
@@ -4829,14 +4929,9 @@ function unlinkSupersession(pnRaw) {
     _invalidateAllCaches();
     if (typeof invalidateOccupancyCache === 'function') invalidateOccupancyCache();
 
-    _scheduleIdle(function() {
-        if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
-        if (typeof revalidateAll === 'function') revalidateAll();
-    });
+    _scheduleCanonicalSync(false);
 
-    if (document.getElementById('dbTableBody')) _scheduleRender('db', renderDatabaseTable);
-    if (document.getElementById('currentTableBody')) _scheduleRender('cur', renderCurrentTable);
-    if (historyTarget && historyTarget.value) renderHistoryView();
+    _renderVisibleTab();
     _renderSupersessionChain();
 }
 
@@ -5067,14 +5162,9 @@ function linkMovementSupersessionUI() {
     _markAllDirty();
     _invalidateAllCaches();
     if (typeof invalidateOccupancyCache === 'function') invalidateOccupancyCache();
-    _scheduleIdle(function() {
-        if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
-        if (typeof revalidateAll === 'function') revalidateAll();
-    });
+    _scheduleCanonicalSync(false);
     _renderSupersessionChain();
-    if (document.getElementById('dbTableBody')) _scheduleRender('db', renderDatabaseTable);
-    if (document.getElementById('currentTableBody')) _scheduleRender('cur', renderCurrentTable);
-    if (historyTarget && historyTarget.value) renderHistoryView();
+    _renderVisibleTab();
 }
 
 function unlinkMovementSupersessionUI(movementId) {
@@ -5096,12 +5186,8 @@ function unlinkMovementSupersessionUI(movementId) {
     _markAllDirty();
     _invalidateAllCaches();
     if (typeof invalidateOccupancyCache === 'function') invalidateOccupancyCache();
-    _scheduleIdle(function() {
-        if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
-        if (typeof revalidateAll === 'function') revalidateAll();
-        if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
-    });
-    if (document.getElementById('currentTableBody')) _scheduleRender('cur', renderCurrentTable);
+    _scheduleCanonicalSync(false);
+    _renderVisibleTab();
     _renderSupersessionChain();
 }
 
