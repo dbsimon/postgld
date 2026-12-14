@@ -1,5 +1,5 @@
 // ==========================================================================
-//  Posting Manager — sync snapshot / fingerprint / diff utilities (Step 1b)
+//  Posting Manager — sync snapshot / fingerprint / diff utilities (Steps 1b-3)
 //  Pure logic, no DOM/localStorage: loadable in browser (window.PostgldSync)
 //  and in Node tests (module.exports).
 // ==========================================================================
@@ -168,8 +168,67 @@
     };
   }
 
+  // Content-only view for fingerprint/conflict detection (Step 3 fix for
+  // the false-conflict banner: same revision + same count but every record
+  // "changed"). Concurrency tokens (record/meta Version, ImageVersion),
+  // Drive photo identity (ImageFileId/ImageThumbFileId/ImageHash — the
+  // images map already carries photo presence) and purely derived fields
+  // (validation status/issues, record-level notice status, post
+  // holder/since) must never make identical content look different: local
+  // meta is routinely stale/zero after reload, a snapshot save, migration
+  // or a delta save, while cloud meta carries Version=1+ and Drive IDs.
+  // normaliseSnapshot itself is unchanged: base snapshots keep versions
+  // for buildOps baseVersion. Photo identity collapses to presence: a
+  // local body marker and the server imghash marker for the same photo
+  // cannot string-match, and a genuinely replaced photo is caught by the
+  // per-op conflict path on delta save, not by this banner.
+  var CONTENT_STRIP_RECORD = ['version', 'validationStatus',
+    'validationIssues', 'noticeStatus', 'noticeSupersededBy'];
+  var CONTENT_STRIP_META = {
+    colleaguesMeta: ['version', 'imageVersion', 'imageFileId',
+                     'imageThumbFileId', 'imageHash'],
+    postsMeta: ['version', 'holder', 'since'],
+    noticesMeta: ['version']
+  };
+  function contentSnapshot(snapshot) {
+    var snap = normaliseSnapshot(snapshot);
+    snap.records = snap.records.map(function(r) {
+      var out = {};
+      Object.keys(r).forEach(function(k) {
+        if (CONTENT_STRIP_RECORD.indexOf(k) === -1) out[k] = r[k];
+      });
+      return out;
+    });
+    Object.keys(CONTENT_STRIP_META).forEach(function(cat) {
+      var strip = CONTENT_STRIP_META[cat];
+      Object.keys(snap[cat] || {}).forEach(function(key) {
+        var meta = snap[cat][key];
+        if (!meta || typeof meta !== 'object') return;
+        var out = {};
+        Object.keys(meta).forEach(function(k) {
+          if (strip.indexOf(k) === -1) out[k] = meta[k];
+        });
+        snap[cat][key] = out;
+      });
+      snap[cat] = cleanMetaMap(snap[cat]);
+    });
+    // Link objects may carry version tokens too.
+    ['supersessionLinks', 'movementSupersessionLinks'].forEach(function(cat) {
+      Object.keys(snap[cat] || {}).forEach(function(key) {
+        var meta = snap[cat][key];
+        if (meta && typeof meta === 'object') delete meta.version;
+      });
+      snap[cat] = cleanMetaMap(snap[cat]);
+    });
+    Object.keys(snap.images || {}).forEach(function(name) {
+      snap.images[name] = snap.images[name] ? 'photo' : '';
+    });
+    snap.images = cleanMap(snap.images);
+    return snap;
+  }
+
   function fingerprintSnapshot(snapshot) {
-    return 'v2:' + hashText(stableStringify(normaliseSnapshot(snapshot)));
+    return 'v3:' + hashText(stableStringify(contentSnapshot(snapshot)));
   }
 
   var METADATA_CATEGORIES = [
@@ -235,8 +294,10 @@
   }
 
   function diffSnapshots(localSnapshot, cloudSnapshot, baseSnapshot) {
-    var local = normaliseSnapshot(localSnapshot);
-    var cloud = normaliseSnapshot(cloudSnapshot);
+    // Content-only: version tokens / derived fields / Drive identity are
+    // not differences (see contentSnapshot). Genuine edits still diff.
+    var local = contentSnapshot(localSnapshot);
+    var cloud = contentSnapshot(cloudSnapshot);
     var rec = diffRecords(local.records, cloud.records);
     var meta = diffMetadata(local, cloud);
     var result = {
@@ -249,7 +310,7 @@
       metadataTotal: meta.total
     };
     if (baseSnapshot) {
-      var base = normaliseSnapshot(baseSnapshot);
+      var base = contentSnapshot(baseSnapshot);
       var dl = diffRecords(local.records, base.records);
       var dc = diffRecords(cloud.records, base.records);
       result.localChangedSinceBase = dl.onlyLocal + dl.onlyCloud + dl.changed +
@@ -829,6 +890,81 @@
     };
   }
 
+
+  // ---- Step 3: v2 save retired; restore-only snapshot ----------------------
+  // Normal save is delta applyOps only. The whole-workbook snapshot survives
+  // as an admin restore (action=restoreSnapshot, confirm:"RESTORE"). These
+  // pure helpers drive the restore confirmation UI and error wording.
+  var RESTORE_CONFIRM_PHRASE = 'RESTORE';
+
+  function restoreConfirmationOk(typed) {
+    return str(typed).trim() === RESTORE_CONFIRM_PHRASE;
+  }
+
+  // Per-sheet row counts a restore would write (local) vs cloud. Counts are
+  // snapshot-derived approximations of the sheet rows the canonical builder
+  // emits (Movements=records, Colleagues=people, Posts=post meta,
+  // Notices=notice meta); the server mass-delete guard is authoritative.
+  function snapshotSheetCounts(snapshot) {
+    var snap = normaliseSnapshot(snapshot);
+    return {
+      Movements: snap.records.length,
+      Notices: Object.keys(snap.noticesMeta || {}).length,
+      Colleagues: Object.keys(snap.colleaguesMeta || {}).length,
+      Posts: Object.keys(snap.postsMeta || {}).length
+    };
+  }
+
+  // Mirror of the GAS mass-delete guard: blocked when a non-empty sheet
+  // would drop to zero, or below 80% with a drop of more than 10 rows.
+  function massDeleteBlocked(existing, incoming) {
+    existing = Number(existing) || 0;
+    incoming = Number(incoming) || 0;
+    if (existing === 0) return false;
+    return incoming === 0 || (incoming < existing * 0.8 && existing - incoming > 10);
+  }
+
+  // Plan an admin restore of localSnapshot over cloudSnapshot: diff counts
+  // for the confirmation dialog + which sheets would trip the mass-delete
+  // guard (those need a second explicit allowMassDelete confirmation).
+  function planRestore(localSnapshot, cloudSnapshot, baseSnapshot) {
+    var localCounts = snapshotSheetCounts(localSnapshot);
+    var cloudCounts = snapshotSheetCounts(cloudSnapshot);
+    var drops = Object.keys(cloudCounts).map(function(sheet) {
+      return {
+        sheet: sheet, cloud: cloudCounts[sheet], local: localCounts[sheet],
+        blocked: massDeleteBlocked(cloudCounts[sheet], localCounts[sheet])
+      };
+    });
+    return {
+      diff: diffSnapshots(localSnapshot, cloudSnapshot, baseSnapshot),
+      localCounts: localCounts,
+      cloudCounts: cloudCounts,
+      drops: drops,
+      requiresMassDelete: drops.some(function(d) { return d.blocked; })
+    };
+  }
+
+  // Clear user-facing wording for save failures that used to trigger the
+  // silent v2 snapshot fallback. Returns '' when not one of those cases.
+  function saveFailureMessage(result) {
+    if (!result) return '';
+    var code = str(result.code);
+    var text = code + ' ' + str(result.message || result.error);
+    if (code === 'V2_SAVE_RETIRED' || /V2_SAVE_RETIRED/.test(text)) {
+      return '雲端已停用舊式整表儲存（V2_SAVE_RETIRED），資料未被儲存。' +
+        '請更新前端後以 delta 儲存；管理員還原請用設定內的還原功能。';
+    }
+    if (code === 'RESTORE_CONFIRM_REQUIRED' || /RESTORE_CONFIRM_REQUIRED/.test(text)) {
+      return '還原被拒：缺少 RESTORE 確認，雲端資料未被更改。';
+    }
+    if (/UNKNOWN_ACTION|不支援的操作|unknown action/i.test(text)) {
+      return 'Apps Script 版本太舊，不支援 delta 儲存（applyOps），資料未被儲存。' +
+        '請先部署新版 Apps Script（Step 3）再儲存；系統不會改以整表覆蓋。';
+    }
+    return '';
+  }
+
   var api = {
     hashText: hashText,
     imageMarker: imageMarker,
@@ -836,6 +972,7 @@
     normaliseRecord: normaliseRecord,
     normaliseSnapshot: normaliseSnapshot,
     fingerprintSnapshot: fingerprintSnapshot,
+    contentSnapshot: contentSnapshot,
     diffSnapshots: diffSnapshots,
     recordKey: recordKey,
     buildOps: buildOps,
@@ -849,6 +986,12 @@
     needsPhotoFetch: needsPhotoFetch,
     photoInvalidationsFromOps: photoInvalidationsFromOps,
     planThumb: planThumb,
+    RESTORE_CONFIRM_PHRASE: RESTORE_CONFIRM_PHRASE,
+    restoreConfirmationOk: restoreConfirmationOk,
+    snapshotSheetCounts: snapshotSheetCounts,
+    massDeleteBlocked: massDeleteBlocked,
+    planRestore: planRestore,
+    saveFailureMessage: saveFailureMessage,
     METADATA_CATEGORIES: METADATA_CATEGORIES
   };
 
