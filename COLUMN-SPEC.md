@@ -245,3 +245,13 @@ ToId = superseding), **SyncOps** (`RevisionAfter, OpId, BatchId,
 EntityType, EntityId, Kind, BaseVersion, NewVersion, ActorId, ClientTs,
 ServerTs, PatchJson`), **ProcessedBatches** gains appended
 `Applied Count, Conflict Count`.
+
+## Step 2b notes
+
+- `ProcessedBatches` gains an 8th column `Result Json` (stored applyOps
+  result for batchId replay; photo bodies blanked before storage).
+- `SyncOps.PatchJson` never contains photo bodies: person photo ops are
+  recorded as `{"imageChanged":true}`; clients seeing that flag must do a
+  full sync to fetch the new photo (until Step 2c Drive migration).
+- Tombstoned rows (`DeletedAt` set) are excluded from canonical/snapshot
+  GET responses and readable-sheet generation, but retained in masters.
