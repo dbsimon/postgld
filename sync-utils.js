@@ -20,8 +20,10 @@
   function imageMarker(value) {
     var s = value == null ? '' : String(value);
     if (!s) return '';
-    // Already a marker (e.g. restored base snapshot).
+    // Already a marker (e.g. restored base snapshot), or a server-hash
+    // marker for a Drive-migrated photo whose body we may not hold (2c).
     if (/^img:\d+:[0-9a-z]+$/.test(s)) return s;
+    if (/^imghash:.+$/.test(s)) return s;
     return 'img:' + s.length + ':' + hashText(s);
   }
 
@@ -320,6 +322,8 @@
       inferredRank: meta ? str(meta.inferredRank) : '',
       imageFilename: meta ? str(meta.imageFilename) : '',
       imageMarker: str((snap.images || {})[name]),
+      imageFileId: meta ? str(meta.imageFileId) : '',
+      imageHash: meta ? str(meta.imageHash) : '',
       version: meta ? (parseInt(meta.version, 10) || 0) : 0,
       imageVersion: meta ? (parseInt(meta.imageVersion, 10) || 0) : 0
     };
@@ -450,6 +454,11 @@
         b, l);
       if (!b) { diff.patch.Name = name; diff.localValues.Name = name; }
       var photoChanged = (b ? b.imageMarker : '') !== l.imageMarker;
+      if (photoChanged && /^imghash:/.test(l.imageMarker)) {
+        // Local marker is the server hash itself (Drive photo adopted from
+        // canonical/changes feed): nothing to upload, base just folds over.
+        photoChanged = false;
+      }
       if (photoChanged) {
         var body = options.imageBodies ? options.imageBodies[name] : undefined;
         if (body === undefined && l.imageMarker) {
@@ -623,15 +632,22 @@
   }
 
   // Apply server change-feed ops onto a snapshot (load path). Returns
-  // {snapshot, needsFullSync} — photo-body changes need a full sync pre-2c
-  // because SyncOps patches redact imageData.
+  // {snapshot, needsFullSync, photoInvalidations}. A photo change carrying
+  // hash/version/fileId (Step 2c feed) is applied to meta + marker in place
+  // and reported for cache invalidation; a bare imageChanged (pre-2c feed
+  // redacts bodies) still needs a full sync to learn the new photo identity.
   function applyChangeOps(snapshot, changeOps) {
     var snap = normaliseSnapshot(snapshot);
     var needsFullSync = false;
+    var photoInvalidations = photoInvalidationsFromOps(changeOps);
     (changeOps || []).forEach(function(op) {
       if (op.kind === 'snapshot' || op.entityType === 'workbook') { needsFullSync = true; return; }
       var patch = op.patch || {};
-      if (patch.imageData !== undefined || patch.imageChanged) needsFullSync = true;
+      if (patch.imageData !== undefined) needsFullSync = true;
+      if (patch.imageChanged && !patch.imageHash && !patch.ImageHash &&
+          patch.imageVersion === undefined && patch.ImageVersion === undefined) {
+        needsFullSync = true;
+      }
       if (op.entityType === 'movement') {
         var idx = -1;
         snap.records.forEach(function(r, i) { if (r.id === op.entityId) idx = i; });
@@ -665,7 +681,26 @@
         if (patch['Contact URL'] !== undefined) meta.contactUrl = patch['Contact URL'];
         if (patch['Inferred Rank'] !== undefined) meta.inferredRank = patch['Inferred Rank'];
         if (patch['Image Filename'] !== undefined) meta.imageFilename = patch['Image Filename'];
-        meta.version = parseInt(op.newVersion, 10) || meta.version || 0;
+        if (patch.imageChanged || patch.imageHash !== undefined || patch.ImageHash !== undefined) {
+          var newHash = str(patch.imageHash || patch.ImageHash || '');
+          var newFileId = str(patch.imageFileId || patch.ImageFileId || '');
+          var newImageVersion = parseInt(
+            patch.imageVersion !== undefined ? patch.imageVersion : patch.ImageVersion, 10);
+          if (!isNaN(newImageVersion)) meta.imageVersion = newImageVersion;
+          if (patch.imageDeleted || (patch.imageChanged && !newHash && !newFileId &&
+              patch.imageHash !== undefined)) {
+            meta.imageHash = ''; meta.imageFileId = '';
+            delete snap.images[name];
+          } else {
+            if (newHash) { meta.imageHash = newHash; snap.images[name] = serverPhotoMarker(newHash); }
+            if (newFileId) meta.imageFileId = newFileId;
+          }
+        }
+        // kind:'image' ops carry newVersion = ImageVersion, not the entity
+        // Version; folding it into meta.version would corrupt delta bases.
+        if (op.kind !== 'image') {
+          meta.version = parseInt(op.newVersion, 10) || meta.version || 0;
+        }
         snap.colleaguesMeta[name] = meta;
       } else if (op.entityType === 'post') {
         var key = null;
@@ -715,7 +750,83 @@
         snap = snapshotWithEntityFrom(snap, src, op);
       }
     });
-    return { snapshot: normaliseSnapshot(snap), needsFullSync: needsFullSync };
+    return { snapshot: normaliseSnapshot(snap), needsFullSync: needsFullSync,
+             photoInvalidations: photoInvalidations };
+  }
+
+  // ---- Step 2c: Drive photo cache decisions (pure) -------------------------
+  // Server ImageHash is opaque to the client (GAS stores a SHA-256 digest;
+  // a client-uploaded marker may be stored instead). All comparisons here
+  // are string equality against whatever the server last told us.
+  function serverPhotoMarker(imageHash) {
+    var h = str(imageHash);
+    return h ? 'imghash:' + h : '';
+  }
+  function isServerPhotoMarker(value) {
+    return /^imghash:.+$/.test(str(value));
+  }
+  // True only when the hash IS the sync-utils marker of this body. A SHA-256
+  // server hash never matches this way; the app records body<->hash pairs
+  // whenever it sees both together and consults that mapping as well.
+  function bodyMatchesImageHash(body, imageHash) {
+    if (!body || !imageHash) return false;
+    return imageMarker(body) === str(imageHash);
+  }
+  function photoCacheKey(personId, imageVersion) {
+    return str(personId) + '@' + (parseInt(imageVersion, 10) || 0);
+  }
+  function metaHasDrivePhoto(meta) {
+    return !!(meta && (str(meta.imageFileId) || str(meta.imageHash)));
+  }
+  // cached: {hash, imageVersion, thumb, full} | null. kind: 'thumb'|'full'.
+  function needsPhotoFetch(meta, cached, kind) {
+    if (!metaHasDrivePhoto(meta)) return false;
+    if (!cached) return true;
+    var metaHash = str(meta.imageHash), cachedHash = str(cached.hash);
+    if (metaHash && cachedHash && metaHash !== cachedHash) return true;
+    var metaVersion = parseInt(meta.imageVersion, 10) || 0;
+    var cachedVersion = parseInt(cached.imageVersion, 10) || 0;
+    if (metaVersion && cachedVersion && metaVersion !== cachedVersion) return true;
+    if (kind === 'full') return !cached.full;
+    return !(cached.thumb || cached.full);
+  }
+  // Photo changes in a change-feed batch, for cache invalidation. Covers
+  // imageChanged patches, redacted imageData patches and person deletes.
+  function photoInvalidationsFromOps(ops) {
+    var out = [], seen = {};
+    (ops || []).forEach(function(op) {
+      if (!op || op.entityType !== 'person' || !op.entityId) return;
+      var patch = op.patch || {};
+      if (op.kind !== 'delete' && !patch.imageChanged && patch.imageData === undefined) return;
+      var entry = {
+        personId: str(op.entityId),
+        imageVersion: parseInt(
+          patch.imageVersion !== undefined ? patch.imageVersion : patch.ImageVersion, 10) || 0,
+        imageHash: str(patch.imageHash || patch.ImageHash || ''),
+        imageFileId: str(patch.imageFileId || patch.ImageFileId || ''),
+        deleted: op.kind === 'delete' || !!patch.imageDeleted
+      };
+      if (seen[entry.personId]) {
+        // Later op for the same person wins.
+        out[seen[entry.personId] - 1] = entry;
+      } else {
+        seen[entry.personId] = out.push(entry);
+      }
+    });
+    return out;
+  }
+  // Thumbnail geometry: fit within maxDim, never upscale.
+  function planThumb(width, height, maxDim) {
+    var w = Math.max(1, Math.round(Number(width) || 0));
+    var h = Math.max(1, Math.round(Number(height) || 0));
+    var max = Math.max(1, Math.round(Number(maxDim) || 160));
+    var scale = Math.min(1, max / Math.max(w, h));
+    return {
+      generate: scale < 1,
+      scale: scale,
+      width: Math.max(1, Math.round(w * scale)),
+      height: Math.max(1, Math.round(h * scale))
+    };
   }
 
   var api = {
@@ -730,6 +841,14 @@
     buildOps: buildOps,
     snapshotWithEntityFrom: snapshotWithEntityFrom,
     applyChangeOps: applyChangeOps,
+    serverPhotoMarker: serverPhotoMarker,
+    isServerPhotoMarker: isServerPhotoMarker,
+    bodyMatchesImageHash: bodyMatchesImageHash,
+    photoCacheKey: photoCacheKey,
+    metaHasDrivePhoto: metaHasDrivePhoto,
+    needsPhotoFetch: needsPhotoFetch,
+    photoInvalidationsFromOps: photoInvalidationsFromOps,
+    planThumb: planThumb,
     METADATA_CATEGORIES: METADATA_CATEGORIES
   };
 
