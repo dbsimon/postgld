@@ -1534,3 +1534,36 @@ test('Step 3 kill-switch ALLOW_V2_SAVE re-enables v2 temporarily', () => {
   v2b.action = 'syncWorkbook'; delete v2b.confirm; v2b.schemaVersion = 2;
   assert.strictEqual(post(sandbox, v2b).code, 'V2_SAVE_RETIRED');
 });
+
+test('applyOps: patch identical to server is no-op apply, not conflict', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  post(sandbox, fullV2Payload(0));
+  const created = applyOps(sandbox, 'batch-notice-create', [
+    { opId: 'n1c', entityType: 'notice', entityId: 'n1', kind: 'upsert', baseVersion: 0,
+      patch: { 'PN No.': '10/2026', Status: 'valid', 'Review Status': 'unreviewed', 'Source File': '', 'Superseded By': '' } }
+  ]);
+  assert.strictEqual(created.conflicts.length, 0, JSON.stringify(created));
+  const revAfterCreate = created.revision;
+  // Screenshot scenario: same values resent with baseVersion 0 (already
+  // exists) and with a stale version — both no-op, no conflict, no bump.
+  for (const [batch, bv] of [['batch-notice-noop0', 0], ['batch-notice-noop-stale', 99]]) {
+    const res = applyOps(sandbox, batch, [
+      { opId: batch + '-op', entityType: 'notice', entityId: 'n1', kind: 'upsert', baseVersion: bv,
+        patch: { 'PN No.': '10/2026', Status: 'valid', 'Review Status': 'unreviewed', 'Source File': '', 'Superseded By': '' } }
+    ]);
+    assert.strictEqual(res.success, true, JSON.stringify(res));
+    assert.deepStrictEqual(res.conflicts, [], 'identical patch never conflicts');
+    assert.strictEqual(res.applied.length, 1);
+    assert.strictEqual(res.applied[0].noop, true);
+    assert.strictEqual(res.revision, revAfterCreate, 'no-op does not bump revision');
+  }
+  // Genuine differing patch with stale version still conflicts.
+  const genuine = applyOps(sandbox, 'batch-notice-genuine', [
+    { opId: 'g1', entityType: 'notice', entityId: 'n1', kind: 'upsert', baseVersion: 99,
+      patch: { Status: 'superseded' } }
+  ]);
+  assert.strictEqual(genuine.applied.length, 0);
+  assert.strictEqual(genuine.conflicts.length, 1);
+  assert.strictEqual(genuine.conflicts[0].code, 'OP_CONFLICT');
+});
