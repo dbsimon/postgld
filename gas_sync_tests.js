@@ -504,3 +504,175 @@ test('seedCanonicalFromFlat handles 2000 records quickly without O(N^2) slowdown
   assert.strictEqual(ctx.MovementStore.length, 2000);
   assert.ok(elapsedMs < 1500, `Expected <1500ms for 2000 records, got ${elapsedMs}ms`);
 });
+// ---- Step 2a schema v3 -----------------------------------------------------
+
+const COL_HEADERS = ['Person ID','Name','Nickname','Inferred Rank','Notes','Contact URL','Image Filename','Image Data 1','Image Data 2','Image Data 3','Image Data 4','Image Data 5','Image Data 6','Image Data 7','Image Data 8','Created At','Updated At'];
+function colleagueRow(id, name, img) {
+  return [id, name, '', 'EO', '', '', '', img || '', '', '', '', '', '', '', '',
+    '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'];
+}
+function fullV2Payload(baseRevision, extra) {
+  return Object.assign({
+    pwd: 'XXXX', schemaVersion: 2, action: 'syncWorkbook', baseRevision,
+    sheets: {
+      Movements: [MOV_HEADERS.slice(), movementRow(0)],
+      Colleagues: [COL_HEADERS.slice(), colleagueRow('p1', 'CHAN Tai-man', 'data:image/png;base64,ABC')]
+    },
+    supersessionLinks: { n1: { supersededByNoticeId: 'n2', supersedesNoticeIds: [] } },
+    movementSupersessionLinks: { m0: { supersededByMovementId: 'm9' } }
+  }, extra || {});
+}
+function get(sandbox, params) {
+  return JSON.parse(sandbox.doGet({ parameter: Object.assign({ pwd: 'XXXX' }, params) }).getContent());
+}
+
+test('Step 2a migration: v3 columns, Version backfill, Links, SyncOps, idempotent', () => {
+  const { sandbox, ss, scriptProperties } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  const res = post(sandbox, fullV2Payload(0));
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  assert.strictEqual(res.schemaVersion, 3);
+  assert.strictEqual(res.deprecated, true);
+
+  const mov = ss.getSheetByName('Movements').getDataRange().getValues();
+  assert.deepStrictEqual(mov[0].slice(26), ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId']);
+  assert.strictEqual(mov[1][26], 1, 'Version backfilled to 1');
+
+  const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
+  assert.deepStrictEqual(col[0].slice(17),
+    ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId', 'ImageFileId', 'ImageThumbFileId', 'ImageHash', 'ImageVersion']);
+  assert.strictEqual(col[1][17], 1);
+  assert.ok(col[1][23], 'ImageHash computed for existing photo');
+  assert.strictEqual(col[1][24], 1, 'ImageVersion 1 when photo present');
+  assert.strictEqual(col[1][7], 'data:image/png;base64,ABC', 'photo body untouched by migration');
+
+  const links = ss.getSheetByName('Links').getDataRange().getValues();
+  assert.strictEqual(links.length, 3, 'header + notice edge + movement edge');
+  const kinds = links.slice(1).map((r) => r[1] + '|' + r[2] + '|' + r[3]).sort();
+  assert.deepStrictEqual(kinds, ['movement|m0|m9', 'notice|n1|n2']);
+
+  const ops = ss.getSheetByName('SyncOps').getDataRange().getValues();
+  assert.strictEqual(ops.length, 2, 'one coarse snapshot op for the v2 save');
+  assert.strictEqual(ops[1][0], 1, 'RevisionAfter');
+  assert.strictEqual(ops[1][5], 'snapshot');
+
+  assert.strictEqual(scriptProperties.WORKBOOK_REVISION, '1');
+  assert.strictEqual(scriptProperties.SCHEMA_V3_MIGRATED, '1');
+  assert.strictEqual(sandbox.getConfigValue('SCHEMA_VERSION'), '3');
+  assert.ok(sandbox.getConfigValue('SUPERSESSION_LINKS').includes('n2'), 'Config maps kept');
+
+  // Idempotent: a hand-bumped Version survives re-running migration/setup.
+  ss.getSheetByName('Movements').getRange(2, 27).setValue(7);
+  sandbox.migrateToSchemaV3_();
+  sandbox.migrateToSchemaV3_();
+  const mov2 = ss.getSheetByName('Movements').getDataRange().getValues();
+  assert.strictEqual(mov2[1][26], 7, 'existing Version never overwritten');
+  assert.strictEqual(ss.getSheetByName('Links').getLastRow(), 3, 'no duplicate links');
+});
+
+test('Step 2a v2 save preserves v3 tail by ID; new rows default Version=1', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  const first = post(sandbox, fullV2Payload(0));
+  assert.strictEqual(first.success, true);
+
+  // Simulate Step 2b-era metadata on the surviving rows.
+  ss.getSheetByName('Movements').getRange(2, 27, 1, 4).setValues([[7, 'actor-x', '', 'op-7']]);
+  ss.getSheetByName('Colleagues').getRange(2, 18, 1, 4).setValues([[3, 'actor-y', '', 'op-3']]);
+
+  const payload = fullV2Payload(first.revision);
+  payload.sheets.Movements[1][10] = 'Edited remark';
+  payload.sheets.Colleagues.push(colleagueRow('p2', 'WONG Siu-ming', ''));
+  const second = post(sandbox, payload);
+  assert.strictEqual(second.success, true, JSON.stringify(second));
+
+  const mov = ss.getSheetByName('Movements').getDataRange().getValues();
+  assert.strictEqual(mov[1][10], 'Edited remark');
+  assert.deepStrictEqual(mov[1].slice(26), [7, 'actor-x', '', 'op-7'], 'v3 tail preserved');
+
+  const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
+  assert.strictEqual(col[1][17], 3, 'colleague Version preserved');
+  assert.strictEqual(col[2][0], 'p2');
+  assert.strictEqual(col[2][17], 1, 'new colleague Version defaults to 1');
+  assert.strictEqual(col[2][24], 0, 'new colleague without photo ImageVersion 0');
+});
+
+test('Step 2a GET modes: revision, snapshot without photos, changes feed', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  const first = post(sandbox, fullV2Payload(0));
+  const second = post(sandbox, fullV2Payload(first.revision, { operationId: 'op-2a-2' }));
+  assert.strictEqual(second.revision, 2);
+
+  const rev = get(sandbox, { mode: 'revision' });
+  assert.strictEqual(rev.success, true);
+  assert.strictEqual(rev.schemaVersion, 3);
+  assert.strictEqual(rev.revision, 2);
+  assert.deepStrictEqual(rev.counts, { movements: 1, notices: 0, colleagues: 1, posts: 0, links: 2 });
+  assert.ok(rev.snapshotHash);
+
+  // Script Properties win over a hand-edited Config mirror.
+  sandbox.setConfigValue('WORKBOOK_REVISION', '999');
+  assert.strictEqual(get(sandbox, { mode: 'revision' }).revision, 2);
+
+  const snap = get(sandbox, { mode: 'snapshot' });
+  assert.strictEqual(snap.success, true);
+  assert.strictEqual(snap.revision, 2);
+  assert.strictEqual(snap.Config, undefined);
+  assert.strictEqual(snap.CurrentView, undefined);
+  assert.ok(!JSON.stringify(snap).includes('base64,ABC'), 'snapshot carries no photo bodies');
+  assert.strictEqual(snap.Colleagues[0][23], 'ImageHash');
+  assert.ok(snap.Colleagues[1][23], 'ImageHash present in snapshot');
+  assert.strictEqual(snap.Movements[0][26], 'Version');
+  assert.strictEqual(snap.Links.length, 3);
+
+  const changes = get(sandbox, { mode: 'changes', since: '0' });
+  assert.strictEqual(changes.success, true);
+  assert.strictEqual(changes.ops.length, 2);
+  assert.deepStrictEqual(changes.ops.map((o) => o.revisionAfter), [1, 2]);
+  assert.strictEqual(changes.ops[1].opId, 'op-2a-2');
+  assert.strictEqual(changes.ops[0].kind, 'snapshot');
+
+  const none = get(sandbox, { mode: 'changes', since: '2' });
+  assert.deepStrictEqual(none.ops, []);
+  const ahead = get(sandbox, { mode: 'changes', since: '5' });
+  assert.strictEqual(ahead.code, 'RESYNC_REQUIRED');
+  const invalid = get(sandbox, { mode: 'changes', since: 'abc' });
+  assert.strictEqual(invalid.code, 'INVALID_SINCE');
+
+  // Feed archived away: since=0 can no longer be covered.
+  const opsSheet = ss.getSheetByName('SyncOps');
+  opsSheet.getRange(2, 1, opsSheet.getLastRow() - 1, 12).clearContent();
+  const stale = get(sandbox, { mode: 'changes', since: '0' });
+  assert.strictEqual(stale.success, false);
+  assert.strictEqual(stale.code, 'RESYNC_REQUIRED');
+});
+
+test('Step 2a Links migration from Config maps tombstones removed edges', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  sandbox.setConfigValue('SUPERSESSION_LINKS',
+    JSON.stringify({ n5: { supersededByNoticeId: 'n6', supersedesNoticeIds: [] } }));
+  sandbox.migrateToSchemaV3_();
+  let links = ss.getSheetByName('Links').getDataRange().getValues();
+  assert.strictEqual(links.length, 2);
+  assert.strictEqual(links[1][6], '', 'alive edge has no DeletedAt');
+
+  sandbox.setConfigValue('SUPERSESSION_LINKS', '{}');
+  sandbox.migrateToSchemaV3_();
+  links = ss.getSheetByName('Links').getDataRange().getValues();
+  assert.strictEqual(links.length, 2, 'removed edge kept as tombstone');
+  assert.ok(links[1][6], 'DeletedAt stamped on removed edge');
+});
+
+test('Step 2a schemaVersion 3 payload accepted; wrong password rejected on new modes', () => {
+  const { sandbox } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  const payload = movementsPayload(1, 0);
+  payload.schemaVersion = 3;
+  const res = post(sandbox, payload);
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+
+  const bad = JSON.parse(sandbox.doGet({ parameter: { pwd: 'wrong', mode: 'snapshot' } }).getContent());
+  assert.strictEqual(bad.success, false);
+});
