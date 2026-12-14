@@ -10,7 +10,7 @@
 2. 記下目前 Web App 網址。前端應使用 `/exec` 正式網址；不要把 `/dev` 測試網址當作正式網址。
 3. 確認你能以擁有者或部署者帳戶編輯 Apps Script 專案，也能編輯該試算表。
 4. 確認試算表的「Config」工作表中有 `APP_PASSWORD`。把它當作 API 密碼使用。它與網頁解鎖密碼及管理員密碼是不同設定。
-5. 後端已升級至 schema version `3`（Step 2a，additive columns + Links/SyncOps）；現有前端仍以 schema version `2` 保存，過渡期內完全兼容。寫入時會附上讀取時取得的 `baseRevision`。正式保存前，前端必須先成功讀取雲端版本。
+5. 後端已升級至 schema version `3`（Step 2a，additive columns + Links/SyncOps）。Step 3 起日常儲存只有 delta `applyOps`（schema version `3`）；舊式整表 v2 儲存已被 GAS 拒絕（`V2_SAVE_RETIRED`），整表快照只剩管理員還原 `restoreSnapshot`。寫入時會附上讀取時取得的 `baseRevision`。正式保存前，前端必須先成功讀取雲端版本。
 6. 記下目前 `Config` 工作表內的 `WORKBOOK_REVISION` 值；若該列尚未建立，第一次讀取時程式會初始化設定列。不要手動把版本值改回較小數字。
 
 建議同時準備一個獨立測試試算表和測試用 Apps Script 專案。若測試 Apps Script 綁定到複製出來的試算表，請先確認程式使用的是該測試試算表，而不是正式試算表。
@@ -51,7 +51,7 @@ Google 的 `/dev` 測試部署會執行最近儲存的程式碼，而且只供�
    https://script.google.com/macros/s/部署ID/exec?ping=1
    ```
 
-2. 預期會收到 JSON，內有 `"success":true`、`"ping":"ok"` 和 `"schemaVersion":2`。這只確認 Web App 能回應，不足以證明它已讀取正確試算表。
+2. 預期會收到 JSON，內有 `"success":true`、`"ping":"ok"`、`"schemaVersion":3` 和 `"version":"3.3-step3"`（Step 3）。這只確認 Web App 能回應，不足以證明它已讀取正確試算表。
 3. 開啟 Postgld 前端，以管理員模式進入設定。將 `Config` 中的 `APP_PASSWORD` 輸入「Apps Script API 密碼」，按「儲存 API 密碼」。不要用 Page Lock 或 Admin 密碼代替。
 4. 在「Google Sheets 自動同步」欄位貼上 `/exec` 網址，按「儲存連結」，再按「診斷連結」。成功訊息代表前端取得可解析的 JSON 回應；接著仍要用「立即同步」確認正式 canonical 資料與 revision。
 5. 如果診斷訊息的工作表行數顯示 `NaN`，以連線成功與下一步同步結果為準。現有診斷畫面會把 revision 和 supersession metadata 一併計入回應物件，行數提示未必是有效的工作表列數。
@@ -148,7 +148,7 @@ Step 2a 只改 GAS（`google_app_script.txt` v3.0-step2a），前端不用改：
 
 ## Step 2b（delta applyOps）部署與驗證
 
-Step 2b 同時改 GAS（`google_app_script.txt` v3.1-step2b，新增 `POST action=applyOps`）與前端（`app.js`/`sync-utils.js`/`index.html`/`login-bootstrap.js`，cache-bust `2b-20261214`；另含 validation 顯示對齊修復，見下）。部署次序：**先 GAS、後前端**（新前端對舊 GAS 會自動 fallback 到 v2 完整快照保存，狀態列會標明 `v2 fallback`，所以次序調轉也不會壞，但 delta 要 GAS 先上）。
+Step 2b 同時改 GAS（`google_app_script.txt` v3.1-step2b，新增 `POST action=applyOps`）與前端（`app.js`/`sync-utils.js`/`index.html`/`login-bootstrap.js`，cache-bust `2b-20261214`；另含 validation 顯示對齊修復，見下）。部署次序（當時）：**先 GAS、後前端**（當時新前端對舊 GAS 會自動 fallback 到 v2 完整快照保存；Step 3 起 fallback 已移除，次序改為先前端、後 GAS，見文末 Step 3 一節）。
 
 1. 測試工作簿先行：備份後貼上新 GAS，更新 Web App 部署至新版本（同一 `/exec` URL）。`?ping=1` 應回 `version: "3.1-step2b"`。不用跑 `setup()`（schema 不變；`ProcessedBatches` 會自動加 `Result Json` 欄）。
 2. 前端推上 GitHub Pages 後 hard refresh。保存狀態列應顯示「delta：N 項改動」；改一條 remark 的上載應遠小於以往全 workbook（測試量度：單 op payload <2 KB）。
@@ -156,7 +156,7 @@ Step 2b 同時改 GAS（`google_app_script.txt` v3.1-step2b，新增 `POST actio
 4. 刪除變 tombstone（`DeletedAt` 有值、行保留）；canonical/snapshot GET 不再回傳已刪除紀錄。注意：舊前端（v2 保存）若在刪除後保存，tombstone 行會被 v2 全表寫入清走——過渡期請盡快更新所有裝置前端。
 5. 載入：前端先查 `mode=revision`，無改變不下載；本機乾淨時用 `mode=changes` feed 套用改動（相片改動或 `RESYNC_REQUIRED` 時自動全量同步，相片本體不會被 snapshot 清走）。
 6. Validation 對齊修復：驗證結果改以 movementId/穩定 record key 對應紀錄，cache 過期時 lookup 前先重驗。驗證：SO/HKO → Retirement、PN 2/2022 那行不應再顯示「Missing PN No.」；C07 overlapping tenure 訊息應只出現在相關 post 的紀錄上，人名/post 與該行吻合。
-7. 回復：GAS 部署指回上一版本 + 前端 revert 即可；已套用的 delta 改動是正常資料寫入，不受回復影響。v2 `syncWorkbook` 保存仍保留（deprecated），供回復/舊裝置使用。
+7. 回復：GAS 部署指回上一版本 + 前端 revert 即可；已套用的 delta 改動是正常資料寫入，不受回復影響。（當時 v2 `syncWorkbook` 保存仍保留；Step 3 起已停用，見文末。）
 
 ## 完成驗收清單
 
@@ -185,3 +185,36 @@ Step 2b 同時改 GAS（`google_app_script.txt` v3.1-step2b，新增 `POST actio
 - Thumb initially equals full copy for migrated photos; new uploads generate a ≤160px thumb in the browser. GAS cannot resize images server-side.
 - Rollback: pointing deployment back to pre-2c GAS keeps working for unmigrated people, but migrated photos exist only in Drive — old GAS/frontend cannot display them (chunks cleared). Do not roll back after migration unless you first restore chunks from backup. Keep the dated workbook backup until migration is verified.
 - Drive quota: photos count against the script owner's Drive storage.
+
+## Step 3 — v2 整表儲存停用（restore-only）+ 假衝突 banner 修復
+
+Step 3 同時改 GAS（`google_app_script.txt` v3.3-step3）與前端（`app.js`/`sync-utils.js`/`index.html`/`login-bootstrap.js`，cache-bust `3-20261214`）。
+
+### 行為改變
+
+- **日常儲存只有 delta**（`POST action=applyOps`）。前端不再有 v2 fallback：無同步基線、diff 有不支援部分、或 GAS 太舊不支援 `applyOps` 時，儲存會明確報錯並且**什麼都不寫**，不會靜默整表覆蓋。
+- **GAS 拒絕 plain v2 儲存**：`action=syncWorkbook` / `action=overwrite` 回 `{success:false, code:"V2_SAVE_RETIRED"}`，提示更新前端。舊裝置按儲存會見到清楚錯誤，資料不會被寫入或清除。
+- **整表快照只剩管理員還原**：`POST action=restoreSnapshot` + `confirm:"RESTORE"` + 最新 `baseRevision`（過時回 `REVISION_CONFLICT`）。前端入口：設定選單「以本機快照還原雲端（管理員）」，或衝突提示的「以本機版本還原雲端（管理員）」；兩者都先顯示本機/雲端差異數目，再要求輸入 `RESTORE`；若某工作表會觸發大量刪除 guard（跌至 0，或跌穿 80% 且少 >10 行），還要另行確認才會送 `allowMassDelete:true`。還原會：revision +1、`SyncOps` 加一行 `Kind=snapshot`（其他裝置下次同步自動全量 resync）、寫 audit log、每行已存在紀錄 `Version+1` 並 stamp `UpdatedBy/LastOpId`（還原前的 `baseVersion` 之後會衝突，不會靜默套用在還原後資料上）。`operationId`/`batchId` 重送是 idempotent。
+- **還原的相片/tombstone 語意**（重要）：
+  - Drive 相片欄位（`ImageFileId/ImageThumbFileId/ImageHash/ImageVersion`）永遠不取自 payload，按 Person ID 保留。還原 payload 相片欄空白**不會**刪除 Drive 相片；與已遷移相片相同的舊 chunks 會被丟棄、不會復活；chunks 與現有 `ImageHash` 不同則視為刻意換相片：保留 chunks、清除 stale fileIds（Drive 檔案變成無引用孤兒，不會被刪除）、`ImageVersion+1`。要刪相片請在前端刪該人物相片，不要靠還原空白欄。
+  - payload 內有的行 = 存活（`DeletedAt` 清除，tombstone 復活）；被還原工作表內缺席的行會被實體移除（連 tombstone 一起）；payload 沒有的工作表不受影響。Supersession links 隨 payload 更新，移除的 edge 變 tombstone。
+  - 還原永遠全表重寫（不做 unchanged hash-skip），所以手改過工作表的內容也會被還原覆蓋。
+- **假衝突 banner 修復**：fingerprint/diff 改為 content-only——`Version`/`ImageVersion` token、Drive 相片 identity、衍生欄位（validation 狀態、notice 狀態、post holder/since）不再算差異；相片只比「有/無」。修復前：本機 meta 過時/為零（重新載入、快照儲存、相片遷移後）對雲端 `Version=1` + Drive ID，會令全部紀錄顯示「兩邊不同」即使 revision 與筆數相同。修復後同步/採用雲端/遷移後再檢查必為零差異；真正內容改動仍會顯示差異。雲端 revision 與本分頁基線相同時，本機差異視為未上載編輯，不再彈衝突 banner。注意：第一次升級後舊 `v2:` fingerprint 基線不可比，若雲端同時有新版本而本機內容與雲端不同，仍可能彈一次 banner——無本機編輯時選「採用雲端」即可，**不要按還原/覆蓋**。
+
+### Kill-switch（緊急回復舊裝置）
+
+若某裝置無法更新前端、又必須用舊式整表儲存：在 Apps Script 編輯器執行 `enableV2SaveTemporarily()`（或在 Script Properties 設 `ALLOW_V2_SAVE=true`），plain v2 儲存暫時恢復（回應帶 `deprecated:true, v2SaveAllowedByKillSwitch:true`）。用完立即執行 `disableV2Save()`。警告：kill-switch 開啟期間的 v2 儲存會清走 tombstone 行、保留舊 `Version`（不 bump），payload 帶不同相片 chunks 時會令 Drive 相片變孤兒——只作短期緊急用途，期間避免其他裝置同時編輯。
+
+### 部署次序（重要）
+
+**先前端、後 GAS**，與 Step 2b 相反，理由：
+
+1. 新前端對舊 GAS（2c）完全兼容：delta 儲存照常（`applyOps` 自 2b 已有），假衝突修復即時生效；只有管理員還原按鈕會因舊 GAS 不支援 `restoreSnapshot` 而明確報錯（不寫任何資料）。
+2. 舊前端對新 GAS：日常 delta 儲存照常，但任何觸發 v2 fallback 的儲存（無基線/不支援 diff/衝突覆蓋）會被 `V2_SAVE_RETIRED` 拒絕——這正是停用目的，但應先讓所有裝置更新前端，避免使用者在未更新裝置上儲存失敗。
+3. 所以：先推前端（GitHub Pages）→ 所有裝置 hard refresh 確認 cache-bust `3-20261214`、banner 不再誤彈、delta 儲存正常 → 再部署 GAS v3.3-step3（同一 `/exec` URL，`?ping=1` 回 `3.3-step3`；不用跑 `setup()`，schema 不變）→ 在測試工作簿驗證還原與 kill-switch（見 step3 TEST-CHECKLIST）。
+
+回復：GAS 指回 2c 版本即恢復 v2 儲存接受（前端仍 delta-only，不受影響）；前端 revert 會帶回 v2 fallback 與假衝突 banner，不建議。**Drive 相片警告**：相片遷移後不要回復到 pre-2c GAS/前端——已遷移相片只在 Drive，舊版看不到（chunks 已清除）；回復 GAS 版本本身不會刪 Drive 檔案，但舊版儲存可能以空白/舊 chunks 覆蓋相片欄。
+
+### 驗證（測試工作簿）
+
+見 `step3/TEST-CHECKLIST.md`：delta 儲存、舊前端 v2 儲存被拒、還原（無 confirm 被拒/有 confirm 套用/大量刪除 guard/Drive 相片保留）、kill-switch 開關、banner 零差異。
