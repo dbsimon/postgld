@@ -385,3 +385,24 @@ Colleagues photo chunks blanked, no Config/readables;
 feed cannot cover N. Existing default/canonical/full/ping behaviour is
 unchanged; v2 `syncWorkbook`/`overwrite` saves remain accepted
 (response carries `deprecated:true`).
+
+### Delta ops (Step 2b)
+
+`POST action=applyOps` `{batchId, actorId, actorName, baseRevision, ops[], auditEvents[]}`:
+each op `{opId, entityType: movement|person|post|notice|link, entityId,
+kind: upsert|delete, baseVersion, patch}` where patch keys are sheet header
+names (field allowlist; `Version`/`DeletedAt`/`UpdatedBy`/`LastOpId` and
+Config are server-owned; person ops may carry `imageData` photo body
+pre-2c). Server checks per-entity `Version` under the script lock:
+matching ops apply (partial apply), mismatches return in `conflicts[]`
+with `serverVersion` + `serverEntity` (photo bodies blanked). Applied ops
+bump entity `Version`, stamp `UpdatedBy`/`LastOpId`, append to `SyncOps`
+(photo bodies redacted to `imageChanged:true`), set `READABLES_DIRTY`, and
+bump the workbook revision once per batch. `batchId` replay returns the
+stored result from `ProcessedBatches` (`Result Json` column) without
+re-applying. A batch deleting >20%+10 of one entity type is
+`MASS_DELETE_BLOCKED` unless `allowMassDelete:true`. Deletes are
+tombstones; canonical/snapshot GETs and readable generation exclude
+tombstoned rows. Link ops rebuild the Config supersession maps from
+`Links` so v2 clients stay consistent. v2 `syncWorkbook` remains accepted
+(deprecated) during transition.
