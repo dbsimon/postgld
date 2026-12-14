@@ -224,13 +224,13 @@ Applied automatically by `ensureSheet()` and `writeMasterSheet()`:
 
 **Backward-compatible GET:**  `doGet` returns `Records`, `Colleagues`, `Posts` with the same shape as v1 so the front-end `autoSyncFromGdrive` needs **zero changes**.
 
-**Backward-compatible POST:**  `doPost` accepts the old `sheets.Records` / `sheets.Colleagues` / `sheets.Posts` flat arrays and transparently writes them into the v2 master structure.  No front-end payload changes required.
+**Backward-compatible POST (historical):**  `doPost` used to accept the old `sheets.Records` / `sheets.Colleagues` / `sheets.Posts` flat arrays as a whole-workbook save. Step 3 retires that save (`V2_SAVE_RETIRED`); those shapes are now accepted only inside the admin `restoreSnapshot` payload.
 
 ## Schema v3 appended columns (Step 2a)
 
-All v3 columns are appended after the v2 columns; v2 payloads do not
-carry them and the server preserves them by entity ID on v2 saves
-(new rows default `Version=1`).
+All v3 columns are appended after the v2 columns; snapshot payloads do not
+carry them and the server merges them by entity ID on restore
+(new rows default `Version=1`; pre-existing rows `Version+1` on restore).
 
 | Sheet | Cols | Columns |
 |-------|------|---------|
@@ -258,3 +258,18 @@ ServerTs, PatchJson`), **ProcessedBatches** gains appended
 
 ## Step 2c
 `Image Data 1..8`: legacy only; empty for Drive-migrated colleagues. `ImageFileId/ImageThumbFileId`: Drive file ids. `ImageHash`: server SHA-256 of data URL. `ImageVersion`: +1 per photo upload/delete/migration, independent of entity `Version`.
+
+## Step 3 notes
+
+- No column changes. Plain v2 whole-workbook POSTs (`syncWorkbook` /
+  `overwrite`) are rejected `V2_SAVE_RETIRED`; the snapshot write survives
+  only as `restoreSnapshot` + `confirm:"RESTORE"` (mass-delete guard,
+  fresh `baseRevision`, audit + coarse `SyncOps` snapshot entry).
+  Kill-switch: Script Property `ALLOW_V2_SAVE=true` temporarily re-enables
+  the v2 save (old semantics: `Version` preserved, tombstone rows cleared
+  by the rewrite). See WORKBOOK-SPEC Step 3 for exact restore
+  tail/photo/tombstone semantics.
+- On restore, `Version` increments for every pre-existing restored row and
+  `UpdatedBy`/`LastOpId` carry the restore actor/operation; Drive columns
+  (`ImageFileId/ImageThumbFileId/ImageHash/ImageVersion`) are preserved by
+  Person ID and never taken from the payload.
