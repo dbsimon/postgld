@@ -104,7 +104,8 @@
       fromDeptId: str(r.fromDeptId || ''),
       toPostId: str(r.toPostId || ''),
       toDeptId: str(r.toDeptId || ''),
-      noticeId: str(r.noticeId || '')
+      noticeId: str(r.noticeId || ''),
+      version: parseInt(r.version, 10) || 0
     };
   }
 
@@ -257,6 +258,466 @@
     return result;
   }
 
+
+  // ---- Step 2b: diff(base, local) -> delta ops ------------------------------
+  // Field-level patches keyed by sheet header names (server allowlist).
+  // Derived fields (noticeStatus, holder/since, movement count) are excluded:
+  // they are recomputed, never patched. Photo bodies are supplied by the
+  // caller via options.imageBodies[name]; snapshots only carry markers.
+  var MOVEMENT_FIELDS = [
+    ['name', 'Name'], ['from_post', 'From Post'], ['from_dept', 'From Dept'],
+    ['to_post', 'To Post'], ['to_dept', 'To Dept'], ['date', 'Effective Date'],
+    ['posting_notice', 'PN No.'], ['remarkType', 'Remark Type'],
+    ['remark', 'Raw Remark'], ['personId', 'Person ID'],
+    ['fromPostId', 'From Post ID'], ['fromDeptId', 'From Dept ID'],
+    ['toPostId', 'To Post ID'], ['toDeptId', 'To Dept ID'],
+    ['noticeId', 'Notice ID'], ['sourceType', 'Source Type'],
+    ['reviewStatus', 'Review Status'], ['validationStatus', 'Validation Status'],
+    ['validationIssues', 'Validation Issues']
+  ];
+  function movementPatch(baseRec, localRec) {
+    var patch = {}, baseValues = {}, localValues = {};
+    MOVEMENT_FIELDS.forEach(function(pair) {
+      var b = baseRec ? baseRec[pair[0]] : '';
+      var l = localRec ? localRec[pair[0]] : '';
+      if (!baseRec || String(b) !== String(l)) {
+        patch[pair[1]] = pair[0] === 'date' ? normaliseDate(l) : l;
+        baseValues[pair[1]] = b; localValues[pair[1]] = l;
+      }
+    });
+    [['supersededFlag', 'Superseded'], ['cancelledFlag', 'Cancelled'], ['actingFlag', 'Acting Flag']]
+      .forEach(function(pair) {
+        var b = baseRec ? !!baseRec[pair[0]] : false;
+        var l = localRec ? !!localRec[pair[0]] : false;
+        if (!baseRec || b !== l) {
+          patch[pair[1]] = l ? 'TRUE' : 'FALSE';
+          baseValues[pair[1]] = b; localValues[pair[1]] = l;
+        }
+      });
+    return { patch: patch, baseValues: baseValues, localValues: localValues };
+  }
+  function metaPatch(pairs, baseObj, localObj) {
+    var patch = {}, baseValues = {}, localValues = {};
+    pairs.forEach(function(pair) {
+      var b = baseObj ? str(baseObj[pair[0]]) : '';
+      var l = localObj ? str(localObj[pair[0]]) : '';
+      if (!baseObj || b !== l) {
+        patch[pair[1]] = l; baseValues[pair[1]] = b; localValues[pair[1]] = l;
+      }
+    });
+    return { patch: patch, baseValues: baseValues, localValues: localValues };
+  }
+  function personView(snap, name) {
+    var meta = (snap.colleaguesMeta || {})[name];
+    var has = meta || (snap.nicknames || {})[name] !== undefined ||
+      (snap.notes || {})[name] !== undefined || (snap.images || {})[name] !== undefined;
+    if (!has) return null;
+    return {
+      personId: meta ? str(meta.personId) : '',
+      nickname: str((snap.nicknames || {})[name]),
+      notes: str((snap.notes || {})[name]),
+      contactUrl: meta ? str(meta.contactUrl) : '',
+      inferredRank: meta ? str(meta.inferredRank) : '',
+      imageFilename: meta ? str(meta.imageFilename) : '',
+      imageMarker: str((snap.images || {})[name]),
+      version: meta ? (parseInt(meta.version, 10) || 0) : 0,
+      imageVersion: meta ? (parseInt(meta.imageVersion, 10) || 0) : 0
+    };
+  }
+  function postView(snap, key) {
+    var meta = (snap.postsMeta || {})[key];
+    var has = meta || (snap.roleNotes || {})[key] !== undefined ||
+      (snap.overrides || {})[key] !== undefined;
+    if (!has) return null;
+    var parts = key.split('||');
+    return {
+      postId: meta ? str(meta.postId) : '',
+      title: parts[0] || '', department: parts[1] || '',
+      rankGroup: meta ? str(meta.rankGroup) : '',
+      status: (snap.overrides || {})[key] === 'deleted' ? 'deleted'
+        : (meta ? str(meta.status) || 'active' : 'active'),
+      roleNote: str((snap.roleNotes || {})[key]),
+      version: meta ? (parseInt(meta.version, 10) || 0) : 0
+    };
+  }
+  function noticeView(snap, pn) {
+    var meta = (snap.noticesMeta || {})[pn];
+    if (!meta) return null;
+    return {
+      noticeId: str(meta.noticeId), status: str(meta.status),
+      supersededBy: str(meta.supersededBy), reviewStatus: str(meta.reviewStatus),
+      sourceFile: str(meta.sourceFile),
+      version: parseInt(meta.version, 10) || 0
+    };
+  }
+  function linkEdges(snap) {
+    var edges = {};
+    Object.keys(snap.supersessionLinks || {}).forEach(function(nid) {
+      var link = snap.supersessionLinks[nid] || {};
+      if (link.supersededByNoticeId) {
+        edges['notice|' + nid + '|' + link.supersededByNoticeId] =
+          { kind: 'notice', fromId: nid, toId: String(link.supersededByNoticeId) };
+      }
+      (link.supersedesNoticeIds || []).forEach(function(oldId) {
+        edges['notice|' + oldId + '|' + nid] =
+          { kind: 'notice', fromId: String(oldId), toId: nid };
+      });
+    });
+    Object.keys(snap.movementSupersessionLinks || {}).forEach(function(mid) {
+      var link = snap.movementSupersessionLinks[mid] || {};
+      if (link.supersededByMovementId) {
+        edges['movement|' + mid + '|' + link.supersededByMovementId] =
+          { kind: 'movement', fromId: mid, toId: String(link.supersededByMovementId) };
+      }
+    });
+    return edges;
+  }
+  function buildOps(baseSnapshot, localSnapshot, options) {
+    options = options || {};
+    var base = normaliseSnapshot(baseSnapshot);
+    var local = normaliseSnapshot(localSnapshot);
+    var ops = [], unsupported = [];
+    var seq = 0;
+    function nextOpId(entityType, entityId) {
+      seq++;
+      if (options.idGen) return options.idGen(entityType, entityId, seq);
+      return 'op-' + hashText(entityType + '|' + entityId + '|' + seq + '|' +
+        stableStringify(local).length);
+    }
+    function push(op) { op.opId = nextOpId(op.entityType, op.entityId); ops.push(op); }
+
+    // Movements (only ID-keyed records can delta-sync).
+    function byId(records) {
+      var map = {};
+      records.forEach(function(r) { if (r.id) map[r.id] = r; });
+      return map;
+    }
+    var baseMov = byId(base.records), localMov = byId(local.records);
+    var movIds = {};
+    Object.keys(baseMov).forEach(function(k) { movIds[k] = 1; });
+    Object.keys(localMov).forEach(function(k) { movIds[k] = 1; });
+    Object.keys(movIds).sort().forEach(function(id) {
+      var b = baseMov[id], l = localMov[id];
+      var label = (l || b).name + ' ' + (l || b).date;
+      if (b && !l) {
+        push({ entityType: 'movement', entityId: id, kind: 'delete',
+               baseVersion: b.version || 0, patch: {}, label: label,
+               baseValues: { Name: b.name }, localValues: {} });
+      } else if (!b && l) {
+        var created = movementPatch(null, l);
+        push({ entityType: 'movement', entityId: id, kind: 'upsert',
+               baseVersion: 0, patch: created.patch, label: label,
+               baseValues: {}, localValues: created.localValues });
+      } else {
+        var diff = movementPatch(b, l);
+        if (Object.keys(diff.patch).length) {
+          push({ entityType: 'movement', entityId: id, kind: 'upsert',
+                 baseVersion: b.version || 0, patch: diff.patch, label: label,
+                 baseValues: diff.baseValues, localValues: diff.localValues });
+        }
+      }
+    });
+    if (local.records.some(function(r) { return !r.id; }) &&
+        stableStringify(local.records.filter(function(r) { return !r.id; })) !==
+        stableStringify(base.records.filter(function(r) { return !r.id; }))) {
+      unsupported.push('movements without ID changed');
+    }
+
+    // Persons (nickname/notes/contact/rank/photo).
+    var names = {};
+    [base, local].forEach(function(snap) {
+      ['nicknames', 'notes', 'images', 'colleaguesMeta'].forEach(function(cat) {
+        Object.keys(snap[cat] || {}).forEach(function(k) { names[k] = 1; });
+      });
+    });
+    Object.keys(names).sort().forEach(function(name) {
+      var b = personView(base, name), l = personView(local, name);
+      if (!b && !l) return;
+      var entityId = (l && l.personId) || (b && b.personId) || '';
+      if (!entityId) {
+        if (stableStringify(b) !== stableStringify(l)) unsupported.push('person without ID: ' + name);
+        return;
+      }
+      if (b && !l) {
+        push({ entityType: 'person', entityId: entityId, kind: 'delete',
+               baseVersion: b.version || 0, patch: {}, label: name,
+               baseValues: { Name: name }, localValues: {} });
+        return;
+      }
+      var diff = metaPatch(
+        [['nickname', 'Nickname'], ['notes', 'Notes'], ['contactUrl', 'Contact URL'],
+         ['inferredRank', 'Inferred Rank'], ['imageFilename', 'Image Filename']],
+        b, l);
+      if (!b) { diff.patch.Name = name; diff.localValues.Name = name; }
+      var photoChanged = (b ? b.imageMarker : '') !== l.imageMarker;
+      if (photoChanged) {
+        var body = options.imageBodies ? options.imageBodies[name] : undefined;
+        if (body === undefined && l.imageMarker) {
+          unsupported.push('photo body unavailable: ' + name);
+        } else {
+          diff.patch.imageData = body || '';
+          diff.baseValues.imageData = b && b.imageMarker ? '(photo)' : '';
+          diff.localValues.imageData = l.imageMarker ? '(photo)' : '';
+        }
+      }
+      if (Object.keys(diff.patch).length) {
+        push({ entityType: 'person', entityId: entityId, kind: 'upsert',
+               baseVersion: b ? (b.version || 0) : 0,
+               baseImageVersion: b ? (b.imageVersion || 0) : 0,
+               patch: diff.patch, label: name,
+               baseValues: diff.baseValues, localValues: diff.localValues });
+      }
+    });
+
+    // Posts (role note / status / rank).
+    var postKeys = {};
+    [base, local].forEach(function(snap) {
+      ['roleNotes', 'overrides', 'postsMeta'].forEach(function(cat) {
+        Object.keys(snap[cat] || {}).forEach(function(k) { postKeys[k] = 1; });
+      });
+    });
+    Object.keys(postKeys).sort().forEach(function(key) {
+      var b = postView(base, key), l = postView(local, key);
+      if (!b && !l) return;
+      var entityId = (l && l.postId) || (b && b.postId) || '';
+      if (!entityId) {
+        if (stableStringify(b) !== stableStringify(l)) unsupported.push('post without ID: ' + key);
+        return;
+      }
+      if (b && !l) {
+        push({ entityType: 'post', entityId: entityId, kind: 'delete',
+               baseVersion: b.version || 0, patch: {}, label: key,
+               baseValues: { 'Post Title': b.title }, localValues: {} });
+        return;
+      }
+      var diff = metaPatch(
+        [['title', 'Post Title'], ['department', 'Department'],
+         ['rankGroup', 'Rank Group'], ['status', 'Status'], ['roleNote', 'Role Note']],
+        b, l);
+      if (Object.keys(diff.patch).length) {
+        push({ entityType: 'post', entityId: entityId, kind: 'upsert',
+               baseVersion: b ? (b.version || 0) : 0, patch: diff.patch,
+               label: key, baseValues: diff.baseValues, localValues: diff.localValues });
+      }
+    });
+
+    // Notices.
+    var pns = {};
+    [base, local].forEach(function(snap) {
+      Object.keys(snap.noticesMeta || {}).forEach(function(k) { pns[k] = 1; });
+    });
+    Object.keys(pns).sort().forEach(function(pn) {
+      var b = noticeView(base, pn), l = noticeView(local, pn);
+      if (!b && !l) return;
+      var entityId = (l && l.noticeId) || (b && b.noticeId) || '';
+      if (!entityId) {
+        if (stableStringify(b) !== stableStringify(l)) unsupported.push('notice without ID: ' + pn);
+        return;
+      }
+      if (b && !l) {
+        push({ entityType: 'notice', entityId: entityId, kind: 'delete',
+               baseVersion: b.version || 0, patch: {}, label: 'PN ' + pn,
+               baseValues: { 'PN No.': pn }, localValues: {} });
+        return;
+      }
+      var diff = metaPatch(
+        [['status', 'Status'], ['reviewStatus', 'Review Status'],
+         ['sourceFile', 'Source File'], ['supersededBy', 'Superseded By']],
+        b, l);
+      if (!b) { diff.patch['PN No.'] = pn; diff.localValues['PN No.'] = pn; }
+      if (Object.keys(diff.patch).length) {
+        push({ entityType: 'notice', entityId: entityId, kind: 'upsert',
+               baseVersion: b ? (b.version || 0) : 0, patch: diff.patch,
+               label: 'PN ' + pn, baseValues: diff.baseValues,
+               localValues: diff.localValues });
+      }
+    });
+
+    // Supersession links as edge ops.
+    var baseEdges = linkEdges(base), localEdges = linkEdges(local);
+    var edgeKeys = {};
+    Object.keys(baseEdges).forEach(function(k) { edgeKeys[k] = 1; });
+    Object.keys(localEdges).forEach(function(k) { edgeKeys[k] = 1; });
+    Object.keys(edgeKeys).sort().forEach(function(key) {
+      var b = baseEdges[key], l = localEdges[key];
+      if (b && l) return;
+      var edge = l || b;
+      push({ entityType: 'link', entityId: key, kind: l ? 'upsert' : 'delete',
+             baseVersion: 0,
+             patch: l ? { Kind: edge.kind, FromId: edge.fromId, ToId: edge.toId } : {},
+             label: key, baseValues: b ? { ToId: b.toId } : {},
+             localValues: l ? { ToId: l.toId } : {} });
+    });
+
+    return { ops: ops, unsupported: unsupported };
+  }
+
+  // Copy one entity from source snapshot into target (conflict resolution /
+  // folding applied ops into base). Returns a new normalised snapshot.
+  function snapshotWithEntityFrom(targetSnapshot, sourceSnapshot, op) {
+    var target = normaliseSnapshot(targetSnapshot);
+    var source = normaliseSnapshot(sourceSnapshot);
+    if (op.entityType === 'movement') {
+      target.records = target.records.filter(function(r) { return r.id !== op.entityId; });
+      source.records.forEach(function(r) { if (r.id === op.entityId) target.records.push(r); });
+    } else if (op.entityType === 'person') {
+      var names = {};
+      [target, source].forEach(function(snap) {
+        Object.keys(snap.colleaguesMeta || {}).forEach(function(name) {
+          if (str(snap.colleaguesMeta[name].personId) === op.entityId) names[name] = 1;
+        });
+      });
+      Object.keys(names).forEach(function(name) {
+        ['nicknames', 'notes', 'images', 'colleaguesMeta'].forEach(function(cat) {
+          delete target[cat][name];
+          if (source[cat][name] !== undefined) target[cat][name] = source[cat][name];
+        });
+      });
+    } else if (op.entityType === 'post') {
+      var keys = {};
+      [target, source].forEach(function(snap) {
+        Object.keys(snap.postsMeta || {}).forEach(function(key) {
+          if (str(snap.postsMeta[key].postId) === op.entityId) keys[key] = 1;
+        });
+      });
+      Object.keys(keys).forEach(function(key) {
+        ['roleNotes', 'overrides', 'postsMeta'].forEach(function(cat) {
+          delete target[cat][key];
+          if (source[cat][key] !== undefined) target[cat][key] = source[cat][key];
+        });
+      });
+    } else if (op.entityType === 'notice') {
+      var pns = {};
+      [target, source].forEach(function(snap) {
+        Object.keys(snap.noticesMeta || {}).forEach(function(pn) {
+          if (str(snap.noticesMeta[pn].noticeId) === op.entityId) pns[pn] = 1;
+        });
+      });
+      Object.keys(pns).forEach(function(pn) {
+        delete target.noticesMeta[pn];
+        if (source.noticesMeta[pn] !== undefined) target.noticesMeta[pn] = source.noticesMeta[pn];
+      });
+    } else if (op.entityType === 'link') {
+      // Links are derived from the two maps; copy both maps wholesale is
+      // wrong for other edges, so rebuild: drop edge, re-add from source.
+      var parts = String(op.entityId).split('|');
+      var kind = parts[0], fromId = parts[1], toId = parts[2];
+      function setEdge(snap, present) {
+        if (kind === 'notice') {
+          var entry = snap.supersessionLinks[fromId] || {};
+          if (present) entry.supersededByNoticeId = toId;
+          else if (entry.supersededByNoticeId === toId) delete entry.supersededByNoticeId;
+          if (Object.keys(entry).length) snap.supersessionLinks[fromId] = entry;
+          else delete snap.supersessionLinks[fromId];
+        } else {
+          var mEntry = snap.movementSupersessionLinks[fromId] || {};
+          if (present) mEntry.supersededByMovementId = toId;
+          else if (mEntry.supersededByMovementId === toId) delete mEntry.supersededByMovementId;
+          if (Object.keys(mEntry).length) snap.movementSupersessionLinks[fromId] = mEntry;
+          else delete snap.movementSupersessionLinks[fromId];
+        }
+      }
+      setEdge(target, !!linkEdges(source)[op.entityId]);
+    }
+    return normaliseSnapshot(target);
+  }
+
+  // Apply server change-feed ops onto a snapshot (load path). Returns
+  // {snapshot, needsFullSync} — photo-body changes need a full sync pre-2c
+  // because SyncOps patches redact imageData.
+  function applyChangeOps(snapshot, changeOps) {
+    var snap = normaliseSnapshot(snapshot);
+    var needsFullSync = false;
+    (changeOps || []).forEach(function(op) {
+      if (op.kind === 'snapshot' || op.entityType === 'workbook') { needsFullSync = true; return; }
+      var patch = op.patch || {};
+      if (patch.imageData !== undefined || patch.imageChanged) needsFullSync = true;
+      if (op.entityType === 'movement') {
+        var idx = -1;
+        snap.records.forEach(function(r, i) { if (r.id === op.entityId) idx = i; });
+        if (op.kind === 'delete') {
+          if (idx >= 0) snap.records.splice(idx, 1);
+          return;
+        }
+        var rec = idx >= 0 ? snap.records[idx] : normaliseRecord({ _movementId: op.entityId });
+        MOVEMENT_FIELDS.forEach(function(pair) {
+          if (patch[pair[1]] !== undefined) rec[pair[0]] = patch[pair[1]];
+        });
+        [['Superseded', 'supersededFlag'], ['Cancelled', 'cancelledFlag'], ['Acting Flag', 'actingFlag']]
+          .forEach(function(pair) {
+            if (patch[pair[0]] !== undefined) rec[pair[1]] = bool(patch[pair[0]]);
+          });
+        rec.version = parseInt(op.newVersion, 10) || rec.version;
+        if (idx < 0) snap.records.push(rec);
+      } else if (op.entityType === 'person') {
+        var name = patch.Name;
+        Object.keys(snap.colleaguesMeta).forEach(function(n) {
+          if (str(snap.colleaguesMeta[n].personId) === op.entityId) name = n;
+        });
+        if (!name) { needsFullSync = true; return; }
+        if (op.kind === 'delete') {
+          ['nicknames', 'notes', 'images', 'colleaguesMeta'].forEach(function(cat) { delete snap[cat][name]; });
+          return;
+        }
+        if (patch.Nickname !== undefined) snap.nicknames[name] = patch.Nickname;
+        if (patch.Notes !== undefined) snap.notes[name] = patch.Notes;
+        var meta = snap.colleaguesMeta[name] || { personId: op.entityId };
+        if (patch['Contact URL'] !== undefined) meta.contactUrl = patch['Contact URL'];
+        if (patch['Inferred Rank'] !== undefined) meta.inferredRank = patch['Inferred Rank'];
+        if (patch['Image Filename'] !== undefined) meta.imageFilename = patch['Image Filename'];
+        meta.version = parseInt(op.newVersion, 10) || meta.version || 0;
+        snap.colleaguesMeta[name] = meta;
+      } else if (op.entityType === 'post') {
+        var key = null;
+        Object.keys(snap.postsMeta).forEach(function(k) {
+          if (str(snap.postsMeta[k].postId) === op.entityId) key = k;
+        });
+        if (!key && patch['Post Title'] !== undefined) {
+          key = patch['Post Title'] + '||' + (patch.Department || '');
+        }
+        if (!key) { needsFullSync = true; return; }
+        if (op.kind === 'delete') {
+          ['roleNotes', 'overrides', 'postsMeta'].forEach(function(cat) { delete snap[cat][key]; });
+          return;
+        }
+        if (patch['Role Note'] !== undefined) snap.roleNotes[key] = patch['Role Note'];
+        if (patch.Status !== undefined) {
+          if (patch.Status === 'deleted') snap.overrides[key] = 'deleted';
+          else delete snap.overrides[key];
+        }
+        var pmeta = snap.postsMeta[key] || { postId: op.entityId };
+        if (patch['Rank Group'] !== undefined) pmeta.rankGroup = patch['Rank Group'];
+        if (patch.Status !== undefined) pmeta.status = patch.Status;
+        pmeta.version = parseInt(op.newVersion, 10) || pmeta.version || 0;
+        snap.postsMeta[key] = pmeta;
+      } else if (op.entityType === 'notice') {
+        var pn = patch['PN No.'];
+        Object.keys(snap.noticesMeta).forEach(function(k) {
+          if (str(snap.noticesMeta[k].noticeId) === op.entityId) pn = k;
+        });
+        if (!pn) { needsFullSync = true; return; }
+        if (op.kind === 'delete') { delete snap.noticesMeta[pn]; return; }
+        var nmeta = snap.noticesMeta[pn] || { noticeId: op.entityId };
+        if (patch.Status !== undefined) nmeta.status = patch.Status;
+        if (patch['Review Status'] !== undefined) nmeta.reviewStatus = patch['Review Status'];
+        if (patch['Source File'] !== undefined) nmeta.sourceFile = patch['Source File'];
+        if (patch['Superseded By'] !== undefined) nmeta.supersededBy = patch['Superseded By'];
+        nmeta.version = parseInt(op.newVersion, 10) || nmeta.version || 0;
+        snap.noticesMeta[pn] = nmeta;
+      } else if (op.entityType === 'link') {
+        var edgeKey = op.entityId;
+        var src = normaliseSnapshot({});
+        if (op.kind !== 'delete') {
+          var parts = String(edgeKey).split('|');
+          if (parts[0] === 'notice') src.supersessionLinks[parts[1]] = { supersededByNoticeId: parts[2] };
+          else src.movementSupersessionLinks[parts[1]] = { supersededByMovementId: parts[2] };
+        }
+        snap = snapshotWithEntityFrom(snap, src, op);
+      }
+    });
+    return { snapshot: normaliseSnapshot(snap), needsFullSync: needsFullSync };
+  }
+
   var api = {
     hashText: hashText,
     imageMarker: imageMarker,
@@ -266,6 +727,9 @@
     fingerprintSnapshot: fingerprintSnapshot,
     diffSnapshots: diffSnapshots,
     recordKey: recordKey,
+    buildOps: buildOps,
+    snapshotWithEntityFrom: snapshotWithEntityFrom,
+    applyChangeOps: applyChangeOps,
     METADATA_CATEGORIES: METADATA_CATEGORIES
   };
 
