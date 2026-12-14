@@ -48,6 +48,11 @@ let personNotes = JSON.parse(localStorage.getItem('sys_person_notes_pro')) || {}
 let postOverrides = JSON.parse(localStorage.getItem('sys_post_overrides') || '{}');
 let roleNotes = JSON.parse(localStorage.getItem('sys_role_notes_pro')) || {};
 let personImages = JSON.parse(localStorage.getItem('sys_person_images_pro')) || {};
+// Step 2c: server ImageHash is opaque (SHA-256 from GAS), so remember which
+// local body marker each server hash was seen with: name -> {hash, marker}.
+// Lets us tell "local body is the migrated Drive photo" from "stale body".
+let _photoHashByName = {};
+try { _photoHashByName = JSON.parse(localStorage.getItem('sys_photo_hashes') || '{}') || {}; } catch (e) { _photoHashByName = {}; }
 
 let actingTagOverrides = JSON.parse(localStorage.getItem('sys_acting_tag_overrides') || '{}');
 
@@ -123,6 +128,8 @@ function _localSyncSnapshot() {
                 contactUrl: rm2.contactUrl || person.contactUrl || '',
                 inferredRank: rm2.inferredRank || person.inferredRank || '',
                 imageFilename: rm2.imageFilename || '',
+                imageFileId: rm2.imageFileId || '', imageThumbFileId: rm2.imageThumbFileId || '',
+                imageHash: rm2.imageHash || '',
                 version: rm2.version || 0, imageVersion: rm2.imageVersion || 0
             };
         });
@@ -177,9 +184,29 @@ function _localSyncSnapshot() {
     Object.keys(meta.noticesMeta || {}).forEach(function(pn) {
         if (!noticesMeta[pn]) noticesMeta[pn] = meta.noticesMeta[pn];
     });
+    // A local body known to be the server's Drive photo is represented by
+    // its server-hash marker (same as the remote snapshot); a changed or
+    // unknown body stays a body, so the diff still sees the edit.
+    var snapshotImages = {};
+    Object.keys(personImages || {}).forEach(function(name) {
+        var body = personImages[name];
+        var meta = colleaguesMeta[name];
+        snapshotImages[name] = (body && meta && meta.imageHash &&
+            _bodyMatchesMeta(name, body, meta) && typeof PostgldSync !== 'undefined')
+            ? PostgldSync.serverPhotoMarker(meta.imageHash) : body;
+    });
+    // Drive photos we hold no body for still belong in the snapshot marker.
+    Object.keys(colleaguesMeta).forEach(function(name) {
+        var meta = colleaguesMeta[name];
+        if (snapshotImages[name] === undefined && meta.imageHash &&
+            !_photoDeletedLocally(name) &&
+            typeof PostgldSync !== 'undefined') {
+            snapshotImages[name] = PostgldSync.serverPhotoMarker(meta.imageHash);
+        }
+    });
     return {
         records: enriched, nicknames: personNicknames, notes: personNotes,
-        images: personImages, roleNotes: roleNotes, overrides: postOverrides,
+        images: snapshotImages, roleNotes: roleNotes, overrides: postOverrides,
         supersessionLinks: (typeof _supersessionLinks === 'object' ? _supersessionLinks : {}),
         movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object' ? _movementSupersessionLinks : {}),
         adminOverrides: (typeof _adminOverrides === 'object' ? _adminOverrides : {}),
@@ -190,9 +217,20 @@ function _localSyncSnapshot() {
 
 function _remoteSyncSnapshot(data) {
     data = data || {};
+    // Migrated people arrive with empty Image Data chunks; the photo is
+    // identified by ImageHash alone. Represent it with the server-hash
+    // marker so it compares equal to a known-matching local body.
+    var remoteImages = {};
+    Object.keys(data.images || {}).forEach(function(name) { remoteImages[name] = data.images[name]; });
+    if (typeof PostgldSync !== 'undefined') {
+        Object.keys(data.colleaguesMeta || {}).forEach(function(name) {
+            var hash = (data.colleaguesMeta[name] || {}).imageHash;
+            if (hash) remoteImages[name] = PostgldSync.serverPhotoMarker(hash);
+        });
+    }
     return {
         records: data.records || [], nicknames: data.nicknames || {}, notes: data.notes || {},
-        images: data.images || {}, roleNotes: data.roleNotes || {}, overrides: data.overrides || {},
+        images: remoteImages, roleNotes: data.roleNotes || {}, overrides: data.overrides || {},
         supersessionLinks: data.supersessionLinks || {},
         movementSupersessionLinks: data.movementSupersessionLinks || {},
         // Local-only overrides are not stored in the cloud; mirror current
@@ -204,26 +242,62 @@ function _remoteSyncSnapshot(data) {
     };
 }
 
-// ---- base snapshot persistence (IndexedDB, in-memory fallback) -------------
-function _idbBaseSnapshot(mode, value) {
-    return new Promise(function(resolve) {
+// ---- base snapshot + photo cache persistence (IndexedDB) ------------------
+// DB 'postgld-sync': v1 = kv (base snapshot). v2 adds 'photos' (Step 2c
+// Drive photo cache). Upgrade only creates missing stores; kv data and the
+// base snapshot survive. Any IDB failure falls back to in-memory Maps.
+var _syncDbPromise = null;
+function _openSyncDb() {
+    if (_syncDbPromise) return _syncDbPromise;
+    _syncDbPromise = new Promise(function(resolve) {
         try {
             if (typeof indexedDB === 'undefined') { resolve(null); return; }
-            var req = indexedDB.open('postgld-sync', 1);
-            req.onupgradeneeded = function() { req.result.createObjectStore('kv'); };
-            req.onerror = function() { resolve(null); };
+            var req = indexedDB.open('postgld-sync', 2);
+            var settled = false;
+            var done = function(db) { if (!settled) { settled = true; resolve(db); } };
+            // Another (old) tab holding v1 open can block the upgrade; do not
+            // hang the app on it — memory cache covers this session.
+            setTimeout(function() { done(null); }, 3000);
+            req.onupgradeneeded = function() {
+                var db = req.result;
+                if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+                if (!db.objectStoreNames.contains('photos')) db.createObjectStore('photos');
+            };
+            req.onblocked = function() { done(null); };
+            req.onerror = function() { done(null); };
             req.onsuccess = function() {
-                try {
-                    var db = req.result;
-                    var tx = db.transaction('kv', mode === 'put' ? 'readwrite' : 'readonly');
-                    var store = tx.objectStore('kv');
-                    var op = mode === 'put' ? store.put(value, 'baseSnapshot') : store.get('baseSnapshot');
-                    op.onsuccess = function() { resolve(op.result || null); db.close(); };
-                    op.onerror = function() { resolve(null); db.close(); };
-                } catch (e) { resolve(null); }
+                var db = req.result;
+                db.onversionchange = function() {
+                    try { db.close(); } catch (e) {}
+                    _syncDbPromise = null;
+                };
+                done(db);
             };
         } catch (e) { resolve(null); }
     });
+    return _syncDbPromise;
+}
+
+function _idbStoreOp(storeName, mode, run) {
+    return _openSyncDb().then(function(db) {
+        if (!db) return null;
+        return new Promise(function(resolve) {
+            try {
+                var tx = db.transaction(storeName, mode);
+                var op = run(tx.objectStore(storeName));
+                if (!op) { resolve(null); return; }
+                op.onsuccess = function() { resolve(op.result === undefined ? null : op.result); };
+                op.onerror = function() { resolve(null); };
+            } catch (e) { resolve(null); }
+        });
+    }).catch(function() { return null; });
+}
+
+function _idbBaseSnapshot(mode, value) {
+    if (mode === 'put') {
+        return _idbStoreOp('kv', 'readwrite', function(store) { return store.put(value, 'baseSnapshot'); });
+    }
+    return _idbStoreOp('kv', 'readonly', function(store) { return store.get('baseSnapshot'); });
 }
 
 function _storeBaseSnapshot(snapshot, revision) {
@@ -299,6 +373,586 @@ function _clearPendingOperation() {
     try { localStorage.removeItem('sys_pending_operation'); } catch (e) {}
 }
 
+
+// ---- Drive photos (Step 2c) ------------------------------------------------
+// Migrated people have empty Image Data chunks; identity is
+// colleaguesMeta[name].{imageFileId,imageHash,imageVersion} and bodies are
+// fetched lazily (GET mode=image) into an IndexedDB cache keyed
+// personId@imageVersion. personImages keeps legacy/unsaved bodies only.
+// Rendering never blocks on a fetch: placeholder first, swap src on arrival.
+var _photoMemCache = new Map();      // cacheKey -> {hash,imageVersion,thumb,full,ts}
+var _photoInflight = new Map();      // personId|kind -> Promise
+var _photoFetchFailedAt = {};        // personId|kind -> timestamp (retry throttle)
+var _photoDirtyNames = {};           // name -> true: local body is an unsaved edit
+var _photoMigrationRunning = false;
+var _PHOTO_PLACEHOLDER_SRC = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+function _markPhotoDirty(name) { if (name) _photoDirtyNames[name] = true; }
+// Unsaved local deletion: dirty with no body. Must stay visible to the diff
+// and must not render/fetch the still-on-server photo.
+function _photoDeletedLocally(name) {
+    return !!(_photoDirtyNames[name] && !personImages[name]);
+}
+function _clearPhotoDirty(name) { if (name) delete _photoDirtyNames[name]; }
+
+function _personMeta(name) {
+    var meta = (_lastRemoteMeta && _lastRemoteMeta.colleaguesMeta || {})[name];
+    if (!meta && _baseSnapshot) meta = (_baseSnapshot.colleaguesMeta || {})[name];
+    return meta || null;
+}
+
+function _personNameById(personId) {
+    var maps = [(_lastRemoteMeta && _lastRemoteMeta.colleaguesMeta) || {},
+                (_baseSnapshot && _baseSnapshot.colleaguesMeta) || {}];
+    for (var i = 0; i < maps.length; i++) {
+        var names = Object.keys(maps[i]);
+        for (var j = 0; j < names.length; j++) {
+            if (String((maps[i][names[j]] || {}).personId) === String(personId)) return names[j];
+        }
+    }
+    return '';
+}
+
+function _resolvePersonId(name) {
+    var meta = _personMeta(name);
+    if (meta && meta.personId) return String(meta.personId);
+    if (typeof PersonStore !== 'undefined') {
+        var ids = Object.keys(PersonStore);
+        for (var i = 0; i < ids.length; i++) {
+            if (PersonStore[ids[i]] && PersonStore[ids[i]].name === name) return ids[i];
+        }
+    }
+    return '';
+}
+
+function _recordPhotoHash(name, hash, body) {
+    if (!name || !hash || !body || typeof PostgldSync === 'undefined') return;
+    if (/^imghash:/.test(body)) return;
+    _photoHashByName[name] = { hash: String(hash), marker: PostgldSync.imageMarker(body) };
+    try { localStorage.setItem('sys_photo_hashes', JSON.stringify(_photoHashByName)); } catch (e) {}
+}
+
+// Is this local body the photo the server meta describes?
+function _bodyMatchesMeta(name, body, meta) {
+    if (!body || !meta || !meta.imageHash) return false;
+    if (typeof PostgldSync !== 'undefined' &&
+        PostgldSync.bodyMatchesImageHash(body, meta.imageHash)) return true;
+    var known = _photoHashByName[name];
+    return !!(known && known.hash === String(meta.imageHash) &&
+        typeof PostgldSync !== 'undefined' &&
+        known.marker === PostgldSync.imageMarker(body));
+}
+
+function _updatePersonMeta(name, updates) {
+    if (!_lastRemoteMeta) _lastRemoteMeta = { recordsById: {}, colleaguesMeta: {}, postsMeta: {}, noticesMeta: {} };
+    if (!_lastRemoteMeta.colleaguesMeta) _lastRemoteMeta.colleaguesMeta = {};
+    var meta = _lastRemoteMeta.colleaguesMeta[name] ||
+        Object.assign({}, _personMeta(name) || {}, { personId: _resolvePersonId(name) });
+    Object.assign(meta, updates || {});
+    _lastRemoteMeta.colleaguesMeta[name] = meta;
+    return meta;
+}
+
+// Fold a confirmed photo change into base + meta so the delta diff does not
+// re-send it. marker: imghash marker, '' for deleted, null to leave as-is.
+function _foldPhotoIntoBase(name, metaUpdates, marker, revision) {
+    var meta = _updatePersonMeta(name, metaUpdates);
+    if (_baseSnapshot) {
+        if (!_baseSnapshot.colleaguesMeta) _baseSnapshot.colleaguesMeta = {};
+        var baseMeta = Object.assign({}, _baseSnapshot.colleaguesMeta[name] || meta, metaUpdates || {});
+        _baseSnapshot.colleaguesMeta[name] = baseMeta;
+        if (!_baseSnapshot.images) _baseSnapshot.images = {};
+        if (marker === '') delete _baseSnapshot.images[name];
+        else if (marker) _baseSnapshot.images[name] = marker;
+        _rememberSyncBaseline(
+            (revision === undefined || revision === null) ? _tabBaseRevision : revision,
+            _baseSnapshot, _baseSnapshot);
+    }
+    return meta;
+}
+
+function _photoCacheGet(key) {
+    if (_photoMemCache.has(key)) return Promise.resolve(_photoMemCache.get(key));
+    return _idbStoreOp('photos', 'readonly', function(store) { return store.get(key); })
+        .then(function(value) {
+            if (value) _photoMemCache.set(key, value);
+            return value || null;
+        });
+}
+
+function _photoCachePut(key, value) {
+    _photoMemCache.set(key, value);
+    return _idbStoreOp('photos', 'readwrite', function(store) { return store.put(value, key); });
+}
+
+function _invalidatePersonPhoto(personId) {
+    if (!personId) return;
+    var prefix = String(personId) + '@';
+    Array.from(_photoMemCache.keys()).forEach(function(key) {
+        if (key.indexOf(prefix) === 0) _photoMemCache.delete(key);
+    });
+    Array.from(_photoInflight.keys()).forEach(function(key) {
+        if (key.indexOf(String(personId) + '|') === 0) _photoInflight.delete(key);
+    });
+    _idbStoreOp('photos', 'readonly', function(store) {
+        return store.getAllKeys ? store.getAllKeys() : null;
+    }).then(function(keys) {
+        (keys || []).forEach(function(key) {
+            if (String(key).indexOf(prefix) === 0) {
+                _idbStoreOp('photos', 'readwrite', function(store) { return store.delete(key); });
+            }
+        });
+    });
+}
+
+function _memPhotoForPerson(personId) {
+    var prefix = String(personId) + '@';
+    var found = null;
+    _photoMemCache.forEach(function(value, key) {
+        if (key.indexOf(prefix) === 0) found = value;
+    });
+    return found;
+}
+
+// Synchronous best-available body for rendering (never fetches).
+function _personPhotoSrc(name, kind) {
+    if (_photoDeletedLocally(name)) return '';
+    var meta = _personMeta(name);
+    var body = personImages[name] || '';
+    if (body && (!_photoDirtyNames[name] ? (!meta || !meta.imageHash || _bodyMatchesMeta(name, body, meta)) : true)) {
+        return body;
+    }
+    var personId = meta && meta.personId ? String(meta.personId) : _resolvePersonId(name);
+    if (personId) {
+        var cached = _memPhotoForPerson(personId);
+        if (cached && typeof PostgldSync !== 'undefined' &&
+            !PostgldSync.needsPhotoFetch(meta, cached, kind)) {
+            return kind === 'full' ? (cached.full || cached.thumb || '') : (cached.thumb || cached.full || '');
+        }
+        if (cached && kind === 'full' && cached.thumb &&
+            (!meta || !meta.imageHash || String(cached.hash || '') === String(meta.imageHash))) {
+            return cached.thumb; // show thumb while full loads
+        }
+    }
+    return '';
+}
+
+function _swapPhotoElements(personId, dataUrl) {
+    if (!personId || !dataUrl || typeof document === 'undefined') return;
+    document.querySelectorAll('[data-person-id]').forEach(function(el) {
+        if (el.getAttribute('data-person-id') !== String(personId)) return;
+        if (el.tagName === 'IMG') {
+            el.src = dataUrl;
+            el.removeAttribute('data-photo-pending');
+        } else {
+            var img = document.createElement('img');
+            img.loading = 'lazy';
+            img.decoding = 'async';
+            img.alt = '';
+            img.className = el.getAttribute('data-photo-class') || '';
+            img.setAttribute('data-person-id', String(personId));
+            img.src = dataUrl;
+            el.replaceWith(img);
+        }
+    });
+}
+
+function _gasScriptUrl() {
+    var input = document.getElementById('gdriveLink');
+    var url = input ? input.value.trim() : '';
+    if (!url) { try { url = localStorage.getItem('sys_gdrive_link') || ''; } catch (e) {} }
+    var parsed = convertGdriveLink(url);
+    return parsed && parsed.type === 'appsscript' ? parsed.url : '';
+}
+
+// Lazy fetch one person's photo (thumb for lists, full for detail).
+// Deduped while in flight; failures leave the placeholder and a later
+// render retries (throttled so render bursts do not hammer GAS).
+function _ensurePersonPhoto(name, kind) {
+    kind = kind === 'full' ? 'full' : 'thumb';
+    var meta = _personMeta(name);
+    if (!meta || typeof PostgldSync === 'undefined' || !PostgldSync.metaHasDrivePhoto(meta)) {
+        return Promise.resolve('');
+    }
+    var personId = String(meta.personId || _resolvePersonId(name) || '');
+    if (!personId) return Promise.resolve('');
+    var mem = _memPhotoForPerson(personId);
+    if (mem && !PostgldSync.needsPhotoFetch(meta, mem, kind)) {
+        var hit = kind === 'full' ? (mem.full || '') : (mem.thumb || mem.full || '');
+        if (hit) { _swapPhotoElements(personId, hit); return Promise.resolve(hit); }
+    }
+    var flightKey = personId + '|' + kind;
+    if (_photoInflight.has(flightKey)) return _photoInflight.get(flightKey);
+    if (_photoFetchFailedAt[flightKey] && Date.now() - _photoFetchFailedAt[flightKey] < 5000) {
+        return Promise.resolve('');
+    }
+    var cacheKey = PostgldSync.photoCacheKey(personId, meta.imageVersion);
+    var promise = _photoCacheGet(cacheKey).then(function(cached) {
+        if (cached && !PostgldSync.needsPhotoFetch(meta, cached, kind)) {
+            var hit2 = kind === 'full' ? (cached.full || '') : (cached.thumb || cached.full || '');
+            if (hit2) { _swapPhotoElements(personId, hit2); return hit2; }
+        }
+        var url = _gasScriptUrl();
+        if (!url) throw new Error('Apps Script 連結未設定');
+        var imgUrl = new URL(url);
+        imgUrl.searchParams.set('mode', 'image');
+        imgUrl.searchParams.set('id', personId);
+        imgUrl.searchParams.set('kind', kind);
+        return fetchAppsScript(imgUrl.toString(), { allowErrorJson: true }).then(function(result) {
+            if (!result || result.success === false) {
+                throw new Error((result && (result.message || result.error)) || '相片載入失敗');
+            }
+            var dataUrl = result.dataUrl || result.imageData || result.base64 || '';
+            if (dataUrl && dataUrl.indexOf('data:') !== 0) {
+                dataUrl = 'data:image/jpeg;base64,' + dataUrl;
+            }
+            if (!dataUrl) throw new Error('相片回應缺少 dataUrl');
+            var hash = String(result.hash || result.imageHash || meta.imageHash || '');
+            var imageVersion = parseInt(result.imageVersion, 10) || meta.imageVersion || 0;
+            var entry = Object.assign({}, cached || {}, {
+                hash: hash, imageVersion: imageVersion, ts: Date.now()
+            });
+            entry[kind] = dataUrl;
+            if (kind === 'full' && !entry.thumb) entry.thumb = dataUrl;
+            var putKey = PostgldSync.photoCacheKey(personId, imageVersion);
+            return _photoCachePut(putKey, entry).then(function() {
+                _recordPhotoHash(name, hash, kind === 'full' ? dataUrl : (entry.full || ''));
+                if ((hash && hash !== String(meta.imageHash || '')) ||
+                    (imageVersion && imageVersion !== (meta.imageVersion || 0))) {
+                    // Cloud photo moved since our meta: adopt its identity.
+                    _foldPhotoIntoBase(name, {
+                        imageHash: hash || meta.imageHash,
+                        imageVersion: imageVersion || meta.imageVersion
+                    }, hash ? PostgldSync.serverPhotoMarker(hash) : null);
+                }
+                delete _photoFetchFailedAt[flightKey];
+                _swapPhotoElements(personId, dataUrl);
+                return dataUrl;
+            });
+        });
+    }).catch(function(err) {
+        _photoFetchFailedAt[flightKey] = Date.now();
+        addLog('人物相片載入失敗（' + name + '）：' + err.message, 'info');
+        return '';
+    }).then(function(value) {
+        _photoInflight.delete(flightKey);
+        return value;
+    });
+    _photoInflight.set(flightKey, promise);
+    return promise;
+}
+
+// Avatar HTML for list/card rendering: body if held, Drive placeholder
+// (initials, data-person-id) + async thumb fetch if migrated, else initials.
+function _avatarHtml(name, imgClass, placeholderClass, placeholderTag) {
+    var tag = placeholderTag || 'span';
+    var initial = escapeHtml((name || '?')[0] || '?');
+    var src = _personPhotoSrc(name, 'thumb');
+    var meta = _personMeta(name);
+    var personId = meta && meta.personId ? String(meta.personId) : '';
+    if (src) {
+        return '<img loading="lazy" decoding="async" src="' + src + '"' +
+            (personId ? ' data-person-id="' + escapeHtml(personId) + '"' : '') +
+            ' class="' + imgClass + '" alt="">';
+    }
+    if (meta && personId && !_photoDeletedLocally(name) &&
+        typeof PostgldSync !== 'undefined' &&
+        PostgldSync.metaHasDrivePhoto(meta)) {
+        setTimeout(function() { _ensurePersonPhoto(name, 'thumb'); }, 0);
+        return '<' + tag + ' data-person-id="' + escapeHtml(personId) +
+            '" data-photo-name="' + escapeHtml(name) + '" data-photo-kind="thumb"' +
+            ' data-photo-class="' + escapeHtml(imgClass) + '" data-photo-pending="1"' +
+            ' class="' + placeholderClass + '">' + initial + '</' + tag + '>';
+    }
+    return '<' + tag + ' class="' + placeholderClass + '">' + initial + '</' + tag + '>';
+}
+
+// Merge remote image bodies into personImages without ever wiping a body
+// just because canonical chunks are empty after Drive migration.
+function _mergeRemoteImages(remoteImages, metaMap) {
+    var merged = {};
+    Object.keys(personImages || {}).forEach(function(name) { merged[name] = personImages[name]; });
+    var names = {};
+    Object.keys(remoteImages || {}).forEach(function(name) { names[name] = 1; });
+    Object.keys(metaMap || {}).forEach(function(name) { names[name] = 1; });
+    Object.keys(names).forEach(function(name) {
+        var meta = (metaMap || {})[name] || {};
+        var remoteBody = (remoteImages || {})[name] || '';
+        if (/^img:\d+:[0-9a-z]+$/.test(remoteBody)) {
+            return; // marker only (snapshot/feed): keep whatever body we hold
+        }
+        if (remoteBody && !/^imghash:/.test(remoteBody)) {
+            merged[name] = remoteBody;
+            _recordPhotoHash(name, meta.imageHash, remoteBody);
+            _clearPhotoDirty(name);
+            return;
+        }
+        if (meta.imageHash || meta.imageFileId) {
+            // Drive photo, no chunk body: keep a matching or unsaved local
+            // body; drop a stale one so it is never re-uploaded over cloud.
+            if (merged[name] && !_photoDirtyNames[name] &&
+                !_bodyMatchesMeta(name, merged[name], meta)) {
+                delete merged[name];
+            }
+            return;
+        }
+        // No Drive identity and no chunk body: photo deleted / never had one.
+        if (!_photoDirtyNames[name]) delete merged[name];
+    });
+    return merged;
+}
+
+// True when local-vs-remote difference is only photo identity format
+// (hash fields added / marker form changed by migration), not a real edit.
+function _isPhotoMetaOnlyDiff(data) {
+    if (typeof PostgldSync === 'undefined' || !data) return false;
+    try {
+        var localSnap = _localSyncSnapshot();
+        var remoteSnap = _remoteSyncSnapshot(data);
+        var diff = PostgldSync.diffSnapshots(localSnap, remoteSnap);
+        if (diff.onlyLocal || diff.onlyCloud || diff.changed) return false;
+        var cats = Object.keys(diff.metadata || {});
+        for (var i = 0; i < cats.length; i++) {
+            if (cats[i] !== 'images' && cats[i] !== 'colleaguesMeta' &&
+                diff.metadata[cats[i]] > 0) return false;
+        }
+        // Every differing image must be explained by the remote Drive hash:
+        // local body matches it, or we hold no body. A genuinely edited
+        // local photo does not match and stays a real conflict.
+        var names = {};
+        Object.keys(localSnap.images || {}).forEach(function(n) { names[n] = 1; });
+        Object.keys(remoteSnap.images || {}).forEach(function(n) { names[n] = 1; });
+        var ok = true;
+        Object.keys(names).forEach(function(name) {
+            var localMarker = PostgldSync.imageMarker((localSnap.images || {})[name] || '');
+            var remoteMarker = PostgldSync.imageMarker((remoteSnap.images || {})[name] || '');
+            if (localMarker === remoteMarker) return;
+            var meta = (data.colleaguesMeta || {})[name] || {};
+            var body = personImages[name] || '';
+            if (!meta.imageHash) { ok = false; return; }
+            if (body && !_bodyMatchesMeta(name, body, meta)) ok = false;
+            if (_photoDirtyNames[name]) ok = false;
+        });
+        return ok;
+    } catch (e) { return false; }
+}
+
+function _makeThumbDataUrl(img, maxDim) {
+    try {
+        var plan = (typeof PostgldSync !== 'undefined')
+            ? PostgldSync.planThumb(img.width, img.height, maxDim || 160)
+            : { width: img.width, height: img.height };
+        var canvas = document.createElement('canvas');
+        canvas.width = plan.width;
+        canvas.height = plan.height;
+        canvas.getContext('2d').drawImage(img, 0, 0, plan.width, plan.height);
+        return canvas.toDataURL('image/jpeg', 0.75);
+    } catch (e) { return ''; }
+}
+
+function _pendingPhotoBatch(fingerprint) {
+    try {
+        var stored = JSON.parse(localStorage.getItem('sys_pending_photo_op') || 'null');
+        if (stored && stored.id && stored.fp === fingerprint) return stored.id;
+    } catch (e) {}
+    var id = _newOperationId();
+    try {
+        localStorage.setItem('sys_pending_photo_op', JSON.stringify({ id: id, fp: fingerprint }));
+    } catch (e) {}
+    return id;
+}
+
+function _clearPendingPhotoBatch() {
+    try { localStorage.removeItem('sys_pending_photo_op'); } catch (e) {}
+}
+
+function _isUnknownActionResult(result) {
+    if (!result) return false;
+    var text = String(result.code || '') + ' ' + String(result.message || result.error || '');
+    return /UNKNOWN_ACTION|不支援的操作|unknown action/i.test(text);
+}
+
+function _postPhotoAction(url, payload) {
+    return fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify(payload), redirect: 'follow',
+        signal: AbortSignal.timeout(120000) })
+        .then(function(resp) { return resp.json().catch(function() { return {}; }); });
+}
+
+// Upload one photo straight to Drive via GAS. Returns
+// 'uploaded' | 'legacy' (old GAS / no identity: caller keeps local body for
+// the delta/snapshot path) | 'conflict' | 'error'.
+async function _uploadPersonPhoto(name, body, thumb) {
+    var personId = _resolvePersonId(name);
+    var url = _gasScriptUrl();
+    if (!personId || !url || typeof PostgldSync === 'undefined') return 'legacy';
+    var meta = _personMeta(name) || {};
+    var actor = _actorIdentity();
+    var imageHash = PostgldSync.imageMarker(body);
+    var batchId = _pendingPhotoBatch('imageUpload|' + personId + '|' + imageHash);
+    var result;
+    try {
+        result = await _postPhotoAction(url, {
+            pwd: localStorage.getItem('sys_api_pwd') || '', schemaVersion: 3,
+            action: 'imageUpload', personId: personId,
+            imageData: body, thumbData: thumb || undefined,
+            imageHash: imageHash,
+            baseImageVersion: meta.imageVersion || 0,
+            actorId: actor.actorId, actorName: actor.actorName, batchId: batchId
+        });
+    } catch (e) {
+        setGdriveStatus('⚠ 相片上載失敗（' + e.message + '）；相片保留在本機，可重新上載重試（同一 batchId 去重）。', 'text-amber-600');
+        return 'error';
+    }
+    if (result && result.success) {
+        _clearPendingPhotoBatch();
+        var newHash = String(result.imageHash || result.hash || imageHash);
+        var newVersion = parseInt(result.imageVersion, 10) ||
+            ((meta.imageVersion || 0) + 1);
+        _recordPhotoHash(name, newHash, body);
+        _foldPhotoIntoBase(name, {
+            imageHash: newHash, imageVersion: newVersion,
+            imageFileId: String(result.imageFileId || meta.imageFileId || 'drive'),
+            imageThumbFileId: String(result.imageThumbFileId || meta.imageThumbFileId || '')
+        }, PostgldSync.serverPhotoMarker(newHash), result.revision);
+        _photoCachePut(PostgldSync.photoCacheKey(personId, newVersion), {
+            hash: newHash, imageVersion: newVersion,
+            thumb: thumb || body, full: body, ts: Date.now()
+        });
+        _clearPhotoDirty(name);
+        _swapPhotoElements(personId, thumb || body);
+        setGdriveStatus('✓ 相片已上載至 Drive（' + name + '，ImageVersion ' + newVersion + '）', 'text-emerald-600');
+        return 'uploaded';
+    }
+    if (_isUnknownActionResult(result)) {
+        _clearPendingPhotoBatch();
+        setGdriveStatus('⟳ GAS 未支援 imageUpload（舊版本）；相片保留在本機，儲存時以舊格式（chunks）上載。', 'text-amber-600');
+        addLog('imageUpload unsupported by GAS; legacy photo path for ' + name, 'info');
+        return 'legacy';
+    }
+    if (result && (result.code === 'IMAGE_VERSION_CONFLICT' ||
+        /IMAGE_VERSION_CONFLICT/.test(String(result.message || '')))) {
+        _clearPendingPhotoBatch();
+        return 'conflict';
+    }
+    setGdriveStatus('⚠ 相片上載被拒：' + ((result && (result.message || result.error)) || '未知錯誤') +
+        '；相片保留在本機。', 'text-amber-600');
+    return 'error';
+}
+
+async function _deletePersonPhoto(name) {
+    var meta = _personMeta(name) || {};
+    var personId = _resolvePersonId(name);
+    var url = _gasScriptUrl();
+    var hasDrivePhoto = typeof PostgldSync !== 'undefined' &&
+        PostgldSync.metaHasDrivePhoto(meta);
+    if (!hasDrivePhoto || !personId || !url) return 'legacy';
+    var actor = _actorIdentity();
+    var batchId = _pendingPhotoBatch('imageDelete|' + personId + '|' + (meta.imageVersion || 0));
+    var result;
+    try {
+        result = await _postPhotoAction(url, {
+            pwd: localStorage.getItem('sys_api_pwd') || '', schemaVersion: 3,
+            action: 'imageDelete', personId: personId,
+            baseImageVersion: meta.imageVersion || 0,
+            actorId: actor.actorId, actorName: actor.actorName, batchId: batchId
+        });
+    } catch (e) {
+        setGdriveStatus('⚠ 相片刪除失敗（' + e.message + '）；本機相片已移除，可重新同步確認雲端狀態。', 'text-amber-600');
+        return 'error';
+    }
+    if (result && result.success) {
+        _clearPendingPhotoBatch();
+        var newVersion = parseInt(result.imageVersion, 10) ||
+            ((meta.imageVersion || 0) + 1);
+        _invalidatePersonPhoto(personId);
+        _foldPhotoIntoBase(name, {
+            imageHash: '', imageFileId: '', imageVersion: newVersion
+        }, '', result.revision);
+        _clearPhotoDirty(name);
+        setGdriveStatus('✓ Drive 相片已刪除（' + name + '）', 'text-emerald-600');
+        return 'deleted';
+    }
+    if (_isUnknownActionResult(result)) {
+        _clearPendingPhotoBatch();
+        setGdriveStatus('⟳ GAS 未支援 imageDelete（舊版本）；本機相片已移除，儲存時以舊格式同步刪除。', 'text-amber-600');
+        return 'legacy';
+    }
+    if (result && (result.code === 'IMAGE_VERSION_CONFLICT' ||
+        /IMAGE_VERSION_CONFLICT/.test(String(result.message || '')))) {
+        _clearPendingPhotoBatch();
+        return 'conflict';
+    }
+    setGdriveStatus('⚠ 相片刪除被拒：' + ((result && (result.message || result.error)) || '未知錯誤'), 'text-amber-600');
+    return 'error';
+}
+
+// Admin: migrate legacy Image Data chunks to Drive, 20 per GAS call,
+// looping until none remain (bounded). Chunks are cleared server-side only
+// after the Drive copy is verified (GAS-side guarantee).
+async function migratePhotosToDrive() {
+    if (!isAdmin() || _photoMigrationRunning) return;
+    var url = _gasScriptUrl();
+    if (!url) { showToast('請先設定 Apps Script 連結。', 'warning'); return; }
+    if (!window.confirm('將人物相片由工作表 Image Data chunks 遷移至 Google Drive？\n\n' +
+        '每批遷移 20 張；chunks 只會在 Drive 副本驗證成功後才清除。' +
+        '遷移後相片改為按需載入（lazy fetch + 本機快取）。')) return;
+    var btn = document.getElementById('migratePhotosBtn');
+    var status = document.getElementById('migratePhotosStatus');
+    _photoMigrationRunning = true;
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ 遷移相片中…'; }
+    var totalMigrated = 0, totalFailed = 0, remaining = null, batches = 0;
+    try {
+        while (batches < 50) {
+            batches++;
+            var actor = _actorIdentity();
+            var result = await _postPhotoAction(url, {
+                pwd: localStorage.getItem('sys_api_pwd') || '', schemaVersion: 3,
+                action: 'migratePhotos', limit: 20,
+                actorId: actor.actorId, actorName: actor.actorName,
+                batchId: _newOperationId()
+            });
+            if (_isUnknownActionResult(result)) {
+                throw new Error('GAS 未支援 migratePhotos（舊版本），請先部署新版 Apps Script。');
+            }
+            if (!result || result.success === false) {
+                throw new Error((result && (result.message || result.error)) || '遷移失敗');
+            }
+            var migrated = Number(result.migrated || 0);
+            var failed = Number(result.failed || 0);
+            remaining = (result.remaining === undefined || result.remaining === null)
+                ? null : Number(result.remaining);
+            totalMigrated += migrated;
+            totalFailed += failed;
+            var progress = '遷移中：第 ' + batches + ' 批，已遷移 ' + totalMigrated +
+                ' 張，失敗 ' + totalFailed + ' 張' +
+                (remaining === null ? '' : '，尚餘 ' + remaining + ' 張');
+            if (status) { status.textContent = progress; status.classList.remove('hidden'); }
+            setGdriveStatus('⟳ ' + progress, 'text-blue-500');
+            if (remaining !== null && remaining <= 0) break;
+            if (migrated === 0) break; // no progress: do not retry failures in a loop
+        }
+        var doneText = '✓ 相片遷移完成：共遷移 ' + totalMigrated + ' 張，失敗 ' +
+            totalFailed + ' 張' + (remaining === null ? '' : '，尚餘 ' + remaining + ' 張') + '。';
+        if (status) { status.textContent = doneText; status.classList.remove('hidden'); }
+        setGdriveStatus(doneText, totalFailed ? 'text-amber-600' : 'text-emerald-600');
+        addLog(doneText, 'info');
+        if (!_hasLocalSyncChanges()) {
+            await autoSyncFromGdrive(url);
+        } else {
+            setGdriveStatus(doneText + '本機有未上載改動，未自動重新同步；請儲存或手動「立即同步」取得相片清單。', 'text-amber-600');
+        }
+    } catch (e) {
+        var errText = '⚠ 相片遷移中止：' + e.message + '（已遷移 ' + totalMigrated +
+            ' 張，失敗 ' + totalFailed + ' 張）';
+        if (status) { status.textContent = errText; status.classList.remove('hidden'); }
+        setGdriveStatus(errText, 'text-red-500');
+        showToast(errText, 'error', 7000);
+    } finally {
+        _photoMigrationRunning = false;
+        if (btn) { btn.disabled = false; btn.textContent = '遷移相片到 Drive'; }
+    }
+}
 
 let _remoteSyncInProgress = false;
 let _startupSyncComplete = false;
@@ -1312,6 +1966,14 @@ function _buildCanonicalSyncSheets() {
     var colleagueRows = Object.keys(PersonStore || {}).map(function(id) {
         var person = PersonStore[id];
         var image = person.image || personImages[person.name] || '';
+        // Drive-migrated photo with no unsaved local edit: chunks stay empty
+        // (identity travels in the preserved tail columns), so a snapshot
+        // fallback does not resurrect the chunk payload.
+        var photoMeta = _personMeta(person.name);
+        if (photoMeta && photoMeta.imageFileId && !_photoDirtyNames[person.name] &&
+            (!image || _bodyMatchesMeta(person.name, image, photoMeta))) {
+            image = '';
+        }
         var chunks = Array.from({length: chunkCount}, function(_, i) { return image.slice(i * chunkSize, (i + 1) * chunkSize); });
         return [id, person.name || '', personNicknames[person.name] || person.nickname || '', person.inferredRank || 'Unknown', personNotes[person.name] || person.notes || '', person.contactUrl || '', '', ...chunks, person.createdAt || '', person.updatedAt || ''];
     });
@@ -1473,12 +2135,7 @@ function _applySnapshotToLocal(snapshot) {
     }));
     personNicknames = snap.nicknames || {};
     personNotes = snap.notes || {};
-    var mergedImages = {};
-    Object.keys(personImages || {}).forEach(function(name) { mergedImages[name] = personImages[name]; });
-    Object.keys(snap.images || {}).forEach(function(name) {
-        var v = snap.images[name];
-        if (v && !/^img:\d+:[0-9a-z]+$/.test(v)) mergedImages[name] = v;
-    });
+    var mergedImages = _mergeRemoteImages(snap.images || {}, snap.colleaguesMeta || {});
     // Drop images for persons no longer present in meta/nicknames/notes.
     var knownNames = {};
     [snap.colleaguesMeta, snap.nicknames, snap.notes].forEach(function(map) {
@@ -1579,12 +2236,14 @@ function _cloudSnapshotForConflict(entry) {
             personId: op.entityId, contactUrl: server['Contact URL'] || '',
             inferredRank: server['Inferred Rank'] || '',
             imageFilename: server['Image Filename'] || '',
+            imageFileId: server.ImageFileId || '',
+            imageHash: server.ImageHash || '',
             version: entry.conflict.serverVersion,
             imageVersion: parseInt(server.ImageVersion, 10) || 0
         };
-        // Photo marker from base/local is kept by _applySnapshotToLocal
-        // body preservation; a changed cloud photo needs a full sync.
-        if ((_baseSnapshot && _baseSnapshot.images || {})[name]) {
+        if (server.ImageHash) {
+            snap.images[name] = PostgldSync.serverPhotoMarker(server.ImageHash);
+        } else if ((_baseSnapshot && _baseSnapshot.images || {})[name]) {
             snap.images[name] = _baseSnapshot.images[name];
         }
     } else if (op.entityType === 'post') {
@@ -1650,6 +2309,14 @@ async function resolveOpConflict(index, choice) {
             return;
         }
         var newBase = PostgldSync.snapshotWithEntityFrom(_baseSnapshot || {}, _localSyncSnapshot(), op);
+        if (op.entityType === 'person' && op.patch && op.patch.imageData !== undefined) {
+            _clearPhotoDirty(op.label);
+            var keptHash = op.patch.imageData
+                ? PostgldSync.imageMarker(op.patch.imageData) : '';
+            if (keptHash) _recordPhotoHash(op.label, keptHash, op.patch.imageData);
+            _updatePersonMeta(op.label, keptHash
+                ? { imageHash: keptHash } : { imageHash: '', imageFileId: '' });
+        }
         var appliedOp = (result.applied || [])[0];
         if (appliedOp) _setEntityVersionInSnapshot(newBase, op, appliedOp.newVersion);
         _pendingOpConflicts.splice(index, 1);
@@ -1745,6 +2412,26 @@ async function _tryDeltaSave(url, manualSave, options) {
             newBase = PostgldSync.snapshotWithEntityFrom(newBase, _baseSnapshot, op);
         } else if (appliedByOpId[op.opId]) {
             _setEntityVersionInSnapshot(newBase, op, appliedByOpId[op.opId].newVersion);
+        }
+    });
+    built.ops.forEach(function(op) {
+        if (appliedByOpId[op.opId] && op.entityType === 'person' &&
+            op.patch && op.patch.imageData !== undefined) {
+            _clearPhotoDirty(op.label);
+            var appliedHash = op.patch.imageData
+                ? PostgldSync.imageMarker(op.patch.imageData) : '';
+            if (appliedHash) _recordPhotoHash(op.label, appliedHash, op.patch.imageData);
+            _updatePersonMeta(op.label, appliedHash
+                ? { imageHash: appliedHash } : { imageHash: '', imageFileId: '' });
+            Object.keys(newBase.colleaguesMeta || {}).forEach(function(nm) {
+                if (String(newBase.colleaguesMeta[nm].personId) === op.entityId) {
+                    newBase.colleaguesMeta[nm].imageHash = appliedHash;
+                    if (!appliedHash) newBase.colleaguesMeta[nm].imageFileId = '';
+                    if (appliedHash) {
+                        newBase.images[nm] = PostgldSync.serverPhotoMarker(appliedHash);
+                    }
+                }
+            });
         }
     });
     _pendingOpConflicts = built.ops
@@ -1871,6 +2558,7 @@ async function doSaveToSheets(manualSave, options) {
         }
         _clearPendingOperation();
         _lastRemoteMeta = null;
+        _photoDirtyNames = {};
         _rememberSyncBaseline(result.revision);
         _broadcastSaved(_tabBaseRevision);
         if (btn) { btn.textContent = '✓ 已儲存'; btn.disabled = false; }
@@ -1981,9 +2669,9 @@ function readRemoteData(json) {
     }
     var colleagueSheet=json.Colleagues;
     if(Array.isArray(colleagueSheet)&&colleagueSheet.length>1){
-        var ch=colleagueSheet[0].map(String); var ci={name:_remoteColumn(ch,['Name','姓名 (Name)']),nick:_remoteColumn(ch,['Nickname','暱稱 (Nickname)']),notes:_remoteColumn(ch,['Notes','人物備註','Person Remark']),imageFile:_remoteColumn(ch,['Image Filename','人物相片檔名']),personId:_remoteColumn(ch,['Person ID']),rank:_remoteColumn(ch,['Inferred Rank']),contact:_remoteColumn(ch,['Contact URL']),version:_remoteColumn(ch,['Version']),imageVersion:_remoteColumn(ch,['ImageVersion'])};
+        var ch=colleagueSheet[0].map(String); var ci={name:_remoteColumn(ch,['Name','姓名 (Name)']),nick:_remoteColumn(ch,['Nickname','暱稱 (Nickname)']),notes:_remoteColumn(ch,['Notes','人物備註','Person Remark']),imageFile:_remoteColumn(ch,['Image Filename','人物相片檔名']),personId:_remoteColumn(ch,['Person ID']),rank:_remoteColumn(ch,['Inferred Rank']),contact:_remoteColumn(ch,['Contact URL']),version:_remoteColumn(ch,['Version']),imageVersion:_remoteColumn(ch,['ImageVersion']),imageFileId:_remoteColumn(ch,['ImageFileId']),imageThumbFileId:_remoteColumn(ch,['ImageThumbFileId']),imageHash:_remoteColumn(ch,['ImageHash'])};
         var dataCols=[]; for(var c=0;c<ch.length;c++) if(/Image Data \d+|人物相片資料_\d+/.test(ch[c])) dataCols.push(c);
-        for(var cr=1;cr<colleagueSheet.length;cr++){var crow=colleagueSheet[cr];if(!Array.isArray(crow))continue;var name=String(_remoteValue(crow,ci.name)||'').trim();if(!name)continue;var img='';dataCols.forEach(function(idx){img+=String(crow[idx]||'');});result.nicknames[name]=String(_remoteValue(crow,ci.nick)||'');result.notes[name]=String(_remoteValue(crow,ci.notes)||'');result.images[name]=img;result.colleaguesMeta[name]={personId:String(_remoteValue(crow,ci.personId)||''),contactUrl:String(_remoteValue(crow,ci.contact)||''),inferredRank:String(_remoteValue(crow,ci.rank)||''),imageFilename:String(_remoteValue(crow,ci.imageFile)||''),version:parseInt(_remoteValue(crow,ci.version),10)||0,imageVersion:parseInt(_remoteValue(crow,ci.imageVersion),10)||0};}
+        for(var cr=1;cr<colleagueSheet.length;cr++){var crow=colleagueSheet[cr];if(!Array.isArray(crow))continue;var name=String(_remoteValue(crow,ci.name)||'').trim();if(!name)continue;var img='';dataCols.forEach(function(idx){img+=String(crow[idx]||'');});result.nicknames[name]=String(_remoteValue(crow,ci.nick)||'');result.notes[name]=String(_remoteValue(crow,ci.notes)||'');result.images[name]=img;result.colleaguesMeta[name]={personId:String(_remoteValue(crow,ci.personId)||''),contactUrl:String(_remoteValue(crow,ci.contact)||''),inferredRank:String(_remoteValue(crow,ci.rank)||''),imageFilename:String(_remoteValue(crow,ci.imageFile)||''),version:parseInt(_remoteValue(crow,ci.version),10)||0,imageVersion:parseInt(_remoteValue(crow,ci.imageVersion),10)||0,imageFileId:String(_remoteValue(crow,ci.imageFileId)||''),imageThumbFileId:String(_remoteValue(crow,ci.imageThumbFileId)||''),imageHash:String(_remoteValue(crow,ci.imageHash)||'')};if(img&&result.colleaguesMeta[name].imageHash)_recordPhotoHash(name,result.colleaguesMeta[name].imageHash,img);}
     }
     var postsSheet=json.Posts;
     if(Array.isArray(postsSheet)&&postsSheet.length>1){var ph=postsSheet[0].map(String);var pi={post:_remoteColumn(ph,['Post Title','職位 (Post)']),dept:_remoteColumn(ph,['Department','部門 (Department)']),status:_remoteColumn(ph,['Status','狀態 (Status)']),remark:_remoteColumn(ph,['Role Note','崗位備註 (Remark)']),postId:_remoteColumn(ph,['Post ID']),rank:_remoteColumn(ph,['Rank Group']),holder:_remoteColumn(ph,['Current Holder']),since:_remoteColumn(ph,['Current Since']),version:_remoteColumn(ph,['Version'])};for(var pr=1;pr<postsSheet.length;pr++){var prow=postsSheet[pr];if(!Array.isArray(prow))continue;var post=String(_remoteValue(prow,pi.post)||'').trim(),dept=String(_remoteValue(prow,pi.dept)||'').trim(),status=String(_remoteValue(prow,pi.status)||'').trim(),remark=String(_remoteValue(prow,pi.remark)||'').trim();if(post||dept){var key=getRoleKey(post,dept);result.postData[key]={post:post,dept:dept,status:status,remark:remark};result.roleNotes[key]=remark;result.postsMeta[key]={postId:String(_remoteValue(prow,pi.postId)||''),rankGroup:String(_remoteValue(prow,pi.rank)||''),status:status,holder:String(_remoteValue(prow,pi.holder)||''),since:_remoteDate(_remoteValue(prow,pi.since)),version:parseInt(_remoteValue(prow,pi.version),10)||0};if(status==='deleted')result.overrides[key]='deleted';}}}
@@ -2005,7 +2693,8 @@ function applyRemoteDataToLocal(data) {
     records = normaliseLocalRecordDates(data.records);
     personNicknames = data.nicknames || {};
     personNotes = data.notes || {};
-    personImages = data.images || {};
+    // Empty chunks after Drive migration must not wipe local bodies.
+    personImages = _mergeRemoteImages(data.images || {}, data.colleaguesMeta || {});
     roleNotes = data.roleNotes || {};
     postOverrides = data.overrides || {};
     if (typeof _supersessionLinks !== 'undefined') _supersessionLinks = data.supersessionLinks || {};
@@ -2086,12 +2775,22 @@ async function autoSyncFromGdrive(rawLink) {
                     var chJson = await fetchAppsScript(chUrl.toString(), { allowErrorJson: true });
                     if (chJson && chJson.success && Array.isArray(chJson.ops) && !chJson.hasMore) {
                         var appliedFeed = PostgldSync.applyChangeOps(_baseSnapshot, chJson.ops);
+                        (appliedFeed.photoInvalidations || []).forEach(function(inv) {
+                            _invalidatePersonPhoto(inv.personId);
+                        });
                         if (!appliedFeed.needsFullSync) {
                             clearTimeout(timeoutId);
                             _applySnapshotToLocal(appliedFeed.snapshot);
                             _clearSyncConflict();
                             _rememberSyncBaseline(chJson.revision, appliedFeed.snapshot, appliedFeed.snapshot);
                             _finalizeReadSync(records.length);
+                            // Refetch photos that are on screen right now.
+                            document.querySelectorAll('[data-person-id][data-photo-pending]')
+                                .forEach(function(el) {
+                                    var nm = el.getAttribute('data-photo-name') ||
+                                        _personNameById(el.getAttribute('data-person-id'));
+                                    if (nm) _ensurePersonPhoto(nm, el.getAttribute('data-photo-kind') || 'thumb');
+                                });
                             setGdriveStatus('✓ 已同步至版本 #' + chJson.revision +
                                 '（changes feed：' + chJson.ops.length + ' 項）', 'text-emerald-600');
                             return;
@@ -2112,6 +2811,12 @@ async function autoSyncFromGdrive(rawLink) {
         var localFp = _syncFingerprint();
         var localDirty = _hasLocalSyncChanges(localFp);
         var sameSnapshot = _syncFingerprint(data) === localFp;
+        if (localDirty && !sameSnapshot && _isPhotoMetaOnlyDiff(data)) {
+            // Only Drive photo identity/marker format changed (migration):
+            // adopt cloud meta, keep matching local bodies, re-baseline.
+            localDirty = false;
+            sameSnapshot = true;
+        }
         if (localDirty && !sameSnapshot) {
             _showSyncConflict(data, data.revision,
                 '本機有未上載或不同的資料；雲端版本 #' + data.revision + '（' + data.records.length + ' 筆），本機 ' + records.length + ' 筆（本分頁基於版本 #' + _tabBaseRevision + '）。請選擇採用雲端版本，或以本機版本覆蓋雲端（覆蓋前會再確認；不會逐筆合併）。');
@@ -2521,7 +3226,11 @@ function updatePersonImagePanel() {
     if (!panel || !preview || !uploadLabel || !removeBtn || !input) return;
 
     const isPerson = historyTarget.type === 'name' && historyTarget.value;
-    const img = isPerson ? (personImages[historyTarget.value] || '') : '';
+    const img = isPerson ? _personPhotoSrc(historyTarget.value, 'full') : '';
+    const photoMeta = isPerson ? _personMeta(historyTarget.value) : null;
+    const hasDrivePhoto = !!(photoMeta && !_photoDeletedLocally(historyTarget.value) &&
+        typeof PostgldSync !== 'undefined' &&
+        PostgldSync.metaHasDrivePhoto(photoMeta));
 
     if (isPerson && isAdmin()) {
         uploadLabel.classList.remove('hidden');
@@ -2547,13 +3256,31 @@ function updatePersonImagePanel() {
         input.value = '';
     }
 
-    if (img) {
-        preview.src = img;
+    if (img || hasDrivePhoto) {
+        preview.src = img || _PHOTO_PLACEHOLDER_SRC;
+        if (photoMeta && photoMeta.personId) {
+            preview.setAttribute('data-person-id', String(photoMeta.personId));
+            preview.setAttribute('data-photo-kind', 'full');
+            if (!img) preview.setAttribute('data-photo-pending', '1');
+            else preview.removeAttribute('data-photo-pending');
+        }
         panel.classList.remove('hidden');
         if (isAdmin()) removeBtn.classList.remove('hidden');
         else removeBtn.classList.add('hidden');
+        if (hasDrivePhoto) {
+            // Full-size fetch in background; thumb (if shown) swaps to full.
+            var detailName = historyTarget.value;
+            _ensurePersonPhoto(detailName, 'full').then(function(dataUrl) {
+                if (dataUrl && historyTarget.type === 'name' &&
+                    historyTarget.value === detailName) {
+                    preview.src = dataUrl;
+                    preview.removeAttribute('data-photo-pending');
+                }
+            });
+        }
     } else {
         preview.removeAttribute('src');
+        preview.removeAttribute('data-person-id');
         panel.classList.add('hidden');
         removeBtn.classList.add('hidden');
     }
@@ -2575,10 +3302,41 @@ function handlePersonImageUpload(event) {
             canvas.height = Math.round(img.height * scale);
             canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
             const compressed = canvas.toDataURL('image/jpeg', 0.75);
-            personImages[historyTarget.value] = compressed;
+            const thumb = _makeThumbDataUrl(img, 160);
+            const personName = historyTarget.value;
+            const previousBody = personImages[personName] || '';
+            personImages[personName] = compressed;
+            _markPhotoDirty(personName);
             syncPersonImages();
             updatePersonImagePanel();
-            addLog(`已保存人物相片：${historyTarget.value}（${Math.round(compressed.length/1024)}KB）`, 'info');
+            addLog(`已保存人物相片：${personName}（${Math.round(compressed.length/1024)}KB）`, 'info');
+            _uploadPersonPhoto(personName, compressed, thumb).then(function(outcome) {
+                if (outcome === 'conflict') {
+                    // Someone else changed the photo: do not overwrite.
+                    if (previousBody) personImages[personName] = previousBody;
+                    else delete personImages[personName];
+                    _clearPhotoDirty(personName);
+                    syncPersonImages();
+                    var conflictMsg = '⚠ 相片衝突：' + personName +
+                        ' 的相片已被其他人更新（ImageVersion 不符），你的相片未有上載，雲端相片未被覆蓋。正在重新同步…';
+                    setGdriveStatus(conflictMsg, 'text-amber-600');
+                    showToast(conflictMsg, 'warning', 9000);
+                    var gasUrl = _gasScriptUrl();
+                    if (gasUrl) {
+                        autoSyncFromGdrive(gasUrl).then(function() {
+                            _ensurePersonPhoto(personName, 'full');
+                            updatePersonImagePanel();
+                        });
+                    } else {
+                        updatePersonImagePanel();
+                    }
+                } else if (outcome === 'legacy') {
+                    // Old GAS / no person identity yet: delta or snapshot
+                    // save carries the body in the legacy chunk format.
+                    addLog('相片將於儲存時以舊格式上載：' + personName, 'info');
+                }
+                updatePersonImagePanel();
+            });
         };
         img.src = e.target.result;
     };
@@ -2588,12 +3346,36 @@ function handlePersonImageUpload(event) {
 function removePersonImage() {
     if (!isAdmin()) return;
     if (historyTarget.type !== 'name' || !historyTarget.value) return;
-    delete personImages[historyTarget.value];
+    const personName = historyTarget.value;
+    const previousBody = personImages[personName] || '';
+    delete personImages[personName];
+    _markPhotoDirty(personName);
     syncPersonImages();
     updatePersonImagePanel();
     const input = document.getElementById('personImageInput');
     if (input) input.value = '';
-    addLog(`已移除人物相片：${historyTarget.value}`, 'info');
+    addLog(`已移除人物相片：${personName}`, 'info');
+    _deletePersonPhoto(personName).then(function(outcome) {
+        if (outcome === 'conflict') {
+            if (previousBody) personImages[personName] = previousBody;
+            _clearPhotoDirty(personName);
+            syncPersonImages();
+            var conflictMsg = '⚠ 相片衝突：' + personName +
+                ' 的相片已被其他人更新，刪除未有執行，雲端相片未被覆蓋。正在重新同步…';
+            setGdriveStatus(conflictMsg, 'text-amber-600');
+            showToast(conflictMsg, 'warning', 9000);
+            var gasUrl = _gasScriptUrl();
+            if (gasUrl) {
+                autoSyncFromGdrive(gasUrl).then(function() {
+                    _ensurePersonPhoto(personName, 'full');
+                    updatePersonImagePanel();
+                });
+            }
+        } else if (outcome === 'legacy') {
+            addLog('相片刪除將於儲存時以舊格式同步：' + personName, 'info');
+        }
+        updatePersonImagePanel();
+    });
 }
 
 function _persistActingOverrides() {
@@ -2963,13 +3745,13 @@ function renderCurrentTable() {
     if (!mobile) {
     for (var ri = 0; ri < rows.length; ri++) {
         var r = rows[ri];
-        var img = (r.isVacant || r.isDeleted) ? '' : (personImages[r.name] || '');
         var nick = (r.isVacant || r.isDeleted) ? '' : (personNicknames[r.name] || '');
         var avatarHtml = '';
         if (!r.isVacant && !r.isDeleted) {
-            avatarHtml = img
-                ? '<img loading="lazy" decoding="async" src="' + img + '" class="w-8 h-8 rounded-full object-cover inline-block mr-2 align-middle" alt="">'
-                : '<span class="w-8 h-8 rounded-full bg-blue-100 text-blue-600 text-xs font-bold inline-flex items-center justify-center mr-2 align-middle">' + (r.name || '?')[0] + '</span>';
+            avatarHtml = _avatarHtml(r.name,
+                'w-8 h-8 rounded-full object-cover inline-block mr-2 align-middle',
+                'w-8 h-8 rounded-full bg-blue-100 text-blue-600 text-xs font-bold inline-flex items-center justify-center mr-2 align-middle',
+                'span');
         }
 
         var curRowClass = 'hover:bg-slate-50 transition-colors' + (r.isDeleted ? ' bg-slate-100/50 opacity-60' : (r.isVacant ? ' bg-amber-50/30' : (r.isFutureIncoming ? ' bg-indigo-50/50' : (r.isActing ? ' bg-purple-50/20' : ''))));
@@ -3021,7 +3803,6 @@ function renderCurrentTable() {
         var cardParts = [];
         for (var rj = 0; rj < rows.length; rj++) {
             var rc = rows[rj];
-            var cimg = (rc.isVacant || rc.isDeleted) ? '' : (personImages[rc.name] || '');
             var cn = (rc.isVacant || rc.isDeleted) ? '' : (personNicknames[rc.name] || '');
             var cav = '';
             if (rc.isDeleted) {
@@ -3029,7 +3810,10 @@ function renderCurrentTable() {
             } else if (rc.isVacant) {
                 cav = '<div class="w-10 h-10 rounded-full bg-amber-100 text-amber-600 text-sm flex items-center justify-center shrink-0"><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg></div>';
             } else {
-                cav = cimg ? '<img loading="lazy" decoding="async" src="' + cimg + '" class="w-10 h-10 rounded-full object-cover shrink-0" alt="">' : '<div class="w-10 h-10 rounded-full bg-blue-100 text-blue-600 text-sm font-bold flex items-center justify-center shrink-0">' + (rc.name || '?')[0] + '</div>';
+                cav = _avatarHtml(rc.name,
+                    'w-10 h-10 rounded-full object-cover shrink-0',
+                    'w-10 h-10 rounded-full bg-blue-100 text-blue-600 text-sm font-bold flex items-center justify-center shrink-0',
+                    'div');
             }
 
             var mobBadges = '';
@@ -3460,7 +4244,7 @@ async function importFromExcel(e) {
                 const personRemark = row['人物備註'] || row['Person Remark'] || row['Person Note'] || '';
                 const photoData = combineExcelSafeText(row, '人物相片資料_');
                 if (personName && personRemark) personNotes[personName] = personRemark;
-                if (personName && photoData) personImages[personName] = photoData;
+                if (personName && photoData) { personImages[personName] = photoData; _markPhotoDirty(personName); }
             });
         }
 
@@ -3470,7 +4254,7 @@ async function importFromExcel(e) {
             photoRows.forEach(row => {
                 const personName = row['姓名 (Name)'] || row['Name'] || '';
                 const photoData = combineExcelSafeText(row, '人物相片資料_') || row['人物相片'] || row['Person Photo'] || '';
-                if (personName && photoData) personImages[personName] = photoData;
+                if (personName && photoData) { personImages[personName] = photoData; _markPhotoDirty(personName); }
             });
         }
 
@@ -3537,7 +4321,7 @@ async function exportToExcel() {
         ])).sort((a, b) => a.localeCompare(b, 'en'));
 
         const colleagueRows = colleagueNames.map(name => {
-            const imgData = (personImages || {})[name] || '';
+            const imgData = _personPhotoSrc(name, 'full') || '';
             const imgChunks = splitExcelSafeText(imgData, 30000);
             const row = {
                 '姓名 (Name)': name,
