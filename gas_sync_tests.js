@@ -676,3 +676,153 @@ test('Step 2a schemaVersion 3 payload accepted; wrong password rejected on new m
   const bad = JSON.parse(sandbox.doGet({ parameter: { pwd: 'wrong', mode: 'snapshot' } }).getContent());
   assert.strictEqual(bad.success, false);
 });
+
+// ---- Step 2b applyOps -------------------------------------------------------
+function applyOps(sandbox, batchId, ops, extra) {
+  return post(sandbox, Object.assign({
+    pwd: 'XXXX', schemaVersion: 3, action: 'applyOps', batchId,
+    actorId: 'device-1', actorName: 'Simon', baseRevision: 0, ops
+  }, extra || {}));
+}
+
+test('Step 2b applyOps: disjoint edits apply, version bump, SyncOps feed', () => {
+  const { sandbox, ss, scriptProperties } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  const seed = post(sandbox, fullV2Payload(0));
+  assert.strictEqual(seed.revision, 1);
+
+  const res = applyOps(sandbox, 'batch-1', [
+    { opId: 'o1', entityType: 'movement', entityId: 'm0', kind: 'upsert', baseVersion: 1, patch: { 'Raw Remark': 'Delta edit' } },
+    { opId: 'o2', entityType: 'person', entityId: 'p1', kind: 'upsert', baseVersion: 1, patch: { Nickname: 'Ah Man' } }
+  ]);
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  assert.strictEqual(res.revision, 2, 'revision bumps once per batch');
+  assert.deepStrictEqual(res.applied.map((a) => a.newVersion), [2, 2]);
+  assert.deepStrictEqual(res.conflicts, []);
+  assert.strictEqual(scriptProperties.READABLES_DIRTY, '1');
+
+  const mov = ss.getSheetByName('Movements').getDataRange().getValues();
+  assert.strictEqual(mov[1][10], 'Delta edit');
+  assert.deepStrictEqual(mov[1].slice(26), [2, 'Simon', '', 'o1']);
+  const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
+  assert.strictEqual(col[1][2], 'Ah Man');
+  assert.strictEqual(col[1][17], 2);
+  assert.strictEqual(col[1][7], 'data:image/png;base64,ABC', 'photo untouched by nickname op');
+
+  const changes = get(sandbox, { mode: 'changes', since: '1' });
+  assert.strictEqual(changes.ops.length, 2);
+  assert.strictEqual(changes.ops[0].patch['Raw Remark'], 'Delta edit');
+});
+
+test('Step 2b applyOps: partial apply with per-op conflict + server entity', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  post(sandbox, fullV2Payload(0));
+  applyOps(sandbox, 'batch-a', [
+    { opId: 'a1', entityType: 'movement', entityId: 'm0', kind: 'upsert', baseVersion: 1, patch: { 'Raw Remark': 'Cloud edit' } }
+  ]);
+  const res = applyOps(sandbox, 'batch-b', [
+    { opId: 'b1', entityType: 'movement', entityId: 'm0', kind: 'upsert', baseVersion: 1, patch: { 'Raw Remark': 'Local edit' } },
+    { opId: 'b2', entityType: 'person', entityId: 'p1', kind: 'upsert', baseVersion: 1, patch: { Notes: 'disjoint' } }
+  ]);
+  assert.strictEqual(res.success, true);
+  assert.strictEqual(res.applied.length, 1, 'disjoint op still applies');
+  assert.strictEqual(res.conflicts.length, 1);
+  assert.strictEqual(res.conflicts[0].code, 'OP_CONFLICT');
+  assert.strictEqual(res.conflicts[0].serverVersion, 2);
+  assert.strictEqual(res.conflicts[0].serverEntity['Raw Remark'], 'Cloud edit');
+  const mov = ss.getSheetByName('Movements').getDataRange().getValues();
+  assert.strictEqual(mov[1][10], 'Cloud edit', 'conflicting op not applied');
+});
+
+test('Step 2b applyOps: batchId replay is idempotent', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  post(sandbox, fullV2Payload(0));
+  const ops = [{ opId: 'o1', entityType: 'movement', entityId: 'm0', kind: 'upsert', baseVersion: 1, patch: { 'Raw Remark': 'Once' } }];
+  const first = applyOps(sandbox, 'batch-replay', ops);
+  const second = applyOps(sandbox, 'batch-replay', ops);
+  assert.strictEqual(first.revision, 2);
+  assert.strictEqual(second.duplicate, true);
+  assert.strictEqual(second.revision, 2, 'replay returns stored result');
+  const mov = ss.getSheetByName('Movements').getDataRange().getValues();
+  assert.strictEqual(mov[1][26], 2, 'version bumped once only');
+  assert.strictEqual(ss.getSheetByName('SyncOps').getLastRow(), 3, 'header + snapshot + 1 op');
+});
+
+test('Step 2b applyOps: create, tombstone delete, canonical GET hides deleted', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  post(sandbox, fullV2Payload(0));
+  const created = applyOps(sandbox, 'batch-create', [
+    { opId: 'c1', entityType: 'movement', entityId: 'm-new', kind: 'upsert', baseVersion: 0,
+      patch: { Name: 'LEE Mei', 'To Post': 'SO(X)', 'To Dept': 'Dept X', 'Effective Date': '2027-03-01', 'PN No.': '3/2027' } }
+  ]);
+  assert.strictEqual(created.applied[0].newVersion, 1);
+  const del = applyOps(sandbox, 'batch-delete', [
+    { opId: 'd1', entityType: 'movement', entityId: 'm-new', kind: 'delete', baseVersion: 1, patch: {} }
+  ]);
+  assert.strictEqual(del.applied[0].newVersion, 2);
+  const mov = ss.getSheetByName('Movements').getDataRange().getValues();
+  assert.strictEqual(mov.length, 3, 'tombstone row retained');
+  assert.ok(mov[2][28], 'DeletedAt stamped');
+  const canonical = get(sandbox, { mode: 'canonical' });
+  assert.strictEqual(canonical.Movements.length, 2, 'canonical GET excludes tombstone');
+  const snap = get(sandbox, { mode: 'snapshot' });
+  assert.strictEqual(snap.Movements.length, 2, 'snapshot excludes tombstone');
+  // Edit-vs-delete: stale baseVersion conflicts with deleted server entity.
+  const stale = applyOps(sandbox, 'batch-stale', [
+    { opId: 's1', entityType: 'movement', entityId: 'm-new', kind: 'upsert', baseVersion: 1, patch: { 'Raw Remark': 'x' } }
+  ]);
+  assert.strictEqual(stale.conflicts.length, 1);
+  assert.ok(stale.conflicts[0].serverEntity.deletedAt);
+});
+
+test('Step 2b applyOps: field allowlist, unknown entity, mass-delete guard', () => {
+  const { sandbox } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  const seed = post(sandbox, movementsPayload(20, 0));
+  assert.strictEqual(seed.success, true);
+  const badField = applyOps(sandbox, 'batch-bad', [
+    { opId: 'x1', entityType: 'movement', entityId: 'm0', kind: 'upsert', baseVersion: 1, patch: { Version: 99 } }
+  ]);
+  assert.strictEqual(badField.success, false, 'Version is server-owned');
+  const badEntity = applyOps(sandbox, 'batch-bad2', [
+    { opId: 'x2', entityType: 'config', entityId: 'APP_PASSWORD', kind: 'upsert', baseVersion: 0, patch: { Value: 'hacked' } }
+  ]);
+  assert.strictEqual(badEntity.success, false, 'Config not writable via ops');
+  const unknown = applyOps(sandbox, 'batch-unknown', [
+    { opId: 'x3', entityType: 'movement', entityId: 'nope', kind: 'upsert', baseVersion: 3, patch: { 'Raw Remark': 'x' } }
+  ]);
+  assert.strictEqual(unknown.conflicts[0].reason, 'unknown-entity');
+  const delOps = [];
+  for (let i = 0; i < 11; i++) {
+    delOps.push({ opId: 'del' + i, entityType: 'movement', entityId: 'm' + i, kind: 'delete', baseVersion: 1, patch: {} });
+  }
+  const blocked = applyOps(sandbox, 'batch-mass', delOps);
+  assert.strictEqual(blocked.code, 'MASS_DELETE_BLOCKED');
+  const allowed = applyOps(sandbox, 'batch-mass-ok', delOps, { allowMassDelete: true });
+  assert.strictEqual(allowed.applied.length, 11);
+});
+
+test('Step 2b applyOps: photo op updates chunks/hash, feed redacts body; link op syncs Config', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  post(sandbox, fullV2Payload(0));
+  const body = 'data:image/jpeg;base64,' + 'Z'.repeat(50000);
+  const res = applyOps(sandbox, 'batch-photo', [
+    { opId: 'ph1', entityType: 'person', entityId: 'p1', kind: 'upsert', baseVersion: 1, patch: { imageData: body } },
+    { opId: 'lk1', entityType: 'link', entityId: 'notice|n1|n3', kind: 'upsert', baseVersion: 0,
+      patch: { Kind: 'notice', FromId: 'n1', ToId: 'n3' } }
+  ]);
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
+  assert.strictEqual(col[1].slice(7, 15).join(''), body, 'photo chunks reassemble');
+  assert.ok(col[1][23], 'ImageHash updated');
+  assert.strictEqual(col[1][24], 2, 'ImageVersion bumped');
+  const changes = get(sandbox, { mode: 'changes', since: '1' });
+  assert.ok(!JSON.stringify(changes).includes('ZZZZ'), 'changes feed redacts photo body');
+  assert.strictEqual(changes.ops[0].patch.imageChanged, true);
+  assert.ok(sandbox.getConfigValue('SUPERSESSION_LINKS').includes('n3'),
+    'Config maps rebuilt from Links after link op');
+});
