@@ -329,12 +329,12 @@ PAGE_PASSWORD    | 1234          | Page lock password (front-end only)
 
 The Apps Script `doGet` response should continue to return `Records`, `Colleagues`, and `Posts` keys so the front-end `autoSyncFromGdrive` function still works.  The front-end will receive the legacy-shaped data while the workbook internally has the richer schema.
 
-When the front-end POSTs an `overwrite` payload, the Apps Script should:
-1. Accept the old `Records`/`Colleagues`/`Posts` flat arrays
-2. Parse them into the new master sheet structure
-3. Write master sheets
-4. Regenerate readable sheets
-5. Append to Audit Log
+Historical: the front-end used to POST whole-workbook `overwrite` /
+`syncWorkbook` payloads (old `Records`/`Colleagues`/`Posts` flat arrays or
+canonical masters). **Step 3 retires that save**: plain v2 payloads are
+rejected with `V2_SAVE_RETIRED`. The same snapshot shapes are accepted only
+as the admin restore `action=restoreSnapshot` + `confirm:"RESTORE"` (see
+Step 3 below); normal save is delta `applyOps`.
 
 ### Schema Version
 
@@ -364,11 +364,11 @@ New sheets:
   (superseded), `ToId` (superseding), `Version, UpdatedBy, DeletedAt,
   LastOpId, CreatedAt, UpdatedAt`. Migrated from the Config
   `SUPERSESSION_LINKS` / `MOVEMENT_SUPERSESSION_LINKS` maps (kept in
-  Config during transition; v2 saves re-sync Links, removed edges become
+  Config during transition; restore re-syncs Links, removed edges become
   tombstones).
 - **SyncOps** — append-only change feed: `RevisionAfter, OpId, BatchId,
   EntityType, EntityId, Kind, BaseVersion, NewVersion, ActorId, ClientTs,
-  ServerTs, PatchJson`. v2 whole-workbook saves append one coarse
+  ServerTs, PatchJson`. Whole-workbook restores append one coarse
   `Kind=snapshot` entry; per-entity ops arrive with `applyOps` (Step 2b).
 - **ProcessedBatches** — idempotency (`Operation ID, Result Revision,
   Accepted Event IDs, Created At, Action`, plus appended
@@ -383,8 +383,8 @@ snapshotHash}`; `?mode=snapshot` → masters + Links at v3 width with
 Colleagues photo chunks blanked, no Config/readables;
 `?mode=changes&since=N` → SyncOps after N, or `RESYNC_REQUIRED` when the
 feed cannot cover N. Existing default/canonical/full/ping behaviour is
-unchanged; v2 `syncWorkbook`/`overwrite` saves remain accepted
-(response carries `deprecated:true`).
+unchanged. (Step 3: v2 `syncWorkbook`/`overwrite` saves are rejected
+`V2_SAVE_RETIRED` unless the `ALLOW_V2_SAVE` kill-switch is on.)
 
 ### Delta ops (Step 2b)
 
@@ -404,8 +404,54 @@ re-applying. A batch deleting >20%+10 of one entity type is
 `MASS_DELETE_BLOCKED` unless `allowMassDelete:true`. Deletes are
 tombstones; canonical/snapshot GETs and readable generation exclude
 tombstoned rows. Link ops rebuild the Config supersession maps from
-`Links` so v2 clients stay consistent. v2 `syncWorkbook` remains accepted
-(deprecated) during transition.
+`Links` so Config-map readers stay consistent. (Step 3: v2
+`syncWorkbook` is retired; see below.)
 
 ## Step 2c photo storage
-Migrated colleague photos live in Drive folder `PostgldPhotos` (`<personId>-full.jpg`, `<personId>-thumb.jpg`); Colleagues stores `ImageFileId/ImageThumbFileId/ImageHash/ImageVersion` and legacy `Image Data 1..8` are cleared only after Drive read-back verification. `GET mode=image&id=&kind=thumb|full` serves Drive with legacy-chunk fallback. v2 saves preserve Drive fields when chunks are empty; a differing legacy chunk photo clears stale fileIds.
+Migrated colleague photos live in Drive folder `PostgldPhotos` (`<personId>-full.jpg`, `<personId>-thumb.jpg`); Colleagues stores `ImageFileId/ImageThumbFileId/ImageHash/ImageVersion` and legacy `Image Data 1..8` are cleared only after Drive read-back verification. `GET mode=image&id=&kind=thumb|full` serves Drive with legacy-chunk fallback. Snapshot restores preserve Drive fields when chunks are empty and drop same-hash chunks; a differing chunk photo clears stale fileIds (Step 3 semantics below).
+
+## Step 3: v2 save retired, restore-only snapshot
+
+- Normal save is delta `applyOps` only; the frontend has no snapshot
+  fallback and stops with a clear error (no base / unsupported diff / old
+  GAS) writing nothing.
+- `POST action=syncWorkbook|overwrite` → `{success:false,
+  code:"V2_SAVE_RETIRED", currentRevision}` and nothing is written
+  (an already-processed `operationId` replay still returns its stored
+  result). Emergency kill-switch: Script Property `ALLOW_V2_SAVE=true`
+  (editor helpers `enableV2SaveTemporarily()` / `disableV2Save()`)
+  temporarily re-enables the v2 save with the old tail semantics
+  (`deprecated:true, v2SaveAllowedByKillSwitch:true` in the response).
+  While it is on, v2 saves clear tombstone rows and can orphan Drive
+  photos via differing chunks — turn it off as soon as possible.
+- `POST action=restoreSnapshot` `{confirm:"RESTORE", baseRevision (must be
+  current), sheets, supersessionLinks?, movementSupersessionLinks?,
+  auditEvents?, operationId?|batchId?, allowMassDelete?}` — admin
+  disaster-recovery overwrite. Missing/wrong confirm →
+  `RESTORE_CONFIRM_REQUIRED`. Mass-delete guard applies (sheet dropping to
+  0, or below 80% with drop >10, needs explicit `allowMassDelete:true`).
+  Canonical or legacy sheet shapes are accepted per sheet. On success:
+  revision +1, one coarse `SyncOps Kind=snapshot` entry (delta clients
+  resync), audit row, `ProcessedBatches` idempotency, response
+  `{restored:true, revision, acceptedEventIds}`.
+- Restore tail/photo/tombstone semantics: v3 tails are merged by entity
+  ID, never taken from the payload; pre-existing rows get `Version+1` and
+  `UpdatedBy/LastOpId` restore stamps (new rows `Version=1`); a row in the
+  payload is alive (`DeletedAt` cleared), a row absent from a restored
+  sheet is physically removed, sheets not in the payload are untouched.
+  Drive photo fields are preserved by person ID: empty chunks never delete
+  a Drive photo, same-hash chunks are dropped (not resurrected), differing
+  chunks replace the photo and clear stale fileIds (Drive files orphaned,
+  not trashed). Restore never hash-skips a sheet.
+- Client conflict detection is content-only (Step 3 false-banner fix):
+  fingerprint (`v3:` prefix) and snapshot diff exclude `Version` /
+  `ImageVersion` tokens, Drive photo identity and derived fields
+  (validation, notice status, post holder/since); photo presence is
+  compared, not body identity. Base snapshots still carry versions for
+  `buildOps` baseVersion. Cloud revision equal to the tab base revision
+  means local differences are unsaved edits, not a conflict banner.
+- Rollback warning: after photo migration, do not roll back to pre-2c
+  GAS/frontend — migrated photos exist only in Drive (chunks cleared).
+  Rolling GAS back to 2c re-accepts v2 saves; the Step 3 frontend stays
+  delta-only either way. Deploy order: frontend first, then GAS (see
+  deployment guide).
