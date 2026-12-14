@@ -8,8 +8,8 @@
 │  Movements · Notices · Colleagues · Posts   │
 │  Config · Audit Log                         │
 └──────────────┬──────────────────────────────┘
-               │  Apps Script regenerates on
-               │  every POST / scheduled trigger
+               │  Apps Script regenerates deferred:
+               │  5-min trigger / full-mode GET
                ▼
 ┌─────────────────────────────────────────────┐
 │  Readable Sheets  (human-readable, frozen   │
@@ -19,6 +19,8 @@
 │  Exceptions                                 │
 └─────────────────────────────────────────────┘
 ```
+
+**Step 1a note (2026-12-14):** readable sheets are regenerated deferred — a POST only marks them dirty (`READABLES_DIRTY` Script Property); a 5-minute time trigger (`regenerateReadableSheetsIfDirty`, installed by `setup()`) or a `mode=full` GET regenerates them. Formatting is applied by `setup()` only, not on routine saves. Config is server-owned: client payloads writing Config are rejected and canonical GET does not return Config. Mass-delete guard: saves wiping a non-empty sheet or dropping it below 80% (drop >10 rows) are rejected with `MASS_DELETE_BLOCKED` unless `allowMassDelete:true`.
 
 **Rule**:  Master sheets are the **source of truth**.  Readable sheets are **derived** and may be regenerated at any time.  Never edit readable sheets manually — changes would be overwritten.
 
