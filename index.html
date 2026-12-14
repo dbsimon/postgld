@@ -132,6 +132,9 @@
                                 <button onclick="saveAllToSheets(true)" class="w-full mt-1 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-2 rounded-lg transition-all">☁️ 儲存至 Sheets</button>
                                 <button id="migratePhotosBtn" onclick="migratePhotosToDrive()" class="w-full mt-1 bg-violet-50 hover:bg-violet-100 text-violet-700 text-xs font-bold py-2 rounded-lg transition-all border border-violet-200">遷移相片到 Drive</button>
                                 <div id="migratePhotosStatus" class="mt-2 text-xs text-slate-500 hidden"></div>
+                                <button id="restoreSnapshotBtn" onclick="restoreSnapshotFromLocal()" class="w-full mt-1 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold py-2 rounded-lg transition-all border border-red-200">以本機快照還原雲端（管理員）</button>
+                                <div id="restoreSnapshotStatus" class="mt-2 text-xs text-slate-500 hidden"></div>
+                                <p class="text-[10px] text-slate-400 mt-1 leading-relaxed">災難復原專用：以本機完整快照覆蓋雲端（需輸入 RESTORE 確認）。日常儲存已改為 delta，舊式整表儲存已停用。</p>
                                 <div id="gdriveSyncStatus" class="mt-2 text-xs text-slate-400 hidden"></div>
                             </div>
                             <button onclick="openManualSection(); const p=document.getElementById('menuDropdownPanel'); if(p) p.classList.add('hidden');" class="w-full text-left px-4 py-3 hover:bg-slate-50 text-sm text-slate-700 font-medium flex items-center gap-3 transition-colors">
@@ -292,10 +295,10 @@
                 </div>
                 <div id="syncConflictPanel" class="sync-conflict-panel hidden mx-4 md:mx-6 mb-5" role="alert" aria-live="assertive">
                     <div class="sync-conflict-mark">!</div>
-                    <div class="sync-conflict-content"><strong>同步衝突：本機與雲端資料不同</strong><p id="syncConflictMessage">本機與雲端資料不同。請選擇採用雲端版本，或以本機版本覆蓋雲端（覆蓋前會再確認；不會逐筆合併，雲端獨有紀錄可能被移除）。</p></div>
+                    <div class="sync-conflict-content"><strong>同步衝突：本機與雲端資料不同</strong><p id="syncConflictMessage">本機與雲端資料不同。請選擇採用雲端版本，或以本機版本還原雲端（管理員還原，需輸入 RESTORE 確認；不會逐筆合併，雲端獨有紀錄可能被移除）。</p></div>
                     <div class="sync-conflict-actions">
                         <button type="button" onclick="resolveSyncConflict('cloud')" class="conflict-cloud-btn">採用雲端版本</button>
-                        <button type="button" onclick="resolveSyncConflict('local')" class="conflict-local-btn">以本機版本覆蓋雲端</button>
+                        <button type="button" onclick="resolveSyncConflict('local')" class="conflict-local-btn">以本機版本還原雲端（管理員）</button>
                     </div>
                 </div>
                 <!-- Desktop table -->
@@ -577,7 +580,7 @@
         </div>
     </div>
 
-    <script src="login-bootstrap.js?v=2c-20261214b"></script>
+    <script src="login-bootstrap.js?v=3-20261214"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
