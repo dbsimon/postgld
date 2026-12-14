@@ -255,3 +255,6 @@ ServerTs, PatchJson`), **ProcessedBatches** gains appended
   full sync to fetch the new photo (until Step 2c Drive migration).
 - Tombstoned rows (`DeletedAt` set) are excluded from canonical/snapshot
   GET responses and readable-sheet generation, but retained in masters.
+
+## Step 2c
+`Image Data 1..8`: legacy only; empty for Drive-migrated colleagues. `ImageFileId/ImageThumbFileId`: Drive file ids. `ImageHash`: server SHA-256 of data URL. `ImageVersion`: +1 per photo upload/delete/migration, independent of entity `Version`.
