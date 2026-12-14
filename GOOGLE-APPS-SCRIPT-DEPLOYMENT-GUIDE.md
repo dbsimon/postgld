@@ -144,7 +144,19 @@ Step 2a 只改 GAS（`google_app_script.txt` v3.0-step2a），前端不用改：
 4. 確認 readable sheets 在 5 分鐘 trigger 或 `mode=full` GET 後更新。
 5. 回復方式：把部署指回上一版本即可；v3 欄位與 `Links`/`SyncOps` 留在工作簿不會影響舊版 GAS（舊版只讀寫 v2 欄位範圍，但注意舊版保存會清除 v3 欄位內容——回復後如再升級，`Version` 會重新回填 `1`）。
 
-注意：workbook revision 以 Script Properties 為權威、Config 為鏡像；不要再手改 Config 的 `WORKBOOK_REVISION` 期望它生效。`action=applyOps` 屬 Step 2b，本版未有。
+注意：workbook revision 以 Script Properties 為權威、Config 為鏡像；不要再手改 Config 的 `WORKBOOK_REVISION` 期望它生效。
+
+## Step 2b（delta applyOps）部署與驗證
+
+Step 2b 同時改 GAS（`google_app_script.txt` v3.1-step2b，新增 `POST action=applyOps`）與前端（`app.js`/`sync-utils.js`/`index.html`/`login-bootstrap.js`，cache-bust `2b-20261214`；另含 validation 顯示對齊修復，見下）。部署次序：**先 GAS、後前端**（新前端對舊 GAS 會自動 fallback 到 v2 完整快照保存，狀態列會標明 `v2 fallback`，所以次序調轉也不會壞，但 delta 要 GAS 先上）。
+
+1. 測試工作簿先行：備份後貼上新 GAS，更新 Web App 部署至新版本（同一 `/exec` URL）。`?ping=1` 應回 `version: "3.1-step2b"`。不用跑 `setup()`（schema 不變；`ProcessedBatches` 會自動加 `Result Json` 欄）。
+2. 前端推上 GitHub Pages 後 hard refresh。保存狀態列應顯示「delta：N 項改動」；改一條 remark 的上載應遠小於以往全 workbook（測試量度：單 op payload <2 KB）。
+3. 衝突行為：兩個人改不同紀錄，兩邊都應成功（partial apply）；改同一紀錄，後存者會見到逐項衝突清單（原本/本機/雲端值、雲端修改者），逐項選「採用雲端」或「保留本機」，其餘改動已上載、不受影響。不再有任何自動覆蓋。
+4. 刪除變 tombstone（`DeletedAt` 有值、行保留）；canonical/snapshot GET 不再回傳已刪除紀錄。注意：舊前端（v2 保存）若在刪除後保存，tombstone 行會被 v2 全表寫入清走——過渡期請盡快更新所有裝置前端。
+5. 載入：前端先查 `mode=revision`，無改變不下載；本機乾淨時用 `mode=changes` feed 套用改動（相片改動或 `RESYNC_REQUIRED` 時自動全量同步，相片本體不會被 snapshot 清走）。
+6. Validation 對齊修復：驗證結果改以 movementId/穩定 record key 對應紀錄，cache 過期時 lookup 前先重驗。驗證：SO/HKO → Retirement、PN 2/2022 那行不應再顯示「Missing PN No.」；C07 overlapping tenure 訊息應只出現在相關 post 的紀錄上，人名/post 與該行吻合。
+7. 回復：GAS 部署指回上一版本 + 前端 revert 即可；已套用的 delta 改動是正常資料寫入，不受回復影響。v2 `syncWorkbook` 保存仍保留（deprecated），供回復/舊裝置使用。
 
 ## 完成驗收清單
 
