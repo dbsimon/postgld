@@ -303,25 +303,25 @@ function resolveNoticeStatuses() {
     NoticeStore[noticeIds[i]].supersedesNoticeIds = [];
   }
 
+  // Single pass over movements (was: one full filter per notice).
+  var countsByNotice = {};
+  for (var mi = 0; mi < MovementStore.length; mi++) {
+    var mm = MovementStore[mi];
+    if (!mm.noticeId || !NoticeStore[mm.noticeId]) continue;
+    var entry = countsByNotice[mm.noticeId];
+    if (!entry) entry = countsByNotice[mm.noticeId] = { total: 0, cancelled: 0, superseded: 0 };
+    entry.total++;
+    if (mm.cancelledFlag) entry.cancelled++;
+    else if (mm.supersededFlag || isMovementSupersededByLink(mm.movementId)) entry.superseded++;
+  }
   for (i = 0; i < noticeIds.length; i++) {
     var nid = noticeIds[i];
-    var movs = MovementStore.filter(function(m) { return m.noticeId === nid; });
-    if (movs.length === 0) continue;
-
-    var totalCount = movs.length;
-    var cancelledCount = 0, supersededCount = 0;
-
-    for (var j = 0; j < movs.length; j++) {
-      var m = movs[j];
-      if (m.cancelledFlag) cancelledCount++;
-      else if (m.supersededFlag || isMovementSupersededByLink(m.movementId)) supersededCount++;
-    }
-
-    var nonCancelledCount = totalCount - cancelledCount;
-
-    if (cancelledCount === totalCount) {
+    var counts = countsByNotice[nid];
+    if (!counts || counts.total === 0) continue;
+    var nonCancelledCount = counts.total - counts.cancelled;
+    if (counts.cancelled === counts.total) {
       NoticeStore[nid].status = 'cancelled';
-    } else if (nonCancelledCount > 0 && supersededCount === nonCancelledCount) {
+    } else if (nonCancelledCount > 0 && counts.superseded === nonCancelledCount) {
       NoticeStore[nid].status = 'superseded';
     }
   }
@@ -519,13 +519,46 @@ function movementHasSameCore(existing, core) {
     (existing.noticeId || '') === core.noticeId;
 }
 
+// Map indexes over MovementStore (Step 1b): duplicate-core and ID lookups
+// were O(n) scans per createMovement, making seedCanonicalFromFlat O(n^2).
+// The index is rebuilt whenever the store array identity or length changes
+// outside createMovement; createMovement itself keeps it up to date.
+var _movementCoreIndex = null;
+var _movementIdIndex = null;
+var _movementIndexRef = null;
+var _movementIndexSize = -1;
+
+function _movementCoreKey(core) {
+  return JSON.stringify([
+    core.personId || '', core.fromPostId || '', core.fromDeptId || '',
+    core.toPostId || '', core.toDeptId || '', core.effectiveDateKey || '',
+    core.noticeId || ''
+  ]);
+}
+
+function _ensureMovementIndex() {
+  if (_movementCoreIndex && _movementIndexRef === MovementStore &&
+      _movementIndexSize === MovementStore.length) {
+    return;
+  }
+  _movementCoreIndex = new Map();
+  _movementIdIndex = new Set();
+  for (var i = 0; i < MovementStore.length; i++) {
+    var m = MovementStore[i];
+    var key = _movementCoreKey(m);
+    if (!_movementCoreIndex.has(key)) _movementCoreIndex.set(key, m);
+    if (m.movementId) _movementIdIndex.add(m.movementId);
+  }
+  _movementIndexRef = MovementStore;
+  _movementIndexSize = MovementStore.length;
+}
+
 function createUniqueMovementId(seed) {
+  _ensureMovementIndex();
   var movementId = hashId(seed);
   var suffix = 1;
 
-  while (MovementStore.some(function(movement) {
-    return movement.movementId === movementId;
-  })) {
+  while (_movementIdIndex.has(movementId)) {
     movementId = hashId(seed + '|' + suffix++);
   }
 
@@ -555,10 +588,10 @@ function createMovement(flatRec, sourceType) {
     noticeId: notice.noticeId
   };
 
-  for (var i = 0; i < MovementStore.length; i++) {
-    if (movementHasSameCore(MovementStore[i], core)) {
-      return updateMovementFromFlat(MovementStore[i], flatRec, sourceType);
-    }
+  _ensureMovementIndex();
+  var existingCore = _movementCoreIndex.get(_movementCoreKey(core));
+  if (existingCore && movementHasSameCore(existingCore, core)) {
+    return updateMovementFromFlat(existingCore, flatRec, sourceType);
   }
 
   /*
@@ -577,9 +610,7 @@ function createMovement(flatRec, sourceType) {
     core.noticeId
   ]);
   var importedMovementId = String(flatRec._movementId || '').trim();
-  var importedIdIsTaken = importedMovementId && MovementStore.some(function(movement) {
-    return movement.movementId === importedMovementId;
-  });
+  var importedIdIsTaken = importedMovementId && _movementIdIndex.has(importedMovementId);
   var movementId = importedMovementId && !importedIdIsTaken
     ? importedMovementId
     : createUniqueMovementId(seed);
@@ -630,6 +661,12 @@ function createMovement(flatRec, sourceType) {
   };
 
   MovementStore.push(mov);
+  if (_movementCoreIndex && _movementIndexRef === MovementStore) {
+    var newKey = _movementCoreKey(mov);
+    if (!_movementCoreIndex.has(newKey)) _movementCoreIndex.set(newKey, mov);
+    if (mov.movementId) _movementIdIndex.add(mov.movementId);
+    _movementIndexSize = MovementStore.length;
+  }
   return mov;
 }
 
@@ -879,26 +916,46 @@ function getAllPersons() {
 }
 
 function getValidationSummary() {
-  if (typeof validateAllRecords === 'function' && typeof records !== 'undefined') {
-    var full = validateAllRecords(records, { adminOverride: adminOverrides });
-    var total   = full.summary.total;
-    var ok      = full.summary.ok;
-    var warn    = full.summary.warning;
-    var err     = full.summary.error;
-    var issues  = [];
-    full.results.forEach(function(r) {
+  // Prefer the app's validation cache (Step 1b): renderCurrentTable calls
+  // this on every render/search, and revalidating everything each time was
+  // the main typing lag. Falls back to a full validation only when no cache
+  // exists yet (e.g. data-model used standalone in tests).
+  var cache = null;
+  try { cache = (typeof _validationCache !== 'undefined') ? _validationCache : null; } catch (e) { cache = null; }
+  var unreviewed = 0;
+  for (var ui = 0; ui < MovementStore.length; ui++) {
+    if (MovementStore[ui].reviewStatus === 'unreviewed') unreviewed++;
+  }
+  if (cache && cache.summary && cache.results) {
+    var issues = [];
+    cache.results.forEach(function(r) {
       if (r.issues && r.issues.length) {
-        issues.push({ index: r.index, person: records[r.index] ? records[r.index].name : '', issues: r.issues.map(function(i) { return '[' + i.ruleId + '] ' + i.message; }), severity: r.severity, overridden: r.overridden });
+        issues.push({ index: r.index, person: (typeof records !== 'undefined' && records[r.index]) ? records[r.index].name : '', issues: r.issues.map(function(i) { return '[' + i.ruleId + '] ' + i.message; }), severity: r.severity, overridden: r.overridden });
       }
     });
-    return { total: total, ok: ok, warning: warn, error: err, errorsBlocking: full.errorsBlocking, unreviewed: MovementStore.filter(function(m) { return m.reviewStatus === 'unreviewed'; }).length, issues: issues };
+    return { total: cache.summary.total, ok: cache.summary.ok, warning: cache.summary.warning,
+      error: cache.summary.error, errorsBlocking: cache.errorsBlocking,
+      unreviewed: unreviewed, issues: issues };
   }
-  var total   = MovementStore.length;
-  var ok      = MovementStore.filter(function(m) { return m.validationStatus === 'ok'; }).length;
-  var warn    = MovementStore.filter(function(m) { return m.validationStatus === 'warning'; }).length;
-  var err     = MovementStore.filter(function(m) { return m.validationStatus === 'error'; }).length;
-  var unreviewed = MovementStore.filter(function(m) { return m.reviewStatus === 'unreviewed'; }).length;
-  return { total: total, ok: ok, warning: warn, error: err, unreviewed: unreviewed, issues: [], errorsBlocking: err };
+  if (typeof validateAllRecords === 'function' && typeof records !== 'undefined') {
+    var full = validateAllRecords(records, { adminOverride: adminOverrides });
+    var fullIssues = [];
+    full.results.forEach(function(r) {
+      if (r.issues && r.issues.length) {
+        fullIssues.push({ index: r.index, person: records[r.index] ? records[r.index].name : '', issues: r.issues.map(function(i) { return '[' + i.ruleId + '] ' + i.message; }), severity: r.severity, overridden: r.overridden });
+      }
+    });
+    return { total: full.summary.total, ok: full.summary.ok, warning: full.summary.warning,
+      error: full.summary.error, errorsBlocking: full.errorsBlocking,
+      unreviewed: unreviewed, issues: fullIssues };
+  }
+  var ok = 0, warn = 0, err = 0;
+  for (var vi = 0; vi < MovementStore.length; vi++) {
+    if (MovementStore[vi].validationStatus === 'ok') ok++;
+    else if (MovementStore[vi].validationStatus === 'warning') warn++;
+    else if (MovementStore[vi].validationStatus === 'error') err++;
+  }
+  return { total: MovementStore.length, ok: ok, warning: warn, error: err, unreviewed: unreviewed, issues: [], errorsBlocking: err };
 }
 
 function syncCanonicalStores(recordsArray) {
