@@ -130,6 +130,8 @@
                                 </div>
                                 <button onclick="testGdriveLink()" class="w-full mt-1 bg-slate-50 hover:bg-slate-100 text-slate-500 text-xs font-bold py-2 rounded-lg transition-all">🔍 診斷連結</button>
                                 <button onclick="saveAllToSheets(true)" class="w-full mt-1 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-2 rounded-lg transition-all">☁️ 儲存至 Sheets</button>
+                                <button id="migratePhotosBtn" onclick="migratePhotosToDrive()" class="w-full mt-1 bg-violet-50 hover:bg-violet-100 text-violet-700 text-xs font-bold py-2 rounded-lg transition-all border border-violet-200">遷移相片到 Drive</button>
+                                <div id="migratePhotosStatus" class="mt-2 text-xs text-slate-500 hidden"></div>
                                 <div id="gdriveSyncStatus" class="mt-2 text-xs text-slate-400 hidden"></div>
                             </div>
                             <button onclick="openManualSection(); const p=document.getElementById('menuDropdownPanel'); if(p) p.classList.add('hidden');" class="w-full text-left px-4 py-3 hover:bg-slate-50 text-sm text-slate-700 font-medium flex items-center gap-3 transition-colors">
@@ -575,7 +577,7 @@
         </div>
     </div>
 
-    <script src="login-bootstrap.js?v=1b-20261214"></script>
+    <script src="login-bootstrap.js?v=2c-20261214"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
