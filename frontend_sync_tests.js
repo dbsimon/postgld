@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3i-20261215'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3i-20261215'));
+  assert.ok(bootstrap.includes("'3j-20261215'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3j-20261215'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1343,4 +1343,30 @@ test('departure: AI prompt + import wiring for remark-only departures (source)',
     'deterministic synthesis wired into import, deduped vs existing records');
   assert.ok(app.includes('_findAiImportIndex(normalized)'),
     'departure-aware upsert match');
+});
+
+test('date-fix: _remoteDate converts UTC instants to Hong Kong date (source + behaviour)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const start = app.indexOf('function _remoteDate(value)');
+  assert.ok(start >= 0);
+  const src = app.slice(start, app.indexOf('\n}\n', start) + 3);
+  const ctx = {
+    formatEffectiveDate: (v) => {
+      const s = String(v);
+      const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (iso) return iso[3] + '.' + iso[2] + '.' + iso[1];
+      const dmy = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+      if (dmy) return dmy[1].padStart(2, '0') + '.' + dmy[2].padStart(2, '0') + '.' + dmy[3];
+      return s;
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(src, ctx);
+  // 1 Apr 2027 00:00 HKT as serialised by older GAS.
+  assert.strictEqual(ctx._remoteDate('2027-03-31T16:00:00.000Z'), '01.04.2027');
+  assert.strictEqual(ctx._remoteDate('2027-04-01'), '01.04.2027', 'date-only unchanged');
+  assert.strictEqual(ctx._remoteDate('1.4.2027'), '1.4.2027', 'text cell unchanged');
+  assert.ok(app.includes('sys_base_snapshot_hash'), 'drift hash stored');
+  assert.ok(app.includes('_hashDrift'), 'revision shortcut gated on hash');
+  assert.ok(app.includes('_manualSheetDrift'), 'same-revision retention gated on hash');
 });
