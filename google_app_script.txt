@@ -65,6 +65,7 @@ var ALLOWED_WRITE_SHEETS = ['Movements', 'Notices', 'Colleagues', 'Posts',
 var SETUP_DONE_KEY = 'SETUP_DONE_SCHEMA_2';
 var SCHEMA_V3_MIGRATED_KEY = 'SCHEMA_V3_MIGRATED';
 var TITLE_COLUMN_MIGRATED_KEY = 'TITLE_COLUMN_MIGRATED';
+var ID_BACKFILL_MIGRATED_KEY = 'ID_BACKFILL_MIGRATED';
 var WORKBOOK_REVISION_PROP = 'WORKBOOK_REVISION';
 var SERVER_SCHEMA_VERSION = 3;
 var READABLES_DIRTY_KEY = 'READABLES_DIRTY';
@@ -1859,7 +1860,8 @@ function recordProcessedOperation_(operationId, revision, acceptedEventIds, acti
 
 function ensureSchemaV3_() {
   if (getProp_(SCHEMA_V3_MIGRATED_KEY) === '1' &&
-      getProp_(TITLE_COLUMN_MIGRATED_KEY) === '1') return false;
+      getProp_(TITLE_COLUMN_MIGRATED_KEY) === '1' &&
+      getProp_(ID_BACKFILL_MIGRATED_KEY) === '1') return false;
   migrateToSchemaV3_();
   return true;
 }
@@ -1873,6 +1875,13 @@ function ensureSchemaV3_() {
  * stamps SCHEMA_VERSION=3. Does not bump the workbook revision: the
  * entity data itself is unchanged.
  */
+function newEntityId_() {
+  if (typeof Utilities !== 'undefined' && Utilities.getUuid) {
+    return Utilities.getUuid();
+  }
+  return 'id-' + hashIdLocal(String(Date.now()) + '|' + Math.random());
+}
+
 function migrateToSchemaV3_() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   ensureAllMasterSheets();
@@ -1900,6 +1909,7 @@ function migrateToSchemaV3_() {
     }
   }
 
+  var totalIdsBackfilled = 0;
   for (var i = 0; i < ENTITY_SHEETS.length; i++) {
     var name = ENTITY_SHEETS[i];
     var sheet = ss.getSheetByName(name);
@@ -1921,6 +1931,31 @@ function migrateToSchemaV3_() {
       var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
       var tails = [];
       var changed = false;
+      // ID backfill: legacy rows with a blank ID (col A) cannot be
+      // targeted by delta ops — an edit to one blocked the whole save
+      // ('movements without ID changed', 2026-12-15). Assign a UUID to
+      // every non-empty row lacking one, and to later duplicates of an
+      // ID (first row keeps it, so existing references stay valid).
+      // Idempotent: rows with a unique ID are never touched.
+      var seenIds = {};
+      var idColumn = [];
+      var idsChanged = false;
+      for (var ir = 0; ir < data.length; ir++) {
+        var rowHasContent = data[ir].some(function(v) {
+          return v !== '' && v !== null && v !== undefined;
+        });
+        var curId = data[ir][0] === null || data[ir][0] === undefined
+          ? '' : String(data[ir][0]).trim();
+        if (rowHasContent && (!curId || seenIds[curId])) {
+          curId = newEntityId_();
+          data[ir][0] = curId;
+          idsChanged = true;
+          totalIdsBackfilled++;
+        }
+        if (curId) seenIds[curId] = 1;
+        idColumn.push([curId]);
+      }
+      if (idsChanged) sheet.getRange(2, 1, idColumn.length, 1).setValues(idColumn);
       for (var r = 0; r < data.length; r++) {
         var tail = [];
         for (var c = 0; c < v3Cols.length; c++) {
@@ -1955,11 +1990,30 @@ function migrateToSchemaV3_() {
   if (!getProp_(WORKBOOK_REVISION_PROP)) {
     setProp_(WORKBOOK_REVISION_PROP, String(getWorkbookRevision()));
   }
+  if (totalIdsBackfilled > 0) {
+    // Clients must learn the new IDs: without a revision bump their
+    // revision pre-check says "no change" and id-less edits stay
+    // unsaveable. Coarse snapshot-kind SyncOps entry forces a fresh
+    // snapshot on the changes feed (needsFullSync).
+    var backfillRevision = getWorkbookRevision() + 1;
+    setWorkbookRevision_(backfillRevision);
+    appendSyncOp_({
+      revisionAfter: backfillRevision,
+      opId: 'id-backfill-' + backfillRevision,
+      batchId: 'id-backfill-' + backfillRevision,
+      entityType: 'workbook', entityId: '', kind: 'snapshot',
+      baseVersion: backfillRevision - 1, newVersion: backfillRevision,
+      actorId: 'migration', clientTs: '',
+      patch: { action: 'id-backfill', count: totalIdsBackfilled }
+    });
+    setProp_(READABLES_DIRTY_KEY, '1');
+  }
   if (getConfigValue('SCHEMA_VERSION') !== '3') {
     setConfigValue('SCHEMA_VERSION', '3', 'Workbook schema version');
   }
   setProp_(SCHEMA_V3_MIGRATED_KEY, '1');
   setProp_(TITLE_COLUMN_MIGRATED_KEY, '1');
+  setProp_(ID_BACKFILL_MIGRATED_KEY, '1');
 }
 
 /**
@@ -3331,7 +3385,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.5-title-field',
+        version: '3.6-id-backfill',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
@@ -3798,7 +3852,7 @@ function setup() {
       ' — authorise Drive access and re-run setup(), or it will be ' +
       'created on the first photo upload. Setup otherwise complete.';
   }
-  Logger.log('Posting Manager v3.5 (title field) setup complete: schema v3 migration + formatting + 5-min readable refresh trigger. ' + photosNote);
+  Logger.log('Posting Manager v3.6 (ID backfill) setup complete: schema v3 migration + formatting + 5-min readable refresh trigger. ' + photosNote);
   return { success: true, photosFolderId: photosFolderId, note: photosNote };
 }
 
