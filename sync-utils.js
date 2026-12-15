@@ -85,6 +85,39 @@
 
   function barePersonName(name) { return stripTitlePrefix(name); }
 
+  // Canonical colleague title (稱謂): stored/displayed separately from the
+  // bare name; never part of identity. Known titles canonicalise
+  // (ms. -> Ms, MRS -> Mrs); free text is kept trimmed as entered.
+  var TITLE_CANON = { miss:'Miss', ms:'Ms', mrs:'Mrs', mr:'Mr', dr:'Dr', madam:'Madam' };
+  function normaliseTitle(title) {
+    var t = str(title).trim().replace(/\s+/g, ' ').replace(/^\(|\)$/g, '').trim();
+    if (!t) return '';
+    var key = t.toLowerCase().replace(/\.$/, '');
+    return TITLE_CANON[key] || t;
+  }
+  // Title carried by a combined name in any recognised form, else ''.
+  function extractTitle(name) {
+    var n = str(name).trim().replace(/\s+/g, ' ');
+    if (!n) return '';
+    var m = n.match(/^\(\s*(miss|ms|mrs|mr|dr|madam)\.?\s*\)\s+\S/i) ||
+            n.match(/^(miss|ms|mrs|mr|dr|madam)\.?\s+\S/i) ||
+            n.match(/\S[,\s]+\(?\s*(miss|ms|mrs|mr|dr|madam)\.?\s*\)?\s*$/i);
+    if (!m) return '';
+    // 'Miss' alone / suffix-only fragments are not a title+name pair.
+    if (!stripTitlePrefix(n) || stripTitlePrefix(n) === n) return '';
+    return normaliseTitle(m[1]);
+  }
+  function splitTitleName(name) {
+    return { title: extractTitle(name), name: stripTitlePrefix(name) };
+  }
+  // Display form: 'Miss CHAN Wai-man'. Explicit title wins; otherwise a
+  // title embedded in the name is used. Bare only when unknown.
+  function composeDisplayName(title, name) {
+    var bare = stripTitlePrefix(name);
+    var t = normaliseTitle(title) || extractTitle(name);
+    return t && bare ? t + ' ' + bare : bare;
+  }
+
   // Case/space/punctuation-insensitive identity key of the bare name:
   // 'Miss CHAN Wai-man' = 'Ms. Chan Wai man' = 'CHAN Wai-man'.
   function personIdentityKey(name) {
@@ -246,6 +279,20 @@
       var winnerMeta = metaOf(ranked[0]);
       if (winnerMeta.version !== undefined) meta.version = winnerMeta.version;
       if (winnerMeta.imageVersion !== undefined) meta.imageVersion = winnerMeta.imageVersion;
+      // Title: explicit meta value (canonical row first via ranked fill)
+      // wins; otherwise derive from a variant key ('Miss CHAN…' row).
+      meta.title = normaliseTitle(meta.title);
+      if (!meta.title) delete meta.title;
+      // Derived-from-variant-key title is display/backfill hint only,
+      // kept apart from the explicit stored title so old-GAS snapshots
+      // (no Title column) are not mistaken for Title support.
+      delete meta.titleDerived;
+      if (!meta.title) {
+        for (var ti = 0; ti < ranked.length; ti++) {
+          var derived = extractTitle(ranked[ti]);
+          if (derived) { meta.titleDerived = derived; break; }
+        }
+      }
       if (Object.keys(meta).length) out.colleaguesMeta[display] = meta;
       ['nicknames', 'notes'].forEach(function(cat) {
         for (var i = 0; i < ranked.length; i++) {
@@ -324,7 +371,7 @@
                      'imageThumbFileId', 'imageHash',
                      // Derived from the title prefix (Miss vs Ms): identity
                      // noise, never a content difference.
-                     'inferredRank'],
+                     'inferredRank', 'titleDerived'],
     postsMeta: ['version', 'holder', 'since'],
     noticesMeta: ['version']
   };
@@ -518,6 +565,10 @@
       nickname: str((snap.nicknames || {})[name]),
       notes: str((snap.notes || {})[name]),
       contactUrl: meta ? str(meta.contactUrl) : '',
+      title: meta ? (normaliseTitle(meta.title) || normaliseTitle(meta.titleDerived)) : '',
+      // Presence of the property means the server snapshot carried the
+      // Title column (new GAS); absent = old GAS, do not patch Title.
+      titleSupported: !!(meta && Object.prototype.hasOwnProperty.call(meta, 'title')),
       inferredRank: meta ? str(meta.inferredRank) : '',
       imageFilename: meta ? str(meta.imageFilename) : '',
       imageMarker: str((snap.images || {})[name]),
@@ -662,8 +713,19 @@
       // (Miss -> Unknown/Ms churn would be a spurious op every save).
       var diff = metaPatch(
         [['nickname', 'Nickname'], ['notes', 'Notes'], ['contactUrl', 'Contact URL'],
-         ['imageFilename', 'Image Filename']],
+         ['title', 'Title'], ['imageFilename', 'Image Filename']],
         b, l);
+      // Old GAS has no Title column and would reject the whole batch on
+      // the unknown field: only patch Title when the base snapshot proves
+      // server support, or the caller explicitly says so. The title stays
+      // local (personTitles) and syncs after the GAS deploy + re-sync.
+      var titleOk = options.titleFieldSupported === true ||
+        (b && b.titleSupported);
+      if (!titleOk) {
+        delete diff.patch.Title;
+        delete diff.baseValues.Title;
+        delete diff.localValues.Title;
+      }
       if (!b) { diff.patch.Name = name; diff.localValues.Name = name; }
       var photoChanged = (b ? b.imageMarker : '') !== l.imageMarker;
       if (photoChanged && /^imghash:/.test(l.imageMarker)) {
@@ -930,6 +992,7 @@
         if (patch.Notes !== undefined) snap.notes[name] = patch.Notes;
         var meta = snap.colleaguesMeta[name] || { personId: op.entityId };
         if (patch['Contact URL'] !== undefined) meta.contactUrl = patch['Contact URL'];
+        if (patch.Title !== undefined) meta.title = normaliseTitle(patch.Title);
         if (patch['Inferred Rank'] !== undefined) meta.inferredRank = patch['Inferred Rank'];
         if (patch['Image Filename'] !== undefined) meta.imageFilename = patch['Image Filename'];
         if (patch.imageChanged || patch.imageHash !== undefined || patch.ImageHash !== undefined) {
@@ -1158,6 +1221,10 @@
   var api = {
     stripTitlePrefix: stripTitlePrefix,
     barePersonName: barePersonName,
+    normaliseTitle: normaliseTitle,
+    extractTitle: extractTitle,
+    splitTitleName: splitTitleName,
+    composeDisplayName: composeDisplayName,
     personIdentityKey: personIdentityKey,
     samePersonName: samePersonName,
     canonicalPersonMaps: canonicalPersonMaps,
