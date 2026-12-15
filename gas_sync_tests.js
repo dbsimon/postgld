@@ -1000,7 +1000,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.8-departure');
+  assert.strictEqual(ping.version, '3.9-date-fix');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1715,7 +1715,7 @@ test('ID backfill: blank/duplicate IDs in all masters get UUIDs, idempotent', ()
   assert.deepStrictEqual(mov.getDataRange().getValues().slice(1).map((r) => r[0]), ids);
   // Ping reports the new version.
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.8-departure');
+  assert.strictEqual(ping.version, '3.9-date-fix');
 });
 
 test('busy: readable trigger skips when lock held, keeps dirty flag, tryLock(0)', () => {
@@ -1840,7 +1840,7 @@ test('departure migration: legacy fake-post rows converted, idempotent, revision
   const mig2 = sandbox.migrateToSchemaV3_();
   assert.strictEqual(mig2.departuresConverted, 0);
   assert.strictEqual(parseInt(scriptProperties.WORKBOOK_REVISION, 10), revBefore + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.8-departure');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.9-date-fix');
 });
 
 test('departure applyOps: type/reason patch stored, destination cleared server-side', () => {
@@ -1860,4 +1860,30 @@ test('departure applyOps: type/reason patch stored, destination cleared server-s
   assert.strictEqual(mov[1][31], 'Resignation');
   assert.strictEqual(mov[1][4], '', 'To Post cleared by server');
   assert.strictEqual(mov[1][5], '', 'To Dept cleared by server');
+});
+
+test('date-fix: Date cells serialise as local dd.MM.yyyy, manual edit changes hash', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  const rev = seedMovements(sandbox, 2);
+  // Simulate a genuine Sheet Date cell (restore wrote Date objects) and a
+  // manual correction in the Sheet: 1 Apr 2027.
+  const mov = ss.getSheetByName('Movements');
+  mov.getRange(2, 7, 1, 1).setValue(new Date(2027, 3, 1));
+  const canon = get(sandbox, { mode: 'canonical' });
+  assert.strictEqual(canon.Movements[1][6], '1.4.2027',
+    'canonical GET must not emit a UTC instant for a date-only cell');
+  const snap = get(sandbox, { mode: 'snapshot' });
+  assert.strictEqual(snap.Movements[1][6], '1.4.2027');
+  assert.ok(canon.snapshotHash && snap.snapshotHash);
+  assert.strictEqual(canon.snapshotHash, snap.snapshotHash);
+  const revBefore = get(sandbox, { mode: 'revision' });
+  assert.strictEqual(revBefore.revision, rev);
+  assert.strictEqual(revBefore.snapshotHash, canon.snapshotHash);
+  // Manual Sheet edit: revision unchanged, content hash must change.
+  mov.getRange(2, 7, 1, 1).setValue(new Date(2027, 3, 8));
+  const revAfter = get(sandbox, { mode: 'revision' });
+  assert.strictEqual(revAfter.revision, rev, 'manual edit does not bump revision');
+  assert.notStrictEqual(revAfter.snapshotHash, revBefore.snapshotHash,
+    'manual Sheet edit detected by content hash');
+  assert.strictEqual(get(sandbox, { mode: 'canonical' }).Movements[1][6], '8.4.2027');
 });
