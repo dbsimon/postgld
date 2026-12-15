@@ -649,7 +649,7 @@ test('Step 2a migration: v3 columns, Version backfill, Links, SyncOps, idempoten
 
   const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
   assert.deepStrictEqual(col[0].slice(17),
-    ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId', 'ImageFileId', 'ImageThumbFileId', 'ImageHash', 'ImageVersion']);
+    ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId', 'ImageFileId', 'ImageThumbFileId', 'ImageHash', 'ImageVersion', 'Title']);
   assert.strictEqual(col[1][17], 1);
   assert.ok(col[1][23], 'ImageHash computed for existing photo');
   assert.strictEqual(col[1][24], 1, 'ImageVersion 1 when photo present');
@@ -988,7 +988,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.4-name-identity');
+  assert.strictEqual(ping.version, '3.5-title-field');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1039,7 +1039,8 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   // Canonical GET carries the v3 tail incl. ImageFileId, chunks empty.
   const canonical = get(sandbox, { mode: 'canonical' });
   assert.strictEqual(canonical.Colleagues[0][21], 'ImageFileId');
-  assert.strictEqual(canonical.Colleagues[1].length, 25);
+  assert.strictEqual(canonical.Colleagues[1].length, 26, 'v3 tail + Title');
+  assert.strictEqual(canonical.Colleagues[0][25], 'Title');
   assert.strictEqual(canonical.Colleagues[1][21], res.imageFileId);
   assert.strictEqual(canonical.Colleagues[1].slice(7, 15).join(''), '');
   // Snapshot unchanged: no bodies, fileId/hash present.
@@ -1589,4 +1590,81 @@ test('applyOps person create: title variant of existing colleague conflicts, no 
       baseVersion: 0, patch: { Name: 'LEE Mei-ling', Nickname: '' } }
   ]);
   assert.strictEqual(res2.applied.length, 1, JSON.stringify(res2));
+});
+
+test('Title field: migration adds Title column, backfills latest movement title', () => {
+  const { sandbox, ss, scriptProperties } = createMockGasEnv();
+  // Pre-Title workbook: v3 tail without Title, bare colleague names,
+  // movements carrying Miss (2021) then Ms (2025).
+  const tail = ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId'];
+  const colTail = tail.concat(['ImageFileId', 'ImageThumbFileId', 'ImageHash', 'ImageVersion']);
+  const movSheet = ss.insertSheet('Movements');
+  const movRows = [MOV_HEADERS.concat(tail),
+    movementRow(0).concat([1, '', '', '']),
+    movementRow(1).concat([1, '', '', ''])];
+  movRows[1][1] = 'Miss CHAN Wai-man'; movRows[1][6] = '2021-02-01';
+  movRows[2][1] = 'Ms CHAN Wai-man'; movRows[2][6] = '2025-03-01';
+  movSheet.getRange(1, 1, movRows.length, movRows[0].length).setValues(movRows);
+  const colSheet = ss.insertSheet('Colleagues');
+  const colRows = [COL_HEADERS.concat(colTail),
+    colleagueRow('p1', 'CHAN Wai-man', '').concat([1, '', '', '', '', '', '', 0]),
+    colleagueRow('p2', 'Miss LEE Mei-ling', '').concat([1, '', '', '', '', '', '', 0])];
+  colSheet.getRange(1, 1, colRows.length, colRows[0].length).setValues(colRows);
+  scriptProperties.SCHEMA_V3_MIGRATED = '1';
+
+  get(sandbox, { mode: 'canonical' }); // auto-migrate on GET
+  const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
+  const titleIdx = col[0].indexOf('Title');
+  assert.ok(titleIdx > 0, 'Title column added: ' + col[0].join(','));
+  assert.strictEqual(col[1][titleIdx], 'Ms', 'latest movement title wins (Miss 2021 -> Ms 2025)');
+  assert.strictEqual(col[2][titleIdx], 'Miss', 'backfilled from colleague Name prefix');
+  assert.strictEqual(scriptProperties.TITLE_COLUMN_MIGRATED, '1');
+  // Idempotent: second GET keeps values.
+  get(sandbox, { mode: 'canonical' });
+  const col2 = ss.getSheetByName('Colleagues').getDataRange().getValues();
+  assert.strictEqual(col2[1][titleIdx], 'Ms');
+});
+
+test('Title field: applyOps Title patch, identity bare, identical patch no-op', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  const seedPayload = fullV2Payload(0); // p1 CHAN Tai-man
+  seedPayload.sheets.Movements[1][1] = 'CHAN Tai-man';
+  seedPayload.sheets.Movements[1][6] = '2020-12-01';
+  seedPayload.sheets.Posts = [
+    ['Post ID','Post Title','Department','Rank Group','Status','Role Note','Current Holder','Current Since','Created At','Updated At'],
+    ['tp','EO(2)','Div B','OTHER','active','','CHAN Tai-man','01.12.2020','','']
+  ];
+  post(sandbox, seedPayload);
+  const res = applyOps(sandbox, 'batch-title', [
+    { opId: 't1', entityType: 'person', entityId: 'p1', kind: 'upsert',
+      baseVersion: 1, patch: { Title: 'mr' } }
+  ]);
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  assert.strictEqual(res.applied.length, 1);
+  let col = ss.getSheetByName('Colleagues').getDataRange().getValues();
+  const titleIdx = col[0].indexOf('Title');
+  assert.strictEqual(col[1][titleIdx], 'Mr', 'canonicalised');
+  assert.strictEqual(col[1][1], 'CHAN Tai-man', 'Name stays bare');
+  // Identical resend no-ops.
+  const again = applyOps(sandbox, 'batch-title-2', [
+    { opId: 't2', entityType: 'person', entityId: 'p1', kind: 'upsert',
+      baseVersion: 1, patch: { Title: 'Mr' } }
+  ]);
+  assert.strictEqual(again.applied[0].noop, true, JSON.stringify(again));
+  assert.strictEqual(again.revision, res.revision);
+  // Name variant patch splits into bare Name + Title, same colleague.
+  const variant = applyOps(sandbox, 'batch-title-3', [
+    { opId: 't3', entityType: 'person', entityId: 'p1', kind: 'upsert',
+      baseVersion: 2, patch: { Name: 'Dr CHAN Tai-man' } }
+  ]);
+  assert.strictEqual(variant.applied.length, 1, JSON.stringify(variant));
+  col = ss.getSheetByName('Colleagues').getDataRange().getValues();
+  assert.strictEqual(col.length, 2, 'no duplicate colleague');
+  assert.strictEqual(col[1][1], 'CHAN Tai-man');
+  assert.strictEqual(col[1][titleIdx], 'Dr');
+  // Readable Current View shows title + name.
+  get(sandbox, { mode: 'full' }); // regenerates dirty readables
+  const cur = ss.getSheetByName('Current View').getDataRange().getValues();
+  assert.ok(cur.flat().includes('Dr CHAN Tai-man'), JSON.stringify(cur));
 });
