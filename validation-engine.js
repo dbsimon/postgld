@@ -50,6 +50,16 @@ function normalizeKey(str) {
   return (str || '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+// Person identity ignores title prefixes (Miss/Ms/Mrs/Mr/Dr): the same
+// colleague under different titles is one person for C01/C02/C03/C07.
+function personNormalizeKey(name) {
+  if (typeof personIdentityKey === 'function') return personIdentityKey(name || '');
+  var n = String(name || '').trim().replace(/\s+/g, ' ')
+    .replace(/^\(\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)\s*/i, '')
+    .replace(/^(?:miss|ms|mrs|mr|dr|madam)\.?\s+/i, '');
+  return n.toLowerCase().replace(/[^a-z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+}
+
 // ---- single-record validation ----------------------------------------------
 
 /**
@@ -135,7 +145,7 @@ function buildRecordIndex(records) {
 
   for (var i = 0; i < records.length; i++) {
     var r = records[i];
-    var nk = normalizeKey(r.name || '');
+    var nk = personNormalizeKey(r.name || '');
     var pk = normalizeKey(r.to_post || '');
     var dk = normalizeKey(r.to_dept || '');
     var dateK = valParseDateKey(r.date || '');
@@ -268,14 +278,14 @@ function _isActiveValidationRecord(rec) {
 
 function _hasEndedPostTenure(idx, priorIndex, postKey, untilDateKey) {
   var prior = idx.all[priorIndex];
-  var priorName = normalizeKey(prior.name || '');
+  var priorName = personNormalizeKey(prior.name || '');
   var priorDateKey = valParseDateKey(prior.date || '');
   var departures = idx.byFromPost[postKey] || [];
   for (var d = 0; d < departures.length; d++) {
     var departureIndex = departures[d];
     var departure = idx.all[departureIndex];
     var departureDateKey = valParseDateKey(departure.date || '');
-    if (normalizeKey(departure.name || '') !== priorName) continue;
+    if (personNormalizeKey(departure.name || '') !== priorName) continue;
     if (!departureDateKey || departureDateKey < priorDateKey || departureDateKey > untilDateKey) continue;
     if (!_isActiveValidationRecord(departure)) continue;
     if (_validationRemarkType(departure) === 'no-pay-leave') continue;
@@ -313,7 +323,7 @@ function validateAllRecords(records, options) {
   var activeSignatureFirst = {};
   records.forEach(function(r, ri) {
     if (!activeFlags[ri]) return;
-    var sig0 = normalizeKey(r.name || '') + '||' + normalizeKey(r.to_post || '') + '||' +
+    var sig0 = personNormalizeKey(r.name || '') + '||' + normalizeKey(r.to_post || '') + '||' +
       normalizeKey(r.to_dept || '') + '||' + valParseDateKey(r.date || '') + '||' +
       (r.posting_notice || '').trim().toLowerCase();
     if (activeSignatureFirst[sig0] === undefined) activeSignatureFirst[sig0] = ri;
@@ -333,7 +343,7 @@ function validateAllRecords(records, options) {
 
     // ---- C01: Duplicate movement detection --------------------------------
     // Check if another record has the same signature
-    var nk = normalizeKey(rec.name || '');
+    var nk = personNormalizeKey(rec.name || '');
     var pk = normalizeKey(rec.to_post || '');
     var dk = normalizeKey(rec.to_dept || '');
     var dateK = valParseDateKey(rec.date || '');
@@ -373,7 +383,7 @@ function validateAllRecords(records, options) {
         var holdersOnDate = {};
         for (var p = 0; p < postDayRecs.length; p++) {
           var pi = postDayRecs[p];
-          holdersOnDate[normalizeKey(records[pi].name || '')] = true;
+          holdersOnDate[personNormalizeKey(records[pi].name || '')] = true;
         }
         if (Object.keys(holdersOnDate).length > 1) {
           // Check if this is a supersession — one PN supersedes another
@@ -402,7 +412,7 @@ function validateAllRecords(records, options) {
           if (priorIndex === i) continue;
           var prior = records[priorIndex];
           var priorDateKey = valParseDateKey(prior.date || '');
-          if (!priorDateKey || priorDateKey >= dateK || normalizeKey(prior.name || '') === nk) continue;
+          if (!priorDateKey || priorDateKey >= dateK || personNormalizeKey(prior.name || '') === nk) continue;
           if (!_isActiveValidationRecord(prior)) continue;
           var priorType = _validationRemarkType(prior);
           if (priorType === 'acting' || priorType === 'continue-acting' || priorType === 'fill-temporary-post' || priorType === 'no-pay-leave' || priorType === 'transfer-out' || priorType === 'retitled' || priorType === 'redeployed' || priorType === 'cease-acting') continue;
@@ -498,7 +508,7 @@ function validateAllRecords(records, options) {
 // instead, and verify the key matches before returning a result.
 function validationRecordKey(rec) {
   rec = rec || {};
-  return [normalizeKey(rec.name || ''), valParseDateKey(rec.date || rec.dateISO || ''),
+  return [personNormalizeKey(rec.name || ''), valParseDateKey(rec.date || rec.dateISO || ''),
     normalizeKey(rec.posting_notice || ''), normalizeKey(rec.to_post || ''),
     normalizeKey(rec.to_dept || ''), normalizeKey(rec.from_post || ''),
     normalizeKey(rec.from_dept || '')].join('||');
