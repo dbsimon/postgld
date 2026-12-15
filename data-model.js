@@ -17,14 +17,54 @@ function hashId(str) {
 
 // ---- normalisation helpers -----------------------------------------------
 
-function normalisePersonName(name) {
-  var n = (name || '').trim().replace(/\s+/g, ' ');
-  var m = n.match(/^(.+),\s*(Miss|Ms|Mr\.?|Mrs|Dr\.?|Madam)\s*$/i);
-  if (m) {
-    var title = m[2].replace(/\.$/, '');
-    return title.charAt(0).toUpperCase() + title.slice(1).toLowerCase() + ' ' + m[1].trim();
+// Colleague identity is the bare name: posting notices prefix the same
+// person inconsistently (Miss/Ms/Mrs/Mr/Dr). Titles never distinguish
+// people. Keep in sync with sync-utils.js stripTitlePrefix/personIdentityKey.
+function stripTitlePrefix(name) {
+  var n = String(name == null ? '' : name).trim().replace(/\s+/g, ' ');
+  if (!n) return '';
+  var m = n.match(/^(.+?)[,\s]+\(?\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)?\s*$/i);
+  if (m && /[A-Za-z\u00C0-\u024F\u4E00-\u9FFF]/.test(m[1]) &&
+      !/^(?:miss|ms|mrs|mr|dr|madam)\.?$/i.test(m[1].trim())) {
+    n = m[1].trim().replace(/,$/, '').trim();
   }
+  n = n.replace(/^\(\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)\s*/i, '').trim();
+  var stripped = n.replace(/^(?:miss|ms|mrs|mr|dr|madam)\.?\s+/i, '').trim();
+  if (stripped && /[A-Za-z\u00C0-\u024F\u4E00-\u9FFF]/.test(stripped)) n = stripped;
   return n;
+}
+
+function barePersonName(name) { return stripTitlePrefix(name); }
+
+function personIdentityKey(name) {
+  return stripTitlePrefix(name).toLowerCase()
+    .replace(/[^a-z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+}
+
+function samePersonName(a, b) {
+  var ka = personIdentityKey(a), kb = personIdentityKey(b);
+  return !!ka && ka === kb;
+}
+
+// Value from a name-keyed map (nicknames/notes/images) by identity, so a
+// photo stored under 'Miss CHAN…' is found for 'Ms CHAN…' / 'CHAN…'.
+function personMapValue(map, name) {
+  if (!map) return undefined;
+  if (map[name] !== undefined && map[name] !== '') return map[name];
+  var bare = stripTitlePrefix(name);
+  if (map[bare] !== undefined && map[bare] !== '') return map[bare];
+  var keys = Object.keys(map);
+  for (var i = 0; i < keys.length; i++) {
+    if (samePersonName(keys[i], name) && map[keys[i]] !== '' &&
+        map[keys[i]] !== undefined && map[keys[i]] !== null) {
+      return map[keys[i]];
+    }
+  }
+  return map[name];
+}
+
+function normalisePersonName(name) {
+  return stripTitlePrefix(name);
 }
 
 function normaliseDeptName(name) {
@@ -402,24 +442,32 @@ function dumpSupersessionLinks() {
 
 function createPerson(name, meta) {
   meta = meta || {};
-  var norm = normalisePersonName(name);
-  var id = hashId(norm.toLowerCase());
+  var norm = normalisePersonName(name);  // bare name (display + identity)
+  // Local canonical ID derives from the identity key only, so Miss/Ms
+  // variants are one PersonStore entry. The persisted Colleagues Person
+  // ID is resolved in the sync layer (existing server ID wins there);
+  // this ID is the identity for genuinely new colleagues.
+  var id = hashId(personIdentityKey(name));
   if (PersonStore[id]) {
-    if (meta.nickname)  PersonStore[id].nickname  = meta.nickname;
-    if (meta.notes)     PersonStore[id].notes     = meta.notes;
-    if (meta.image)     PersonStore[id].image     = meta.image;
+    if (meta.nickname && !PersonStore[id].nickname) PersonStore[id].nickname = meta.nickname;
+    if (meta.notes && !PersonStore[id].notes)       PersonStore[id].notes    = meta.notes;
+    if (meta.image && !PersonStore[id].image)       PersonStore[id].image    = meta.image;
+    if (name && PersonStore[id].aliases.indexOf(name) === -1) {
+      PersonStore[id].aliases.push(name);
+    }
     return PersonStore[id];
   }
-  var rank = deduceRankFromName(norm);
   PersonStore[id] = {
     personId:  id,
     name:      norm,
     nameRaw:   name,
+    aliases:   name ? [name] : [],
     nickname:  meta.nickname  || '',
     notes:     meta.notes     || '',
     image:     meta.image     || '',
     contactUrl: buildDirectoryUrlForPerson(norm, ''),
-    inferredRank:  rank,
+    // Title is not a rank and varies per notice: never derive from it.
+    inferredRank:  'Unknown',
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString()
   };
@@ -570,7 +618,7 @@ function createMovement(flatRec, sourceType) {
   flatRec.date = formatEffectiveDate(flatRec.dateISO);
   sourceType = sourceType || 'manual';
 
-  var person     = createPerson(flatRec.name,  { nickname: personNicknames[flatRec.name], notes: personNotes[flatRec.name], image: personImages[flatRec.name] });
+  var person     = createPerson(flatRec.name,  { nickname: personMapValue(personNicknames, flatRec.name), notes: personMapValue(personNotes, flatRec.name), image: personMapValue(personImages, flatRec.name) });
   var fromPost   = flatRec.from_post ? createPost(flatRec.from_post) : null;
   var fromDept   = flatRec.from_dept ? createDept(flatRec.from_dept) : null;
   var toPost     = flatRec.to_post   ? createPost(flatRec.to_post)   : null;
@@ -788,22 +836,17 @@ function seedCanonicalFromFlat(recordsArray) {
 }
 
 function applyMetadata() {
-  var allNames = new Set();
-  for (var id in PersonStore) { allNames.add(PersonStore[id].name); }
-  allNames.forEach(function(name) {
-    if (personNicknames[name]) {
-      var pid = hashId(normalisePersonName(name).toLowerCase());
-      if (PersonStore[pid]) PersonStore[pid].nickname = personNicknames[name];
-    }
-    if (personNotes[name]) {
-      var pid2 = hashId(normalisePersonName(name).toLowerCase());
-      if (PersonStore[pid2]) PersonStore[pid2].notes = personNotes[name];
-    }
-    if (personImages[name]) {
-      var pid3 = hashId(normalisePersonName(name).toLowerCase());
-      if (PersonStore[pid3]) PersonStore[pid3].image = personImages[name];
-    }
-  });
+  // Identity-keyed: metadata stored under any title variant applies to
+  // the one canonical person.
+  for (var id in PersonStore) {
+    var p = PersonStore[id];
+    var nick = personMapValue(personNicknames, p.name);
+    if (nick && !p.nickname) p.nickname = nick;
+    var notes = personMapValue(personNotes, p.name);
+    if (notes && !p.notes) p.notes = notes;
+    var image = personMapValue(personImages, p.name);
+    if (image && !p.image) p.image = image;
+  }
   for (var key in roleNotes) {
     var parts = key.split('||');
     var pid = hashId(normalisePostTitle(parts[0]).toLowerCase());
@@ -863,6 +906,13 @@ function _persistPersonImagesIfChanged() {
 function syncMetadataToLegacy() {
   for (var id in PersonStore) {
     var p = PersonStore[id];
+    // Canonical bare-name keys; drop title-variant duplicates locally so
+    // the maps converge on one entry per colleague.
+    [personNicknames, personNotes, personImages].forEach(function(map) {
+      Object.keys(map).forEach(function(k) {
+        if (k !== p.name && samePersonName(k, p.name)) delete map[k];
+      });
+    });
     if (p.nickname) personNicknames[p.name] = p.nickname;
     if (p.notes)    personNotes[p.name]    = p.notes;
     if (p.image)    personImages[p.name]   = p.image;
@@ -878,8 +928,7 @@ function syncMetadataToLegacy() {
 }
 
 function findMovementsByPersonName(name) {
-  var norm = normalisePersonName(name).toLowerCase();
-  var pid = hashId(norm);
+  var pid = hashId(personIdentityKey(name));
   return MovementStore.filter(function(m) { return m.personId === pid; });
 }
 
