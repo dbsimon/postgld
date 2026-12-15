@@ -988,7 +988,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.3-step3');
+  assert.strictEqual(ping.version, '3.4-name-identity');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1566,4 +1566,27 @@ test('applyOps: patch identical to server is no-op apply, not conflict', () => {
   assert.strictEqual(genuine.applied.length, 0);
   assert.strictEqual(genuine.conflicts.length, 1);
   assert.strictEqual(genuine.conflicts[0].code, 'OP_CONFLICT');
+});
+
+test('applyOps person create: title variant of existing colleague conflicts, no duplicate row', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  post(sandbox, fullV2Payload(0)); // Colleagues: p1 'CHAN Tai-man'
+  const res = applyOps(sandbox, 'batch-identity', [
+    { opId: 'o1', entityType: 'person', entityId: 'local-hash-9', kind: 'upsert',
+      baseVersion: 0, patch: { Name: 'Mr CHAN Tai-man', Nickname: 'Dup' } }
+  ]);
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  assert.strictEqual(res.applied.length, 0);
+  assert.strictEqual(res.conflicts.length, 1);
+  assert.strictEqual(res.conflicts[0].reason, 'identity-exists');
+  assert.strictEqual(res.conflicts[0].serverEntity['Person ID'], 'p1');
+  const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
+  assert.strictEqual(col.length, 2, 'no duplicate colleague row created');
+  // A genuinely new colleague still creates normally.
+  const res2 = applyOps(sandbox, 'batch-identity-2', [
+    { opId: 'o2', entityType: 'person', entityId: 'p-new', kind: 'upsert',
+      baseVersion: 0, patch: { Name: 'LEE Mei-ling', Nickname: '' } }
+  ]);
+  assert.strictEqual(res2.applied.length, 1, JSON.stringify(res2));
 });
