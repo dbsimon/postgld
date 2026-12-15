@@ -263,7 +263,15 @@ function _localSyncSnapshot() {
     var metaRecords = meta.recordsById || {};
     var enriched = (records || []).map(function(r) {
         var m = (typeof _resolveCanonicalMovement === 'function') ? _resolveCanonicalMovement(r) : null;
-        var id = r._movementId || (m && m.movementId) || '';
+        // Never borrow the canonical store's derived hash ID: for a
+        // Sheet row with a blank Movement ID that hash is unknown to
+        // the server, so the record looked like a brand-new create
+        // (duplicate row) or, when title-variant names broke canonical
+        // resolution, an id-less "changed" record blocking every save.
+        // Locally created records carry a real _movementId from
+        // creation (ensureRecordMeta); id-less here means legacy/server
+        // blank-ID, which buildOps classifies by core content.
+        var id = r._movementId || '';
         var rm = (id && metaRecords[id]) || {};
         var notice = (m && typeof NoticeStore !== 'undefined' && NoticeStore[m.noticeId]) || null;
         return {
@@ -1208,7 +1216,7 @@ function _getCanonicalMovementIndex() {
     for (var i = 0; i < MovementStore.length; i++) {
         var m = MovementStore[i];
         var pn = NoticeStore[m.noticeId] ? String(NoticeStore[m.noticeId].noticeNumber || '').trim() : '';
-        var name = PersonStore[m.personId] ? String(PersonStore[m.personId].name || '') : '';
+        var name = PersonStore[m.personId] ? _bareName(PersonStore[m.personId].name || '') : '';
         var key = pn + '\0' + name;
         var bucket = idx.get(key);
         if (!bucket) { bucket = []; idx.set(key, bucket); }
@@ -1222,7 +1230,10 @@ function _getCanonicalMovementIndex() {
 
 function _resolveCanonicalMovement(record) {
     if (!record || typeof MovementStore === 'undefined') return null;
-    var recName = (record.name || '').trim();
+    // Bare name: records may still carry a title variant ('Miss CHAN…')
+    // while the canonical person is bare ('CHAN…'); identity ignores
+    // the title, so resolution must too.
+    var recName = _bareName(record.name || '');
     var recDate = record.date || '';
     var recPn   = (record.posting_notice || '').trim();
     var recFromPost = (record.from_post || '').trim();
@@ -2659,10 +2670,43 @@ async function _tryDeltaSave(url, manualSave, options) {
         titleFieldSupported: _titleFieldSupported(),
         idGen: function() { return _newOperationId(); }
     });
+    // Stamp deterministic IDs assigned to legacy id-less local creations
+    // onto the records themselves, so a retry (or a later edit) targets
+    // the same Movement ID instead of creating a second row.
+    var stampedIds = false;
+    (built.idAssignments || []).forEach(function(a) {
+        for (var ri = 0; ri < records.length; ri++) {
+            if (!records[ri]._movementId &&
+                PostgldSync.movementCoreKey(records[ri]) === a.coreKey) {
+                records[ri]._movementId = a.entityId;
+                stampedIds = true;
+                break;
+            }
+        }
+    });
+    if (stampedIds) {
+        try { localStorage.setItem('sys_posting_records_pro', JSON.stringify(records)); } catch (e) {}
+    }
+    // Genuine edits/deletes of id-less server rows cannot delta-sync
+    // until GAS backfills Movement IDs, but they must not block
+    // unrelated ops: save what can be saved, keep those edits local
+    // (and out of the new base, below), and say exactly what remains.
+    var idlessDetails = built.unsupportedDetails || [];
+    var onlyIdlessUnsupported = built.unsupported.length > 0 &&
+        idlessDetails.length === built.unsupported.length;
+    var partialIdlessNote = '';
     if (built.unsupported.length) {
-        addLog('Delta save blocked (unsupported diff: ' + built.unsupported.join('; ') + ')', 'info');
-        throw new Error('部分改動無法以 delta 儲存（' + built.unsupported.join('; ') +
-            '），資料未被儲存。請「立即同步」後重試；如屬災難復原，請用設定內的「管理員還原」。');
+        if (onlyIdlessUnsupported && built.ops.length) {
+            partialIdlessNote = built.unsupported.join('；');
+            addLog('Delta partial save; id-less edits held local: ' + partialIdlessNote, 'info');
+        } else {
+            addLog('Delta save blocked (unsupported diff: ' + built.unsupported.join('; ') + ')', 'info');
+            throw new Error('部分改動無法以 delta 儲存（' + built.unsupported.join('；') +
+                '），資料未被儲存，改動仍保留在本機。' +
+                (onlyIdlessUnsupported
+                    ? '請部署最新 GAS（會自動補回 Movement ID）後「立即同步」，再重新儲存該等改動。'
+                    : '請「立即同步」後重試；如屬災難復原，請用設定內的「管理員還原」。'));
+        }
     }
     var auditEvents = _unsyncedAuditEvents();
     if (!built.ops.length && !auditEvents.length) {
@@ -2756,6 +2800,25 @@ async function _tryDeltaSave(url, manualSave, options) {
             });
         }
     });
+    if (partialIdlessNote) {
+        // Held-local id-less edits/deletes must not fold into the new
+        // base (that would mark them saved and a later sync could
+        // overwrite them): base keeps the server id-less rows as-is.
+        newBase.records = newBase.records.filter(function(r) { return r.id; });
+        PostgldSync.normaliseSnapshot(_baseSnapshot).records.forEach(function(r) {
+            if (!r.id) newBase.records.push(r);
+        });
+        (built.idAssignments || []).forEach(function(a) {
+            var createdRec = Object.assign({}, a.record, { id: a.entityId });
+            var appliedCreate = built.ops.filter(function(op) {
+                return op.entityId === a.entityId && appliedByOpId[op.opId];
+            })[0];
+            if (appliedCreate) {
+                createdRec.version = appliedByOpId[appliedCreate.opId].newVersion || createdRec.version;
+            }
+            newBase.records.push(createdRec);
+        });
+    }
     _pendingOpConflicts = built.ops
         .filter(function(op) { return conflictByOpId[op.opId]; })
         .map(function(op) { return { op: op, conflict: conflictByOpId[op.opId] }; })
@@ -2781,6 +2844,14 @@ async function _tryDeltaSave(url, manualSave, options) {
         setGdriveStatus('△ delta 儲存：' + appliedCount + ' 項已上載，' +
             _pendingOpConflicts.length + ' 項衝突請逐項選擇（雲端版本 #' + result.revision + '）。', 'text-amber-600');
         showToast('部分改動與雲端衝突，請在衝突清單逐項選擇。', 'warning', 8000);
+    } else if (partialIdlessNote) {
+        setSyncStatus('stale', undefined, '部分改動待 GAS 補 ID');
+        setGdriveStatus('△ delta 部分儲存：' + appliedCount + ' 項已上載（雲端版本 #' +
+            result.revision + '）；' + partialIdlessNote +
+            '。該等改動仍保留在本機，請部署最新 GAS（自動補回 Movement ID）後「立即同步」，再重新儲存。',
+            'text-amber-600');
+        showToast('部分改動未能上載：' + partialIdlessNote +
+            '。改動保留在本機，部署最新 GAS 後同步再儲存。', 'warning', 9000);
     } else {
         setSyncStatus('synced', records.length);
         setGdriveStatus('✓ 已同步至版本 #' + result.revision + '（delta：' + appliedCount +
