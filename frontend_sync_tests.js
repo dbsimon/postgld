@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3e-20261215'"), 'cache-bust step3c perf');
-  assert.ok(index.includes('login-bootstrap.js?v=3e-20261215'));
+  assert.ok(bootstrap.includes("'3f-20261215'"), 'cache-bust step3c perf');
+  assert.ok(index.includes('login-bootstrap.js?v=3f-20261215'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -934,4 +934,90 @@ test('data-model: latest movement title wins, explicit force wins', () => {
   assert.strictEqual(people[0].title, 'Ms', 'latest movement title wins');
   assert.strictEqual(vm.runInContext("composeDisplayName(Object.values(PersonStore)[0].title, 'CHAN Wai-man')", ctx),
     'Ms CHAN Wai-man');
+});
+
+test('buildOps: id-less server row + derived/title diffs never block unrelated save (screenshot)', () => {
+  // Base from Sheet: blank Movement ID, title-variant name, blank derived IDs.
+  const base = { records: [
+    rec({ _movementId: '', name: 'Miss CHAN Wai-man', posting_notice: '8/2025' }),
+    rec({ _movementId: 'm9', name: 'Mr WONG Tai-man', posting_notice: '9/2025' })
+  ] };
+  // Local: bare name, enriched derived IDs/validation/defaults, plus an
+  // unrelated genuine edit to the ID-keyed record.
+  const local = { records: [
+    rec({ _movementId: '', name: 'CHAN Wai-man', posting_notice: '8/2025',
+          personId: 'p-hash', fromPostId: 'fp', toPostId: 'tp', noticeId: 'n8',
+          validationStatus: 'warning', validationIssues: 'x',
+          reviewStatus: 'unreviewed', sourceType: 'import', remarkType: 'general' }),
+    rec({ _movementId: 'm9', name: 'WONG Tai-man', posting_notice: '9/2025', remark: 'edited' })
+  ] };
+  const built = sync.buildOps(base, local, { idGen: () => 'op-1' });
+  assert.deepStrictEqual(built.unsupported, []);
+  assert.strictEqual(built.ops.length, 1);
+  assert.strictEqual(built.ops[0].entityId, 'm9');
+  assert.strictEqual(built.ops[0].patch['Raw Remark'], 'edited');
+  // Diff/banner likewise sees only the genuine edit.
+  const diff = sync.diffSnapshots(local, base);
+  assert.strictEqual(diff.onlyLocal + diff.onlyCloud, 0);
+});
+
+test('buildOps: genuine edit/delete of id-less server row is precise, unrelated ops still built', () => {
+  const base = { records: [
+    rec({ _movementId: '', name: 'Miss CHAN Wai-man', posting_notice: '8/2025' }),
+    rec({ _movementId: 'm9', name: 'Mr WONG Tai-man', posting_notice: '9/2025' })
+  ] };
+  const edited = { records: [
+    rec({ _movementId: '', name: 'CHAN Wai-man', posting_notice: '8/2025', to_post: 'SSO(C)' }),
+    rec({ _movementId: 'm9', name: 'WONG Tai-man', posting_notice: '9/2025', remark: 'edited' })
+  ] };
+  const built = sync.buildOps(base, edited, { idGen: () => 'op-1' });
+  assert.strictEqual(built.ops.length, 1, 'unrelated op still built for partial save');
+  assert.strictEqual(built.ops[0].entityId, 'm9');
+  assert.strictEqual(built.unsupported.length, 1);
+  assert.match(built.unsupported[0], /1 筆雲端紀錄未有 Movement ID、已被修改/);
+  assert.match(built.unsupported[0], /CHAN Wai-man/);
+  assert.strictEqual(built.unsupportedDetails[0].kind, 'idless-movement-edit');
+  assert.strictEqual(built.unsupportedDetails[0].baseRecords[0].to_post, 'SO(B)');
+
+  const deleted = { records: [rec({ _movementId: 'm9', name: 'WONG Tai-man', posting_notice: '9/2025' })] };
+  const builtDel = sync.buildOps(base, deleted, { idGen: () => 'op-1' });
+  assert.deepStrictEqual(builtDel.ops, []);
+  assert.match(builtDel.unsupported[0], /未有 Movement ID、已被刪除/);
+  assert.strictEqual(builtDel.unsupportedDetails[0].kind, 'idless-movement-delete');
+});
+
+test('buildOps: id-less local creation gets deterministic ID create op; lost-ID edit patches server ID', () => {
+  const created = sync.buildOps({ records: [] },
+    { records: [rec({ _movementId: '', name: 'Miss NEW Person' })] }, { idGen: () => 'op-1' });
+  assert.deepStrictEqual(created.unsupported, []);
+  assert.strictEqual(created.ops.length, 1);
+  assert.match(created.ops[0].entityId, /^mov-/);
+  assert.strictEqual(created.idAssignments.length, 1);
+  assert.strictEqual(created.idAssignments[0].entityId, created.ops[0].entityId);
+  // Deterministic across retries.
+  const again = sync.buildOps({ records: [] },
+    { records: [rec({ _movementId: '', name: 'NEW Person' })] }, { idGen: () => 'op-2' });
+  assert.strictEqual(again.ops[0].entityId, created.ops[0].entityId);
+
+  // Local ID lost but server row has one: edit patches that ID, no duplicate.
+  const base = { records: [rec({ _movementId: 'm1', version: 3 })] };
+  const local = { records: [rec({ _movementId: '', remark: 'changed' })] };
+  const built = sync.buildOps(base, local, { idGen: () => 'op-1' });
+  assert.deepStrictEqual(built.unsupported, []);
+  assert.strictEqual(built.ops.length, 1);
+  assert.strictEqual(built.ops[0].entityId, 'm1');
+  assert.strictEqual(built.ops[0].baseVersion, 3);
+  // Untouched twin cancels entirely.
+  const twin = sync.buildOps(base, { records: [rec({ _movementId: '' })] }, {});
+  assert.deepStrictEqual(twin.ops, []);
+  assert.deepStrictEqual(twin.unsupported, []);
+});
+
+test('local creation assigns stable _movementId; app partial-save contract', () => {
+  const audit = fs.readFileSync(path.join(__dirname, 'audit-trail.js'), 'utf8');
+  assert.ok(audit.includes('rec._movementId = (typeof crypto'), 'ensureRecordMeta assigns _movementId');
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes('var id = r._movementId || \'\';'), 'local snapshot never borrows canonical hash ID');
+  assert.ok(app.includes('partialIdlessNote'), 'partial save path present');
+  assert.ok(app.includes('_bareName(record.name'), 'canonical resolution by bare name');
 });
