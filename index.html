@@ -298,6 +298,7 @@
                     <div class="sync-conflict-content"><strong>同步衝突：本機與雲端資料不同</strong><p id="syncConflictMessage">本機與雲端資料不同。請選擇採用雲端版本，或以本機版本還原雲端（管理員還原，需輸入 RESTORE 確認；不會逐筆合併，雲端獨有紀錄可能被移除）。</p></div>
                     <div class="sync-conflict-actions">
                         <button type="button" onclick="resolveSyncConflict('cloud')" class="conflict-cloud-btn">採用雲端版本</button>
+                        <button type="button" onclick="resolveSyncConflict('keep')" class="conflict-keep-btn">保留本機改動（稍後儲存）</button>
                         <button type="button" onclick="resolveSyncConflict('local')" class="conflict-local-btn">以本機版本還原雲端（管理員）</button>
                     </div>
                 </div>
@@ -628,7 +629,7 @@
         </div>
     </div>
 
-    <script src="login-bootstrap.js?v=3j-20261215"></script>
+    <script src="login-bootstrap.js?v=3k-20261215"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
