@@ -66,6 +66,7 @@ var SETUP_DONE_KEY = 'SETUP_DONE_SCHEMA_2';
 var SCHEMA_V3_MIGRATED_KEY = 'SCHEMA_V3_MIGRATED';
 var TITLE_COLUMN_MIGRATED_KEY = 'TITLE_COLUMN_MIGRATED';
 var ID_BACKFILL_MIGRATED_KEY = 'ID_BACKFILL_MIGRATED';
+var DEPARTURE_MIGRATED_KEY = 'DEPARTURE_MIGRATED';
 var WORKBOOK_REVISION_PROP = 'WORKBOOK_REVISION';
 var SERVER_SCHEMA_VERSION = 3;
 var READABLES_DIRTY_KEY = 'READABLES_DIRTY';
@@ -178,7 +179,10 @@ SCHEMAS['Audit Log'] = {
 var ENTITY_SHEETS = ['Movements', 'Notices', 'Colleagues', 'Posts'];
 
 var V3_COLUMNS = {
-  Movements:  ['Version','UpdatedBy','DeletedAt','LastOpId'],
+  Movements:  ['Version','UpdatedBy','DeletedAt','LastOpId',
+               // Departure type: Posting/Departure + reason
+               // (Retirement/Resignation/Transfer-out), additive tail.
+               'MovementType','DepartureReason'],
   Notices:    ['Version','UpdatedBy','DeletedAt','LastOpId'],
   Posts:      ['Version','UpdatedBy','DeletedAt','LastOpId'],
   Colleagues: ['Version','UpdatedBy','DeletedAt','LastOpId',
@@ -540,6 +544,15 @@ function mergeV3Tail_(name, sheet, rows) {
       tail[3] = _snapshotOpId || 'restoreSnapshot';
     }
     tail[2] = '';  // row present in the snapshot = alive (clears tombstone)
+    if (name === 'Movements') {
+      // tail[4..5] = MovementType / DepartureReason. Payload carries
+      // neither; preserve existing, else convert a legacy fake-post
+      // destination ('Resignation' as To Post) into a departure.
+      var depTail = departureInfo_(tail[4], tail[5], out[4], out[5]);
+      tail[4] = depTail.movementType;
+      tail[5] = depTail.departureReason;
+      if (depTail.movementType === 'Departure') { out[4] = ''; out[5] = ''; out[14] = ''; out[15] = ''; }
+    }
     if (name === 'Colleagues') {
       // Step 2c photo rules for snapshot writes (restore / kill-switch
       // v2). tail[4..7] =
@@ -714,18 +727,49 @@ function refreshAllReadableSheets() {
 function markReadablesDirty_() { setProp_(READABLES_DIRTY_KEY, '1'); }
 function readablesDirty_() { return getProp_(READABLES_DIRTY_KEY) === '1'; }
 
-/** Time-trigger entry point (every 5 minutes; see install helper below). */
+/**
+ * Time-trigger entry point (every 5 minutes; see install helper below).
+ * Background work must never block a user's save: take the lock only if
+ * it is free right now (tryLock(0)). If a save/photo batch holds it,
+ * skip this run and keep READABLES_DIRTY set — the next trigger run
+ * (5 minutes later) regenerates. Previously this queued with
+ * tryLock(30000) and then held the lock for the whole regeneration,
+ * so a save arriving meanwhile waited its full waitLock(30000) and
+ * still failed with 'Workbook is busy' (2026-12-15).
+ */
 function regenerateReadableSheetsIfDirty() {
   if (!readablesDirty_()) return false;
   var lock = LockService.getScriptLock();
   var acquired = false;
   try {
-    acquired = lock.tryLock ? lock.tryLock(30000) : (lock.waitLock(30000), true);
+    acquired = lock.tryLock ? lock.tryLock(0) : false;
+  } catch (e) { acquired = false; }
+  if (!acquired) return false;  // dirty flag kept: next run retries
+  try {
+    if (!readablesDirty_()) return false;  // another run already did it
+    ensureAllMasterSheets();
+    refreshAllReadableSheets();  // clears the dirty flag
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Run fn under the script lock only if it can be taken within waitMs.
+ * Returns true when fn ran. Used by doGet for the one-off schema
+ * migration and full-GET readable regeneration, which previously ran
+ * unlocked and could race a concurrent save (or each other).
+ */
+function tryRunUnderLock_(waitMs, fn) {
+  var lock = LockService.getScriptLock();
+  var acquired = false;
+  try {
+    acquired = lock.tryLock ? lock.tryLock(waitMs) : false;
   } catch (e) { acquired = false; }
   if (!acquired) return false;
   try {
-    ensureAllMasterSheets();
-    refreshAllReadableSheets();  // clears the dirty flag
+    fn();
     return true;
   } finally {
     lock.releaseLock();
@@ -790,10 +834,11 @@ function refreshFutureMovements(mov, today, colMap) {
     var m = mov[i];
     var dk = m.dateKey || '';
     if (!dk || dk <= today) continue;
+    var depFut = departureInfo_(m.movementType, m.departureReason, m.toPost, m.toDept);
     rows.push([
       composeDisplayName_((colMap && colMap[stripTitlePrefix_(m.name || '')] || {}).title || '', m.name || ''),
-      m.toPost || '',
-      m.toDept || '',
+      depFut.movementType === 'Departure' ? depFut.departureReason : (m.toPost || ''),
+      depFut.movementType === 'Departure' ? '' : (m.toDept || ''),
       m.effDate || '',
       m.pn || '',
       m.remarkType || '',
@@ -1010,6 +1055,8 @@ function readSheetData(name) {
       superseded:  row[idx['Superseded']],
       cancelled:   row[idx['Cancelled']],
       actingFlag:  row[idx['Acting Flag']],
+      movementType: row[idx['MovementType']],
+      departureReason: row[idx['DepartureReason']],
       reviewStatus:row[idx['Review Status']],
       needsReview: row[idx['Review Status']],   // approximate
       dateKey:     parseDateKeyLocal(row[idx['Effective Date']] || ''),
@@ -1051,7 +1098,11 @@ function computeOccupancy(mov, posts, today) {
     var isPast = dk <= today;
 
     var fromKey = (m.fromPost || '') + '||' + (m.fromDept || '');
-    var toKey = (m.toPost || '') + '||' + (m.toDept || '');
+    var depOcc = departureInfo_(m.movementType, m.departureReason, m.toPost, m.toDept);
+    // Departures vacate the from-post and appoint nobody (also legacy
+    // fake-post rows not yet converted).
+    var toKey = depOcc.movementType === 'Departure'
+      ? '||' : (m.toPost || '') + '||' + (m.toDept || '');
     var rt = (m.remarkType || '').toLowerCase();
     // Leave alone does not release a post. A different explicit destination
     // represents a redeployment and is replayed as a substantive move below.
@@ -1169,6 +1220,27 @@ function hashIdLocal(str) {
 var TITLE_RE_ = /^(?:miss|ms|mrs|mr|dr|madam)\.?\s+/i;
 var TITLE_PAREN_RE_ = /^\(\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)\s*/i;
 var TITLE_SUFFIX_RE_ = /^(.+?)[,\s]+\(?\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)?$/i;
+// Departure movements: reason is a type, never a destination post.
+// Legacy rows encoded it as To Post / To Dept = 'Resignation' etc.
+function departureReasonFromValue_(v) {
+  var k = String(v == null ? '' : v).toLowerCase().replace(/[^a-z\u4e00-\u9fff]+/g, '');
+  if (k === 'retirement' || k === 'retire' || k === 'retired' || k === '退休') return 'Retirement';
+  if (k === 'resignation' || k === 'resign' || k === 'resigned' || k === '辭職' || k === '辞职') return 'Resignation';
+  if (k === 'transferout' || k === 'transferredout' || k === '調出' || k === '调出') return 'Transfer-out';
+  return '';
+}
+function departureInfo_(type, reason, toPost, toDept) {
+  var r = departureReasonFromValue_(reason);
+  var t = String(type || '').trim().toLowerCase();
+  if (!r) {
+    r = departureReasonFromValue_(toPost) || departureReasonFromValue_(toDept) || '';
+    if (r) t = 'departure';
+  }
+  return t === 'departure'
+    ? { movementType: 'Departure', departureReason: r }
+    : { movementType: 'Posting', departureReason: '' };
+}
+
 function stripTitlePrefix_(name) {
   var n = String(name == null ? '' : name).replace(/\s+/g, ' ').trim();
   if (!n) return '';
@@ -1858,10 +1930,18 @@ function recordProcessedOperation_(operationId, revision, acceptedEventIds, acti
 
 // ---- schema v3 migration + GET modes (Step 2a) ----------------------------
 
-function ensureSchemaV3_() {
-  if (getProp_(SCHEMA_V3_MIGRATED_KEY) === '1' &&
+function schemaMigrationPending_() {
+  return !(getProp_(SCHEMA_V3_MIGRATED_KEY) === '1' &&
       getProp_(TITLE_COLUMN_MIGRATED_KEY) === '1' &&
-      getProp_(ID_BACKFILL_MIGRATED_KEY) === '1') return false;
+      getProp_(ID_BACKFILL_MIGRATED_KEY) === '1' &&
+      getProp_(DEPARTURE_MIGRATED_KEY) === '1');
+}
+
+function ensureSchemaV3_() {
+  // Once all three flags are set this is three property reads and the
+  // migration never re-runs per request (setup() excepted: it calls
+  // migrateToSchemaV3_ directly, idempotently, under the lock).
+  if (!schemaMigrationPending_()) return false;
   migrateToSchemaV3_();
   return true;
 }
@@ -1910,6 +1990,7 @@ function migrateToSchemaV3_() {
   }
 
   var totalIdsBackfilled = 0;
+  var totalDeparturesConverted = 0;
   for (var i = 0; i < ENTITY_SHEETS.length; i++) {
     var name = ENTITY_SHEETS[i];
     var sheet = ss.getSheetByName(name);
@@ -1964,6 +2045,28 @@ function migrateToSchemaV3_() {
         }
         if (data[r][0] !== '' && data[r][0] !== null && data[r][0] !== undefined) {
           if (tail[0] === '' || tail[0] === null) { tail[0] = 1; changed = true; }
+          if (name === 'Movements') {
+            // tail[4..5] = MovementType / DepartureReason. Convert
+            // legacy fake-post rows (To Post/Dept = Resignation etc.)
+            // preserving date/PN/from/remark; clear the fake
+            // destination. Idempotent: converted rows have blank
+            // destination + explicit type, so re-runs change nothing.
+            var depMig = departureInfo_(tail[4], tail[5], data[r][4], data[r][5]);
+            if (tail[4] !== depMig.movementType) { tail[4] = depMig.movementType; changed = true; }
+            if ((tail[5] || '') !== depMig.departureReason) { tail[5] = depMig.departureReason; changed = true; }
+            if (depMig.movementType === 'Departure' &&
+                (data[r][4] || data[r][5] || data[r][14] || data[r][15])) {
+              if (departureReasonFromValue_(data[r][4]) ||
+                  departureReasonFromValue_(data[r][5])) {
+                totalDeparturesConverted++;
+              }
+              data[r][4] = ''; data[r][5] = ''; data[r][14] = ''; data[r][15] = '';
+              changed = true;
+              // Destination columns live in the v2 area: write them back.
+              sheet.getRange(r + 2, 5, 1, 2).setValues([['', '']]);
+              sheet.getRange(r + 2, 15, 1, 2).setValues([['', '']]);
+            }
+          }
           if (name === 'Colleagues') {
             var chunks = data[r].slice(7, 15).join('');
             if (chunks && !tail[6]) { tail[6] = hashContent_(chunks); changed = true; }
@@ -1990,7 +2093,7 @@ function migrateToSchemaV3_() {
   if (!getProp_(WORKBOOK_REVISION_PROP)) {
     setProp_(WORKBOOK_REVISION_PROP, String(getWorkbookRevision()));
   }
-  if (totalIdsBackfilled > 0) {
+  if (totalIdsBackfilled > 0 || totalDeparturesConverted > 0) {
     // Clients must learn the new IDs: without a revision bump their
     // revision pre-check says "no change" and id-less edits stay
     // unsaveable. Coarse snapshot-kind SyncOps entry forces a fresh
@@ -2004,7 +2107,8 @@ function migrateToSchemaV3_() {
       entityType: 'workbook', entityId: '', kind: 'snapshot',
       baseVersion: backfillRevision - 1, newVersion: backfillRevision,
       actorId: 'migration', clientTs: '',
-      patch: { action: 'id-backfill', count: totalIdsBackfilled }
+      patch: { action: 'id-backfill', count: totalIdsBackfilled,
+               departuresConverted: totalDeparturesConverted }
     });
     setProp_(READABLES_DIRTY_KEY, '1');
   }
@@ -2014,6 +2118,13 @@ function migrateToSchemaV3_() {
   setProp_(SCHEMA_V3_MIGRATED_KEY, '1');
   setProp_(TITLE_COLUMN_MIGRATED_KEY, '1');
   setProp_(ID_BACKFILL_MIGRATED_KEY, '1');
+  setProp_(DEPARTURE_MIGRATED_KEY, '1');
+  if (totalDeparturesConverted > 0) {
+    Logger.log('Departure migration: converted ' + totalDeparturesConverted +
+      ' legacy Resignation/Retirement/Transfer-out rows to departure movements.');
+  }
+  return { departuresConverted: totalDeparturesConverted,
+           idsBackfilled: totalIdsBackfilled };
 }
 
 /**
@@ -2237,6 +2348,10 @@ function opFieldAllowlist_(entityType) {
   var headers = SCHEMAS[cfg.sheet].headers;
   var allow = {};
   for (var i = 1; i < headers.length; i++) allow[headers[i]] = true;  // not the ID column
+  if (entityType === 'movement') {
+    allow.MovementType = true;      // Posting / Departure tail column
+    allow.DepartureReason = true;   // Retirement / Resignation / Transfer-out
+  }
   if (entityType === 'person') {
     allow.Title = true;           // colleague title tail column (稱謂)
     allow.imageData = true;       // photo body, this person only (Step 2c: routed to Drive)
@@ -2465,6 +2580,32 @@ function applyOpsUnderLock_(payload) {
     var serverVersion = row ? (parseInt(row[idx.Version], 10) || 0) : 0;
     var serverDeleted = row ? !!row[idx.DeletedAt] : false;
     var baseVersion = Number(op.baseVersion) || 0;
+
+    // Movement departure canonicalisation: a patch carrying a legacy
+    // fake destination ('Resignation' as To Post) or an explicit
+    // Departure type stores type+reason with destination cleared.
+    if (op.entityType === 'movement' && op.kind === 'upsert' && op.patch) {
+      var depPatch = departureInfo_(
+        op.patch.MovementType !== undefined ? op.patch.MovementType
+          : (row ? row[idx.MovementType] : ''),
+        op.patch.DepartureReason !== undefined ? op.patch.DepartureReason
+          : (row ? row[idx.DepartureReason] : ''),
+        op.patch['To Post'] !== undefined ? op.patch['To Post']
+          : (row ? row[idx['To Post']] : ''),
+        op.patch['To Dept'] !== undefined ? op.patch['To Dept']
+          : (row ? row[idx['To Dept']] : ''));
+      if (depPatch.movementType === 'Departure') {
+        op.patch.MovementType = 'Departure';
+        op.patch.DepartureReason = depPatch.departureReason;
+        op.patch['To Post'] = '';
+        op.patch['To Dept'] = '';
+        op.patch['To Post ID'] = '';
+        op.patch['To Dept ID'] = '';
+      } else if (op.patch.MovementType !== undefined) {
+        op.patch.MovementType = 'Posting';
+        op.patch.DepartureReason = '';
+      }
+    }
 
     // Person title/name split: a patch Name carrying a title variant
     // ('Ms CHAN…') stores bare Name + Title (latest title wins); an
@@ -3385,7 +3526,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.6-id-backfill',
+        version: '3.8-departure',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
@@ -3407,7 +3548,14 @@ function doGet(e) {
     if (!validatePassword(pwd)) return errorResp('密碼錯誤');
 
     ensureAllMasterSheets();
-    ensureSchemaV3_();
+    // One-off migration (title/ID backfill after a GAS deploy) writes
+    // sheets, so it must hold the lock — but a read must not queue
+    // behind a long save either. Wait briefly; if the lock is busy,
+    // serve the read as-is (the holder is migrating/writing, and the
+    // frontend retries busy saves and handles id-less rows meanwhile).
+    if (schemaMigrationPending_()) {
+      tryRunUnderLock_(5000, function() { ensureSchemaV3_(); });
+    }
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     if (!ss) return errorResp('找不到 Google Sheets 文件。請確保 Apps Script 已綁定至試算表。');
 
@@ -3433,7 +3581,12 @@ function doGet(e) {
     // A request that includes readable sheets must not serve stale ones:
     // regenerate first if a save marked them dirty (Step 1a deferral).
     if (format === 'full' && readablesDirty_()) {
-      refreshAllReadableSheets();
+      // Regenerate only if the lock is free; otherwise serve the
+      // current readables and leave the dirty flag for the trigger.
+      // (Unlocked regeneration here raced concurrent saves.)
+      tryRunUnderLock_(0, function() {
+        if (readablesDirty_()) refreshAllReadableSheets();
+      });
     }
 
     // Consistent snapshot: revision before and after reading; retry once
@@ -3493,6 +3646,10 @@ function doPost(e) {
 
   var lock = LockService.getScriptLock();
   try {
+    // Wait up to 30s for the current holder (another save, photo
+    // batch, readable trigger). If it is still busy, return
+    // LOCK_TIMEOUT and let the frontend auto-retry the identical
+    // payload (same batchId, deduped) with backoff.
     lock.waitLock(30000);
   } catch (lockErr) {
     return jsonResp({ success: false, code: 'LOCK_TIMEOUT', message: 'Workbook is busy; retry the request.' });
@@ -3824,8 +3981,21 @@ function runFullDiagnostics() {
 // ---- setup (run once) -----------------------------------------------------
 
 function setup() {
+  // Editor entry point: formatting + migration + readable regeneration
+  // rewrite sheets, so hold the lock (a save arriving meanwhile waits
+  // or gets LOCK_TIMEOUT and auto-retries) instead of racing it.
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    return setupUnderLock_();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function setupUnderLock_() {
   ensureAllMasterSheets(true);
-  migrateToSchemaV3_();  // additive + idempotent; safe to re-run
+  var migrationResult = migrateToSchemaV3_() || {};  // additive + idempotent
   // All routine formatting lives here, not on the save path (Step 1a).
   for (var i = 0; i < MASTER_SHEETS.length; i++) {
     var name = MASTER_SHEETS[i];
@@ -3852,8 +4022,10 @@ function setup() {
       ' — authorise Drive access and re-run setup(), or it will be ' +
       'created on the first photo upload. Setup otherwise complete.';
   }
-  Logger.log('Posting Manager v3.6 (ID backfill) setup complete: schema v3 migration + formatting + 5-min readable refresh trigger. ' + photosNote);
-  return { success: true, photosFolderId: photosFolderId, note: photosNote };
+  Logger.log('Posting Manager v3.8 (departure) setup complete: schema v3 migration + formatting + 5-min readable refresh trigger. ' +
+    'Departures converted this run: ' + (migrationResult.departuresConverted || 0) + '. ' + photosNote);
+  return { success: true, photosFolderId: photosFolderId, note: photosNote,
+           departuresConverted: migrationResult.departuresConverted || 0 };
 }
 
 // ==========================================================================
