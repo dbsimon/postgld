@@ -34,7 +34,10 @@ var VALIDATION_RULES = [
   { id: 'C05', name: 'Circular Supersession', severity: 'error', desc: 'A PN supersedes another PN that in turn supersedes it (circular reference).' },
   { id: 'C06', name: 'Self-Superseding PN',  severity: 'error',  desc: 'A PN references itself as superseding.' },
   { id: 'C07', name: 'Superseded PN Still Active', severity: 'warning', desc: 'A PN marked as superseded still has non-superseded movements.' },
-  { id: 'P01', name: 'Suspicious Name',     severity: 'warning', desc: 'Person name appears to contain only numeric or very short text.' }
+  { id: 'P01', name: 'Suspicious Name',     severity: 'warning', desc: 'Person name appears to contain only numeric or very short text.' },
+  { id: 'D01', name: 'Departure From Post', severity: 'warning', desc: 'Departure movement should state the post being vacated (From Post).' },
+  { id: 'D02', name: 'Departure Reason',    severity: 'warning', desc: 'Departure movement should state Retirement, Resignation or Transfer-out.' },
+  { id: 'D03', name: 'Duplicate Departure', severity: 'warning', desc: 'Same person has another departure with no intervening posting.' }
 ];
 
 // ---- helper: parse date key (mirrors parseDateToKey in data-model.js) ------
@@ -59,6 +62,31 @@ function personNormalizeKey(name) {
     .replace(/^(?:miss|ms|mrs|mr|dr|madam)\.?\s+/i, '');
   return n.toLowerCase().replace(/[^a-z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
 }
+
+// Departure movements (Retirement/Resignation/Transfer-out) are a type,
+// not a destination post. Legacy rows encoded the reason as To Post /
+// To Dept ('Resignation'); recognise those so the fake-post occupancy
+// conflicts clear immediately, before the GAS migration converts them.
+function valDepartureReason(v) {
+  var k = String(v || '').toLowerCase().replace(/[^a-z\u4e00-\u9fff]+/g, '');
+  if (k === 'retirement' || k === 'retire' || k === 'retired' || k === '退休') return 'Retirement';
+  if (k === 'resignation' || k === 'resign' || k === 'resigned' || k === '辭職' || k === '辞职') return 'Resignation';
+  if (k === 'transferout' || k === 'transferredout' || k === '調出' || k === '调出') return 'Transfer-out';
+  return '';
+}
+function valDepartureInfo(rec) {
+  rec = rec || {};
+  var reason = valDepartureReason(rec.departureReason || rec.DepartureReason || '');
+  var type = String(rec.movementType || rec.MovementType || '').trim().toLowerCase();
+  if (!reason) {
+    reason = valDepartureReason(rec.to_post) || valDepartureReason(rec.to_dept) || '';
+    if (reason) type = 'departure';
+  }
+  return type === 'departure'
+    ? { movementType: 'Departure', departureReason: reason }
+    : { movementType: 'Posting', departureReason: '' };
+}
+function valIsDeparture(rec) { return valDepartureInfo(rec).movementType === 'Departure'; }
 
 // ---- single-record validation ----------------------------------------------
 
@@ -116,12 +144,24 @@ function validateSingleRecord(rec) {
     add('S04', 'PN No. does not follow N/YYYY format: "' + pn + '"', VALIDATION_SEVERITY.WARNING);
   }
 
-  // ---- R04/R05: Required destination --------------------------------------
-  if (!toPost) {
-    add('R04', 'Missing destination post (To Post)', VALIDATION_SEVERITY.ERROR);
-  }
-  if (!toDept) {
-    add('R05', 'Missing destination department (To Dept)', VALIDATION_SEVERITY.ERROR);
+  // ---- R04/R05: Required destination (postings only) ---------------------
+  // A departure has no destination by design; instead it should state
+  // the post being vacated and the reason.
+  var dep = valDepartureInfo(rec);
+  if (dep.movementType === 'Departure') {
+    if (!(rec.from_post || '').trim()) {
+      add('D01', 'Departure without From Post (post being vacated)', VALIDATION_SEVERITY.WARNING);
+    }
+    if (!dep.departureReason) {
+      add('D02', 'Departure without reason (Retirement / Resignation / Transfer-out)', VALIDATION_SEVERITY.WARNING);
+    }
+  } else {
+    if (!toPost) {
+      add('R04', 'Missing destination post (To Post)', VALIDATION_SEVERITY.ERROR);
+    }
+    if (!toDept) {
+      add('R05', 'Missing destination department (To Dept)', VALIDATION_SEVERITY.ERROR);
+    }
   }
 
   return { severity: highestSev, issues: issues };
@@ -146,8 +186,12 @@ function buildRecordIndex(records) {
   for (var i = 0; i < records.length; i++) {
     var r = records[i];
     var nk = personNormalizeKey(r.name || '');
-    var pk = normalizeKey(r.to_post || '');
-    var dk = normalizeKey(r.to_dept || '');
+    var depIdx = valDepartureInfo(r);
+    var isDepIdx = depIdx.movementType === 'Departure';
+    // Departures never occupy a destination post: blank keys keep them
+    // out of byPostDate/byPost (C03/C07) entirely.
+    var pk = isDepIdx ? '' : normalizeKey(r.to_post || '');
+    var dk = isDepIdx ? '' : normalizeKey(r.to_dept || '');
     var dateK = valParseDateKey(r.date || '');
     var pn  = (r.posting_notice || '').trim();
 
@@ -174,7 +218,9 @@ function buildRecordIndex(records) {
     }
 
     // by signature
-    var sig = nk + '||' + pk + '||' + dk + '||' + dateK + '||' + pn.toLowerCase();
+    var sig = nk + '||' + pk + '||' + dk + '||' + dateK + '||' + pn.toLowerCase() +
+      '||' + depIdx.movementType + '||' + depIdx.departureReason + '||' +
+      normalizeKey(r.from_post || '');
     idx.bySignature[sig] = i;
 
     // by PN
@@ -323,11 +369,46 @@ function validateAllRecords(records, options) {
   var activeSignatureFirst = {};
   records.forEach(function(r, ri) {
     if (!activeFlags[ri]) return;
-    var sig0 = personNormalizeKey(r.name || '') + '||' + normalizeKey(r.to_post || '') + '||' +
-      normalizeKey(r.to_dept || '') + '||' + valParseDateKey(r.date || '') + '||' +
-      (r.posting_notice || '').trim().toLowerCase();
+    var dep0 = valDepartureInfo(r);
+    var sig0 = personNormalizeKey(r.name || '') + '||' +
+      (dep0.movementType === 'Departure' ? '' : normalizeKey(r.to_post || '')) + '||' +
+      (dep0.movementType === 'Departure' ? '' : normalizeKey(r.to_dept || '')) + '||' +
+      valParseDateKey(r.date || '') + '||' +
+      (r.posting_notice || '').trim().toLowerCase() + '||' +
+      dep0.movementType + '||' + dep0.departureReason + '||' +
+      normalizeKey(r.from_post || '');
     if (activeSignatureFirst[sig0] === undefined) activeSignatureFirst[sig0] = ri;
   });
+  // Departures per person (active, chronological) for D03: a second
+  // departure with no intervening posting is probably a duplicate.
+  // A posting after a departure reactivates the colleague, so the next
+  // departure after that is legitimate.
+  var movementsByPerson = {};
+  records.forEach(function(r, ri) {
+    if (!activeFlags[ri]) return;
+    var k = personNormalizeKey(r.name || '');
+    if (!movementsByPerson[k]) movementsByPerson[k] = [];
+    movementsByPerson[k].push(ri);
+  });
+  Object.keys(movementsByPerson).forEach(function(k) {
+    movementsByPerson[k].sort(function(a, b) {
+      return valParseDateKey(records[a].date || '').localeCompare(
+        valParseDateKey(records[b].date || ''));
+    });
+  });
+  var duplicateDeparture = {};
+  Object.keys(movementsByPerson).forEach(function(k) {
+    var departed = false;
+    movementsByPerson[k].forEach(function(ri) {
+      if (valIsDeparture(records[ri])) {
+        if (departed) duplicateDeparture[ri] = true;
+        departed = true;
+      } else {
+        departed = false;
+      }
+    });
+  });
+
   var results = [];
   var summary = { total: records.length, ok: 0, warning: 0, error: 0 };
   var errorsBlocking = 0;
@@ -344,11 +425,15 @@ function validateAllRecords(records, options) {
     // ---- C01: Duplicate movement detection --------------------------------
     // Check if another record has the same signature
     var nk = personNormalizeKey(rec.name || '');
-    var pk = normalizeKey(rec.to_post || '');
-    var dk = normalizeKey(rec.to_dept || '');
+    var depRec = valDepartureInfo(rec);
+    var isDepRec = depRec.movementType === 'Departure';
+    var pk = isDepRec ? '' : normalizeKey(rec.to_post || '');
+    var dk = isDepRec ? '' : normalizeKey(rec.to_dept || '');
     var dateK = valParseDateKey(rec.date || '');
     var pn  = (rec.posting_notice || '').trim().toLowerCase();
-    var sig = nk + '||' + pk + '||' + dk + '||' + dateK + '||' + pn;
+    var sig = nk + '||' + pk + '||' + dk + '||' + dateK + '||' + pn + '||' +
+      depRec.movementType + '||' + depRec.departureReason + '||' +
+      normalizeKey(rec.from_post || '');
 
     if (activeFlags[i] && activeSignatureFirst[sig] !== undefined && activeSignatureFirst[sig] !== i) {
       issues.push({ ruleId: 'C01', message: 'Duplicate movement: same person, post, date, and PN as record #' + (activeSignatureFirst[sig] + 1), severity: VALIDATION_SEVERITY.ERROR });
@@ -361,6 +446,9 @@ function validateAllRecords(records, options) {
       var postsOnDate = {};
       for (var s = 0; s < sameDayRecs.length; s++) {
         var si = sameDayRecs[s];
+        // A same-day departure + posting (or departure alone) is not a
+        // person conflict: only destination posts count.
+        if (valIsDeparture(records[si])) continue;
         var sp = normalizeKey(records[si].to_post || '') + '||' + normalizeKey(records[si].to_dept || '');
         postsOnDate[sp] = true;
       }
@@ -421,6 +509,12 @@ function validateAllRecords(records, options) {
           break;
         }
       }
+    }
+
+    // ---- D03: duplicate departure ------------------------------------------
+    if (activeFlags[i] && duplicateDeparture[i]) {
+      issues.push({ ruleId: 'D03', message: 'Duplicate departure: ' + rec.name +
+        ' already has a departure with no intervening posting', severity: VALIDATION_SEVERITY.WARNING });
     }
 
     // ---- C04/C05/C06: Supersession chain validation -----------------------
