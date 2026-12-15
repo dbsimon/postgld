@@ -1000,7 +1000,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.9-date-fix');
+  assert.strictEqual(ping.version, '3.11-validation-dismissals');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1715,7 +1715,7 @@ test('ID backfill: blank/duplicate IDs in all masters get UUIDs, idempotent', ()
   assert.deepStrictEqual(mov.getDataRange().getValues().slice(1).map((r) => r[0]), ids);
   // Ping reports the new version.
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.9-date-fix');
+  assert.strictEqual(ping.version, '3.11-validation-dismissals');
 });
 
 test('busy: readable trigger skips when lock held, keeps dirty flag, tryLock(0)', () => {
@@ -1840,7 +1840,7 @@ test('departure migration: legacy fake-post rows converted, idempotent, revision
   const mig2 = sandbox.migrateToSchemaV3_();
   assert.strictEqual(mig2.departuresConverted, 0);
   assert.strictEqual(parseInt(scriptProperties.WORKBOOK_REVISION, 10), revBefore + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.9-date-fix');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.11-validation-dismissals');
 });
 
 test('departure applyOps: type/reason patch stored, destination cleared server-side', () => {
@@ -1886,4 +1886,148 @@ test('date-fix: Date cells serialise as local dd.MM.yyyy, manual edit changes ha
   assert.notStrictEqual(revAfter.snapshotHash, revBefore.snapshotHash,
     'manual Sheet edit detected by content hash');
   assert.strictEqual(get(sandbox, { mode: 'canonical' }).Movements[1][6], '8.4.2027');
+});
+
+test('records-reconcile: compare matching, delta distribution, ambiguous skip, idempotent apply', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  const rev = seedMovements(sandbox, 5);
+  const mov = ss.getSheetByName('Movements');
+  let grid = mov.getDataRange().getValues();
+  const hdr = grid[0];
+  const col = (h) => hdr.indexOf(h);
+  function setMov(rowIdx, fields) {
+    const row = grid[rowIdx].slice();
+    Object.keys(fields).forEach((h) => { row[col(h)] = fields[h]; });
+    mov.getRange(rowIdx + 1, 1, 1, row.length).setValues([row]);
+  }
+  // m0 same date, title differs (Records Miss vs Movements Ms)
+  setMov(1, { Name: 'Ms AAA May', 'From Post': 'ASO(1)', 'From Dept': 'Div A',
+    'To Post': 'EO(2)', 'To Dept': 'Div B', 'Effective Date': '1.12.2025', 'PN No.': '16/2025' });
+  // m1 ratcheted -6 in Movements
+  setMov(2, { Name: 'BBB Ken', 'From Post': 'ASO(2)', 'From Dept': 'Div A',
+    'To Post': 'EO(3)', 'To Dept': 'Div B', 'Effective Date': '25.11.2025', 'PN No.': '16/2025' });
+  // m2 departure: Movements type/reason + blank destination, Records legacy reason-as-destination, -7
+  setMov(3, { Name: 'CCC Ann', 'From Post': 'ASO(3)', 'From Dept': 'Div C',
+    'To Post': '', 'To Dept': '', 'Effective Date': '25.3.2026', 'PN No.': '1/2026',
+    MovementType: 'Departure', DepartureReason: 'Resignation' });
+  // m3 movements-only
+  setMov(4, { Name: 'DDD Sam', 'From Post': 'ASO(4)', 'From Dept': 'Div A',
+    'To Post': 'EO(4)', 'To Dept': 'Div B', 'Effective Date': '1.2.2026', 'PN No.': '2/2026' });
+  // m4 ambiguous: two Records rows share its key
+  setMov(5, { Name: 'EEE Zoe', 'From Post': 'ASO(5)', 'From Dept': 'Div A',
+    'To Post': 'EO(5)', 'To Dept': 'Div B', 'Effective Date': '1.3.2026', 'PN No.': '3/2026' });
+
+  const rec = ss.insertSheet('Records');
+  const REC_HDR = ['姓名 (Name)','原職 (From Post)','原部門 (From Dept)','原崗位備註',
+    '現職 (To Post)','現部門 (To Dept)','現崗位備註','生效日期','備註 (Remark)','PN No.'];
+  rec.getRange(1, 1, 7, 10).setValues([REC_HDR,
+    ['Miss AAA May','ASO(1)','Div A','','EO(2)','Div B','','1.12.2025','','16/2025'],
+    ['Ms BBB Ken','ASO(2)','Div A','','EO(3)','Div B','','1.12.2025','','16/2025'],
+    ['Miss CCC Ann','ASO(3)','Div C','','Resignation','Resignation','','1.4.2026','','1/2026'],
+    ['Mr FFF Tom','ASO(9)','Div A','','EO(9)','Div B','','1.5.2026','','9/2026'],
+    ['Miss EEE Zoe','ASO(5)','Div A','','EO(5)','Div B','','8.3.2026','','3/2026'],
+    ['Miss EEE Zoe','ASO(5)','Div A','','EO(5)','Div B','','15.3.2026','','3/2026']
+  ]);
+
+  const cmp = post(sandbox, { pwd: 'XXXX', schemaVersion: 3, action: 'compareRecords' });
+  assert.strictEqual(cmp.success, true, JSON.stringify(cmp));
+  assert.strictEqual(cmp.dryRun, true);
+  assert.strictEqual(cmp.recordsRows, 6);
+  assert.strictEqual(cmp.movementsRows, 5);
+  assert.strictEqual(cmp.matched, 3);
+  assert.strictEqual(cmp.matchedSameDate, 1);
+  assert.strictEqual(cmp.matchedDifferingDate, 2);
+  assert.deepStrictEqual(cmp.deltaDistribution, { '+6': 1, '+7': 1 });
+  assert.strictEqual(cmp.recordsOnly, 1);
+  assert.strictEqual(cmp.movementsOnly, 1);
+  assert.strictEqual(cmp.ambiguousKeys, 1);
+  assert.strictEqual(cmp.ambiguousRecordsRows, 2);
+  assert.strictEqual(cmp.ambiguousMovementsRows, 1);
+  assert.strictEqual(cmp.titleDiffs, 1, 'title diff counted, never corrected');
+  assert.strictEqual(cmp.differingSample.length, 2);
+  assert.ok(cmp.differingSample.some((d) => d.deltaDays === 6 &&
+    d.movementsDate === '25.11.2025' && d.recordsDate === '01.12.2025'));
+
+  // Confirm required: nothing written without the token.
+  const noConfirm = post(sandbox, { pwd: 'XXXX', schemaVersion: 3, action: 'applyRecordsDates' });
+  assert.strictEqual(noConfirm.success, false);
+  assert.strictEqual(noConfirm.code, 'RECORDS_APPLY_CONFIRM_REQUIRED');
+  grid = mov.getDataRange().getValues();
+  assert.strictEqual(grid[2][col('Effective Date')], '25.11.2025', 'unchanged without confirm');
+
+  const versionBefore = parseInt(grid[2][col('Version')], 10) || 1;
+  const applied = post(sandbox, { pwd: 'XXXX', schemaVersion: 3,
+    action: 'applyRecordsDates', confirm: 'APPLY_RECORDS_DATES',
+    actorName: 'Simon', batchId: 'rec-test-1' });
+  assert.strictEqual(applied.success, true, JSON.stringify(applied));
+  assert.strictEqual(applied.changed, 2);
+  assert.strictEqual(applied.revision, rev + 1);
+  grid = mov.getDataRange().getValues();
+  assert.strictEqual(grid[2][col('Effective Date')], '01.12.2025', 'dd.MM.yyyy text written');
+  assert.strictEqual(grid[3][col('Effective Date')], '01.04.2026', 'departure date corrected');
+  assert.strictEqual(parseInt(grid[2][col('Version')], 10), versionBefore + 1, 'Version bumped');
+  assert.strictEqual(grid[2][col('UpdatedBy')], 'Simon');
+  assert.strictEqual(grid[5][col('Effective Date')], '1.3.2026', 'ambiguous row never auto-corrected');
+  assert.strictEqual(grid[1][col('Name')], 'Ms AAA May', 'title/name untouched');
+  const syncOps = ss.getSheetByName('SyncOps').getDataRange().getValues();
+  const lastOp = syncOps[syncOps.length - 1];
+  assert.strictEqual(lastOp[5], 'snapshot', 'coarse SyncOps entry forces resync');
+  assert.ok(String(lastOp[11]).includes('applyRecordsDates'));
+  const audit = ss.getSheetByName('Audit Log').getDataRange().getValues();
+  assert.ok(audit.some((r) => r[1] === 'applyRecordsDates'), 'audit entry written');
+
+  // Idempotent second run: zero changes, no revision bump.
+  const again = post(sandbox, { pwd: 'XXXX', schemaVersion: 3,
+    action: 'applyRecordsDates', confirm: 'APPLY_RECORDS_DATES', batchId: 'rec-test-2' });
+  assert.strictEqual(again.success, true);
+  assert.strictEqual(again.changed, 0);
+  assert.strictEqual(again.revision, rev + 1);
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.11-validation-dismissals');
+});
+
+test('records-reconcile: missing Records tab and header mismatch are clear errors', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  seedMovements(sandbox, 1);
+  const missing = post(sandbox, { pwd: 'XXXX', schemaVersion: 3, action: 'compareRecords' });
+  assert.strictEqual(missing.success, false);
+  assert.strictEqual(missing.code, 'RECORDS_TAB_MISSING');
+  const rec = ss.insertSheet('Records');
+  rec.getRange(1, 1, 1, 3).setValues([['Name', 'From', 'To']]);
+  const badHdr = post(sandbox, { pwd: 'XXXX', schemaVersion: 3,
+    action: 'applyRecordsDates', confirm: 'APPLY_RECORDS_DATES' });
+  assert.strictEqual(badHdr.success, false);
+  assert.strictEqual(badHdr.code, 'RECORDS_HEADERS_MISMATCH');
+});
+
+test('validation dismissal: link op stored, canonical returns it, un-ignore/re-ignore, restore preserves', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  const rev = seedMovements(sandbox, 2);
+  const entityId = 'validation-dismissal|m0|C07:abc123';
+  const patch = { Kind: 'validation-dismissal', FromId: 'm0', ToId: 'C07:abc123' };
+  const r1 = applyOps(sandbox, 'dismiss-1', [
+    { opId: 'd1', entityType: 'link', entityId, kind: 'upsert', baseVersion: 0, patch }]);
+  assert.strictEqual(r1.success, true, JSON.stringify(r1));
+  assert.deepStrictEqual(r1.conflicts, []);
+  let canonical = get(sandbox, { mode: 'canonical' });
+  assert.ok(canonical.validationDismissals['m0|C07|abc123'],
+    'canonical metadata carries dismissal: ' + JSON.stringify(canonical.validationDismissals));
+  assert.strictEqual(canonical.validationDismissals['m0|C07|abc123'].version, 1);
+  // Un-ignore (delete), then re-ignore with stale baseVersion: link ops
+  // are version-agnostic, so neither conflicts.
+  const r2 = applyOps(sandbox, 'dismiss-2', [
+    { opId: 'd2', entityType: 'link', entityId, kind: 'delete', baseVersion: 0, patch: {} }]);
+  assert.deepStrictEqual(r2.conflicts, [], JSON.stringify(r2));
+  canonical = get(sandbox, { mode: 'canonical' });
+  assert.ok(!canonical.validationDismissals['m0|C07|abc123'], 'tombstone hides dismissal');
+  const r3 = applyOps(sandbox, 'dismiss-3', [
+    { opId: 'd3', entityType: 'link', entityId, kind: 'upsert', baseVersion: 0, patch }]);
+  assert.deepStrictEqual(r3.conflicts, [], JSON.stringify(r3));
+  canonical = get(sandbox, { mode: 'canonical' });
+  assert.ok(canonical.validationDismissals['m0|C07|abc123'], 're-ignore resurrects');
+  // Restore (syncLinksFromConfigMaps) must not tombstone dismissals.
+  sandbox.syncLinksFromConfigMaps_();
+  canonical = get(sandbox, { mode: 'canonical' });
+  assert.ok(canonical.validationDismissals['m0|C07|abc123'],
+    'dismissal survives restore link rebuild');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.11-validation-dismissals');
 });
