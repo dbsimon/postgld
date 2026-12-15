@@ -332,7 +332,9 @@ function _localSyncSnapshot() {
         var rm = (id && metaRecords[id]) || {};
         var notice = (m && typeof NoticeStore !== 'undefined' && NoticeStore[m.noticeId]) || null;
         return {
-            _movementId: id, name: r.name, from_post: r.from_post, from_dept: r.from_dept,
+            _movementId: id, name: r.name,
+            title: _normaliseTitle(r.title) || _personTitle(r.name) || '',
+            from_post: r.from_post, from_dept: r.from_dept,
             to_post: r.to_post, to_dept: r.to_dept, date: r.date, dateISO: r.dateISO,
             movementType: _departureInfo(r).movementType,
             departureReason: _departureInfo(r).departureReason,
@@ -461,6 +463,8 @@ function _localSyncSnapshot() {
         supersessionLinks: (typeof _supersessionLinks === 'object' ? _supersessionLinks : {}),
         movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object' ? _movementSupersessionLinks : {}),
         adminOverrides: (typeof _adminOverrides === 'object' ? _adminOverrides : {}),
+        validationDismissals: _validationDismissals,
+        validationDismissalsSupported: _dismissalsSupported,
         actingTagOverrides: actingTagOverrides,
         colleaguesMeta: colleaguesMeta, postsMeta: postsMeta, noticesMeta: noticesMeta
     };
@@ -487,6 +491,8 @@ function _remoteSyncSnapshot(data) {
         // Local-only overrides are not stored in the cloud; mirror current
         // values so they never appear as a cloud/local difference.
         adminOverrides: (typeof _adminOverrides === 'object' ? _adminOverrides : {}),
+        validationDismissals: data.validationDismissals || {},
+        validationDismissalsSupported: data.validationDismissalsSupported === true,
         actingTagOverrides: actingTagOverrides,
         colleaguesMeta: data.colleaguesMeta || {}, postsMeta: data.postsMeta || {},
         noticesMeta: data.noticesMeta || {}
@@ -1256,6 +1262,35 @@ var _pendingStartupSyncUrl = '';
 
 let _validationCache = null;
 let _adminOverrides = (function() { try { return JSON.parse(localStorage.getItem('sys_admin_overrides_pro') || '{}'); } catch(e) { return {}; } })();
+// Persistent per-issue dismissals keyed by movementId|ruleId|fingerprint
+// (NOT array index — index keying in localStorage only was why ignored
+// errors kept re-emerging after sync/reorder). Synced server-side as
+// Links edges (kind validation-dismissal) once GAS 3.11 is deployed;
+// until then they persist locally and push on the first save after.
+let _validationDismissals = {};
+try { _validationDismissals = JSON.parse(localStorage.getItem('sys_validation_dismissals_pro') || '{}') || {}; } catch(e) { _validationDismissals = {}; }
+let _dismissalsSupported = false;
+function _persistDismissals() {
+    try { localStorage.setItem('sys_validation_dismissals_pro', JSON.stringify(_validationDismissals)); } catch(e) {}
+}
+function _mergeRemoteDismissals(remote) {
+    // Remote authoritative, plus local pending changes vs base:
+    // keys added locally since base survive; keys deleted locally since
+    // base stay deleted. Without a base, union (first sync after upgrade
+    // must not wipe locally ignored issues).
+    var out = {};
+    Object.keys(remote || {}).forEach(function(k) { out[k] = remote[k]; });
+    var base = (_baseSnapshot && _baseSnapshot.validationDismissals) || null;
+    Object.keys(_validationDismissals || {}).forEach(function(k) {
+        if (!base || !base[k]) out[k] = _validationDismissals[k];
+    });
+    if (base) {
+        Object.keys(base).forEach(function(k) {
+            if (!_validationDismissals[k]) delete out[k];
+        });
+    }
+    return out;
+}
 
 // Notice-status badge helpers — used across all table renderers
 function _renderNoticeStatusBadge(pnRaw, record) {
@@ -1650,14 +1685,41 @@ function revalidateAll(force) {
         var stored = JSON.parse(localStorage.getItem('sys_admin_overrides_pro') || '{}');
         _adminOverrides = stored;
     } catch(e) { _adminOverrides = {}; }
-    var overridesKey = JSON.stringify(_adminOverrides);
+    var overridesKey = JSON.stringify(_adminOverrides) + '|' +
+        JSON.stringify(_validationDismissals);
     if (!force && _validationCache &&
         _validatedDataVersion === _dataVersion &&
         _validatedOverridesKey === overridesKey) {
         updateValidationBadge();
         return _validationCache;
     }
-    _validationCache = validateAllRecords(records, { adminOverride: _adminOverrides });
+    _validationCache = validateAllRecords(records, {
+        adminOverride: _adminOverrides, dismissals: _validationDismissals });
+    // One-time migration: legacy index-keyed overrides -> keyed dismissals
+    // using the CURRENT record order (best available mapping), then clear
+    // the index map so it can never re-point at another record again.
+    if (Object.keys(_adminOverrides).length && _validationCache) {
+        var migrated = 0;
+        _validationCache.results.forEach(function(r) {
+            if (!_adminOverrides[String(r.index)]) return;
+            (r.issues || []).forEach(function(iss) {
+                if (!iss.dismissalKey || iss.dismissed) return;
+                var parts = iss.dismissalKey.split('|');
+                _validationDismissals[iss.dismissalKey] = {
+                    movementId: parts[0], ruleId: parts[1],
+                    fingerprint: parts.slice(2).join('|'), version: 0 };
+                migrated++;
+            });
+        });
+        _adminOverrides = {};
+        try { localStorage.setItem('sys_admin_overrides_pro', '{}'); } catch(e) {}
+        if (migrated) {
+            _persistDismissals();
+            _validationCache = validateAllRecords(records, {
+                adminOverride: {}, dismissals: _validationDismissals });
+            overridesKey = '{}|' + JSON.stringify(_validationDismissals);
+        }
+    }
     _validatedRecords = records.slice();
     _validatedDataVersion = _dataVersion;
     _validatedOverridesKey = overridesKey;
@@ -1822,15 +1884,25 @@ function updateValidationBadge() {
 
 function toggleValidationOverride(recordIndex) {
     if (!isAdmin()) return;
-    var key = String(recordIndex);
-    _adminOverrides[key] = !_adminOverrides[key];
-    try { localStorage.setItem('sys_admin_overrides_pro', JSON.stringify(_adminOverrides)); } catch(e) {}
-    // Force re-read from localStorage to ensure cross-function consistency
-    try {
-        _adminOverrides = JSON.parse(localStorage.getItem('sys_admin_overrides_pro') || '{}');
-    } catch(e) { _adminOverrides = {}; }
     revalidateAll();
-    showToast(_adminOverrides[key] ? 'Admin override: issue resolved (record #' + (recordIndex + 1) + ')' : 'Override removed (record #' + (recordIndex + 1) + ')', 'info', 3000);
+    var result = _validationCache && _validationCache.results[recordIndex];
+    if (!result) return;
+    var live = (result.issues || []).filter(function(iss) {
+        return iss.severity !== 'ok' && iss.dismissalKey;
+    });
+    if (!live.length) return;
+    var allDismissed = live.every(function(iss) { return iss.dismissed; });
+    live.forEach(function(iss) {
+        if (allDismissed) delete _validationDismissals[iss.dismissalKey];
+        else {
+            var entry = _dismissalEntryFromKey(iss.dismissalKey);
+            if (entry) _validationDismissals[iss.dismissalKey] = entry;
+        }
+    });
+    _persistDismissals();
+    revalidateAll();
+    showToast(allDismissed ? '已取消忽略此紀錄的問題' : '已忽略此紀錄的問題（儲存後同步至雲端）', 'info', 3000);
+    _saveAndAutoSyncSheets();
 }
 
 function updateUndoButton() {
@@ -2000,6 +2072,8 @@ _onDocumentReady(function() {
     if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
 
     toggleDbSearchClearBtn();
+    try { var _sd = JSON.parse(localStorage.getItem('sys_sync_diag') || 'null'); if (_sd) _syncDiag = _sd; } catch (e) {}
+    _renderSyncDiag();
     if (_pageLockIsVisible()) _currentTab = 'current';
     else switchTab('current');
 
@@ -2529,7 +2603,9 @@ function _applySnapshotToLocal(snapshot) {
     };
     records = normaliseLocalRecordDates(snap.records.map(function(r) {
         return {
-            name: r.name, from_post: r.from_post, from_dept: r.from_dept,
+            name: r.name, title: r.title || '',
+            movementType: r.movementType, departureReason: r.departureReason,
+            from_post: r.from_post, from_dept: r.from_dept,
             to_post: r.to_post, to_dept: r.to_dept,
             date: r.date, dateISO: r.date,
             remark: r.remark, posting_notice: r.posting_notice,
@@ -2560,6 +2636,11 @@ function _applySnapshotToLocal(snapshot) {
     postOverrides = snap.overrides || {};
     if (typeof _supersessionLinks !== 'undefined') _supersessionLinks = snap.supersessionLinks || {};
     if (typeof _movementSupersessionLinks !== 'undefined') _movementSupersessionLinks = snap.movementSupersessionLinks || {};
+    if (snap.validationDismissalsSupported) {
+        _dismissalsSupported = true;
+        _validationDismissals = _mergeRemoteDismissals(snap.validationDismissals || {});
+        _persistDismissals();
+    }
     if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
     if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
     try {
@@ -3307,6 +3388,10 @@ function readRemoteData(json) {
     if(Array.isArray(postsSheet)&&postsSheet.length>1){var ph=postsSheet[0].map(String);var pi={post:_remoteColumn(ph,['Post Title','職位 (Post)']),dept:_remoteColumn(ph,['Department','部門 (Department)']),status:_remoteColumn(ph,['Status','狀態 (Status)']),remark:_remoteColumn(ph,['Role Note','崗位備註 (Remark)']),postId:_remoteColumn(ph,['Post ID']),rank:_remoteColumn(ph,['Rank Group']),holder:_remoteColumn(ph,['Current Holder']),since:_remoteColumn(ph,['Current Since']),version:_remoteColumn(ph,['Version'])};for(var pr=1;pr<postsSheet.length;pr++){var prow=postsSheet[pr];if(!Array.isArray(prow))continue;var post=String(_remoteValue(prow,pi.post)||'').trim(),dept=String(_remoteValue(prow,pi.dept)||'').trim(),status=String(_remoteValue(prow,pi.status)||'').trim(),remark=String(_remoteValue(prow,pi.remark)||'').trim();if(post||dept){var key=getRoleKey(post,dept);result.postData[key]={post:post,dept:dept,status:status,remark:remark};result.roleNotes[key]=remark;result.postsMeta[key]={postId:String(_remoteValue(prow,pi.postId)||''),rankGroup:String(_remoteValue(prow,pi.rank)||''),status:status,holder:String(_remoteValue(prow,pi.holder)||''),since:_remoteDate(_remoteValue(prow,pi.since)),version:parseInt(_remoteValue(prow,pi.version),10)||0};if(status==='deleted')result.overrides[key]='deleted';}}}
     var links=json.supersessionLinks||json._supersessionLinks; if(links&&typeof links==='object')result.supersessionLinks=links;
     var movementLinks=json.movementSupersessionLinks||json._movementSupersessionLinks; if(movementLinks&&typeof movementLinks==='object')result.movementSupersessionLinks=movementLinks;
+    if (json.validationDismissals && typeof json.validationDismissals==='object') {
+        result.validationDismissals = json.validationDismissals;
+        result.validationDismissalsSupported = true;
+    }
     return result;
 }
 
@@ -3344,6 +3429,11 @@ function applyRemoteDataToLocal(data) {
     postOverrides = data.overrides || {};
     if (typeof _supersessionLinks !== 'undefined') _supersessionLinks = data.supersessionLinks || {};
     if (typeof _movementSupersessionLinks !== 'undefined') _movementSupersessionLinks = data.movementSupersessionLinks || {};
+    if (data.validationDismissalsSupported) {
+        _dismissalsSupported = true;
+        _validationDismissals = _mergeRemoteDismissals(data.validationDismissals || {});
+        _persistDismissals();
+    }
     if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
     if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
     localStorage.setItem('sys_posting_records_pro', JSON.stringify(records));
@@ -3372,6 +3462,194 @@ function _finalizeReadSync(remoteCount) {
     _scheduleIdle(function() {
         if (typeof revalidateAll === 'function') revalidateAll();
     });
+}
+
+
+// ---- sync diagnostics (3l): make sync outcome observable in Settings ----
+var _syncDiag = { mode: '-', result: '-', revision: '-', hash: '-', at: '-' };
+function _recordSyncDiag(mode, result, revision, hash) {
+    _syncDiag = { mode: mode || '-', result: result || '-',
+        revision: (revision === undefined || revision === null || revision === '') ? '-' : String(revision),
+        hash: hash ? String(hash).slice(0, 10) : '-',
+        at: new Date().toLocaleTimeString('en-GB') };
+    try { localStorage.setItem('sys_sync_diag', JSON.stringify(_syncDiag)); } catch (e) {}
+    _renderSyncDiag();
+}
+function _renderSyncDiag() {
+    var el = document.getElementById('syncDiagStatus');
+    if (!el) return;
+    var recovery = '-';
+    try { recovery = localStorage.getItem('sys_recovery_sync_3k') ? 'done' : 'pending'; } catch (e) {}
+    var storedHash = '';
+    try { storedHash = localStorage.getItem('sys_base_snapshot_hash') || ''; } catch (e) {}
+    el.textContent = '版本 ' + (window.__postgldAssetVersion || '?') +
+        '｜上次同步 ' + _syncDiag.at + ' ' + _syncDiag.mode + '/' + _syncDiag.result +
+        '｜雲端 revision #' + _syncDiag.revision + ' hash ' + _syncDiag.hash +
+        '｜基線 hash ' + (storedHash ? storedHash.slice(0, 10) : 'none') +
+        '｜recovery ' + recovery + '｜本機 ' + (records || []).length + ' 筆';
+}
+// Admin escape hatch: download canonical and adopt it unconditionally,
+// discarding local differences (explicit confirm; never automatic).
+async function forceDownloadCloud() {
+    var link = document.getElementById('gdriveLink') ? document.getElementById('gdriveLink').value.trim() : '';
+    if (!link || !convertGdriveLink(link)) { showToast('請先設定 Apps Script 連結。', 'warning'); return; }
+    if (!window.confirm('強制下載雲端版本並取代本機資料？\n\n本機未上載的改動將被丟棄，無法還原。雲端資料不受影響。')) return;
+    var parsed = convertGdriveLink(link);
+    setGdriveStatus('⟳ 強制下載雲端資料…', 'text-blue-500');
+    try {
+        var url = new URL(parsed.url);
+        url.searchParams.set('mode', 'canonical');
+        var json = await fetchAppsScript(url.toString());
+        var data = readRemoteData(json, link);
+        applyRemoteDataToLocal(data);
+        _clearSyncConflict();
+        _clearPendingOperation();
+        try { localStorage.setItem('sys_recovery_sync_3k', '1'); } catch (e) {}
+        _rememberSyncBaseline(data.revision, _remoteSyncSnapshot(data), null, data.snapshotHash);
+        _recordSyncDiag('force-download', 'adopted', data.revision, data.snapshotHash);
+        _finalizeReadSync(data.records.length);
+        showToast('已強制採用雲端版本 #' + data.revision + '（' + data.records.length + ' 筆）。', 'success', 6000);
+    } catch (err) {
+        _recordSyncDiag('force-download', 'failed: ' + err.message, '-', '');
+        setGdriveStatus('⚠ 強制下載失敗：' + err.message, 'text-red-500');
+    }
+}
+
+// ---- Records date reconciliation (3m, admin) ------------------------------
+// Legacy Records tab holds pre-ratchet dates; Movements drifted earlier.
+// Dry-run first (compareRecords), apply only after seeing the summary.
+var _recordsCompareResult = null;
+var _recordsReconcileRunning = false;
+
+function _recordsDeltaText(dist) {
+    var keys = Object.keys(dist || {}).sort(function(a, b) {
+        return parseInt(a, 10) - parseInt(b, 10);
+    });
+    if (!keys.length) return '（無差異）';
+    return keys.map(function(k) { return k + ' 日 × ' + dist[k]; }).join('、');
+}
+function _renderRecordsCompare(r, appliedChanged) {
+    var el = document.getElementById('recordsReconcileStatus');
+    if (!el) return;
+    var lines = [];
+    if (appliedChanged !== undefined && appliedChanged !== null) {
+        lines.push('✅ 已修正 ' + appliedChanged + ' 筆 Movements 生效日期（revision #' +
+            r.revision + '）。');
+    }
+    lines.push('Records ' + r.recordsRows + ' 筆｜Movements ' + r.movementsRows + ' 筆');
+    lines.push('配對成功 ' + r.matched + '：日期相同 ' + r.matchedSameDate +
+        '、日期不同 ' + r.matchedDifferingDate);
+    lines.push('日期差分佈（Records − Movements，正數 = Movements 較早）：' +
+        _recordsDeltaText(r.deltaDistribution));
+    lines.push('Records 獨有 ' + r.recordsOnly + '｜Movements 獨有 ' + r.movementsOnly +
+        '｜含糊配對 ' + r.ambiguousKeys + ' 組（Records ' + r.ambiguousRecordsRows +
+        ' 筆 / Movements ' + r.ambiguousMovementsRows + ' 筆，不會自動修正）');
+    lines.push('稱謂不同（只報告，不修正）：' + r.titleDiffs + ' 筆' +
+        (r.invalidDateRows ? '｜日期無法解析 ' + r.invalidDateRows + ' 筆' : ''));
+    (r.differingSample || []).slice(0, 10).forEach(function(d) {
+        lines.push('• ' + d.name + ' PN ' + d.pn + '：Movements ' + d.movementsDate +
+            ' → Records ' + d.recordsDate + '（' +
+            (d.deltaDays > 0 ? '+' : '') + d.deltaDays + ' 日）');
+    });
+    if ((r.differingSample || []).length > 10 || r.matchedDifferingDate > 10) {
+        lines.push('…（只顯示首 10 筆差異樣本）');
+    }
+    (r.ambiguousSample || []).slice(0, 5).forEach(function(a) {
+        lines.push('⚠ 含糊：' + a.name + ' PN ' + a.pn + ' Records 行 ' +
+            (a.recordsRows || []).join(',') + ' / Movements 行 ' +
+            (a.movementsRows || []).join(',') + '，需人手檢查');
+    });
+    el.textContent = lines.join('\n');
+    el.classList.remove('hidden');
+}
+async function compareRecordsDates() {
+    if (!isAdmin() || _recordsReconcileRunning) return;
+    var url = _gasScriptUrl();
+    if (!url) { showToast('請先設定 Apps Script 連結。', 'warning'); return; }
+    var btn = document.getElementById('compareRecordsBtn');
+    var applyBtn = document.getElementById('applyRecordsDatesBtn');
+    _recordsReconcileRunning = true;
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ 比對中…'; }
+    if (applyBtn) applyBtn.disabled = true;
+    _recordsCompareResult = null;
+    try {
+        var actor = _actorIdentity();
+        var result = await _postAppsScriptJson(url, {
+            pwd: localStorage.getItem('sys_api_pwd') || '', schemaVersion: 3,
+            action: 'compareRecords',
+            actorId: actor.actorId, actorName: actor.actorName
+        }, '比對 Records 日期');
+        if (_isUnknownActionResult(result)) {
+            throw new Error('GAS 未支援 compareRecords（舊版本），請先部署新版 Apps Script（ping 3.10-records-reconcile）。');
+        }
+        if (!result || result.success === false) {
+            throw new Error((result && (result.message || result.error)) || '比對失敗');
+        }
+        _recordsCompareResult = result;
+        _renderRecordsCompare(result, null);
+        if (applyBtn) applyBtn.disabled = !(result.matchedDifferingDate > 0);
+        setGdriveStatus('✓ Records 比對完成：日期不同 ' + result.matchedDifferingDate +
+            ' 筆，含糊 ' + result.ambiguousKeys + ' 組。未寫入任何資料。',
+            result.matchedDifferingDate ? 'text-amber-600' : 'text-emerald-600');
+        addLog('compareRecords dry-run: differing=' + result.matchedDifferingDate +
+            ' ambiguous=' + result.ambiguousKeys, 'info');
+    } catch (e) {
+        var el = document.getElementById('recordsReconcileStatus');
+        if (el) { el.textContent = '⚠ 比對失敗：' + e.message; el.classList.remove('hidden'); }
+        setGdriveStatus('⚠ Records 比對失敗：' + e.message, 'text-red-500');
+    } finally {
+        _recordsReconcileRunning = false;
+        if (btn) { btn.disabled = false; btn.textContent = '比對 Records 日期（dry-run）'; }
+    }
+}
+async function applyRecordsDates() {
+    if (!isAdmin() || _recordsReconcileRunning) return;
+    if (!_recordsCompareResult || !(_recordsCompareResult.matchedDifferingDate > 0)) {
+        showToast('請先「比對 Records 日期」查看 dry-run 結果。', 'warning');
+        return;
+    }
+    var url = _gasScriptUrl();
+    if (!url) { showToast('請先設定 Apps Script 連結。', 'warning'); return; }
+    var count = _recordsCompareResult.matchedDifferingDate;
+    if (!window.confirm('以 Records 日期修正 Movements 生效日期？\n\n' +
+        '將修正 ' + count + ' 筆（日期差分佈：' +
+        _recordsDeltaText(_recordsCompareResult.deltaDistribution) + '）。\n' +
+        '只改 Movements 生效日期，不改稱謂或其他欄位；Records 不會被修改；' +
+        '含糊配對 ' + _recordsCompareResult.ambiguousKeys + ' 組不會自動修正。')) return;
+    var btn = document.getElementById('applyRecordsDatesBtn');
+    _recordsReconcileRunning = true;
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ 修正中…'; }
+    try {
+        var actor = _actorIdentity();
+        var result = await _postAppsScriptJson(url, {
+            pwd: localStorage.getItem('sys_api_pwd') || '', schemaVersion: 3,
+            action: 'applyRecordsDates', confirm: 'APPLY_RECORDS_DATES',
+            actorId: actor.actorId, actorName: actor.actorName,
+            batchId: _newOperationId()
+        }, '修正 Records 日期');
+        if (_isUnknownActionResult(result)) {
+            throw new Error('GAS 未支援 applyRecordsDates（舊版本），請先部署新版 Apps Script（ping 3.10-records-reconcile）。');
+        }
+        if (!result || result.success === false) {
+            throw new Error((result && (result.message || result.error)) || '修正失敗');
+        }
+        _recordsCompareResult = null;
+        _renderRecordsCompare(result, result.changed || 0);
+        setGdriveStatus('✓ 已修正 ' + (result.changed || 0) +
+            ' 筆生效日期，正在強制同步…', 'text-emerald-600');
+        addLog('applyRecordsDates: changed=' + (result.changed || 0) +
+            ' revision=' + result.revision, 'info');
+        showToast('已修正 ' + (result.changed || 0) + ' 筆生效日期。', 'success', 6000);
+        await autoSyncFromGdrive(url, { forceFull: true });
+    } catch (e) {
+        var el = document.getElementById('recordsReconcileStatus');
+        if (el) { el.textContent = '⚠ 修正失敗：' + e.message; el.classList.remove('hidden'); }
+        setGdriveStatus('⚠ Records 日期修正失敗：' + e.message, 'text-red-500');
+        if (btn && _recordsCompareResult) btn.disabled = false;
+    } finally {
+        _recordsReconcileRunning = false;
+        if (btn) btn.textContent = '以 Records 日期修正 Movements';
+    }
 }
 
 async function autoSyncFromGdrive(rawLink, opts) {
@@ -3430,6 +3708,7 @@ async function autoSyncFromGdrive(rawLink, opts) {
                     } else {
                         setSyncStatus('synced', records.length);
                         setGdriveStatus('✓ 已同步至版本 #' + _tabBaseRevision + '（revision 檢查：無改變，未下載）', 'text-emerald-600');
+                        _recordSyncDiag('revision', 'no-download', _tabBaseRevision, _storedHash);
                     }
                     return;
                 }
@@ -3511,6 +3790,7 @@ async function autoSyncFromGdrive(rawLink, opts) {
                 '本機有未上載或不同的資料；雲端版本 #' + data.revision + '（' + data.records.length + ' 筆），本機 ' + records.length + ' 筆（本分頁基於版本 #' + _tabBaseRevision + '）。請選擇採用雲端版本，或以本機版本還原雲端（管理員還原，需輸入 RESTORE；不會逐筆合併）。');
             try { localStorage.setItem('sys_recovery_sync_3k', '1'); } catch (e) {}
             setGdriveStatus('⚠ 發現本機／雲端差異；請在衝突提示中選擇採用雲端或以本機版本還原。', 'text-amber-600');
+            _recordSyncDiag(_forceFullSync ? 'canonical(forced)' : 'canonical', 'conflict-panel', data.revision, data.snapshotHash);
             _remoteSyncInProgress = false;
             if (!_startupSyncComplete) _startupSyncComplete = true;
             return;
@@ -3519,6 +3799,7 @@ async function autoSyncFromGdrive(rawLink, opts) {
         _clearSyncConflict();
         try { localStorage.setItem('sys_recovery_sync_3k', '1'); } catch (e) {}
         _rememberSyncBaseline(data.revision, _remoteSyncSnapshot(data), null, data.snapshotHash);
+        _recordSyncDiag(_forceFullSync ? 'canonical(forced)' : 'canonical', 'adopted', data.revision, data.snapshotHash);
         _finalizeReadSync(data.records.length);
     } catch (err) {
         clearTimeout(timeoutId);
@@ -3529,6 +3810,7 @@ async function autoSyncFromGdrive(rawLink, opts) {
         setGdriveStatus(hint, 'text-red-500');
         addLog('Google Drive 同步失敗：' + err.message, 'error');
         setSyncStatus('failed', undefined, err.message);
+        _recordSyncDiag('sync', 'failed: ' + err.message, '-', '');
     }
 }
 
@@ -6011,12 +6293,12 @@ function _renderIssuePanel() {
                         actionsHtml += '<button onclick="event.stopPropagation(); _issueQuickSupersede(' + item.index + ')" class="issue-quick-btn act-supersede">↻ 取代</button>';
                     }
                     if (item.overridden) {
-                        actionsHtml += '<button onclick="event.stopPropagation(); _issueQuickUnignore(' + item.index + ')" class="issue-quick-btn act-unignore">↩ 取消忽略</button>';
+                        actionsHtml += '<button onclick="event.stopPropagation(); _issueQuickUnignore(\'' + escapeJsHtml(item.dismissalKey) + '\')" class="issue-quick-btn act-unignore">↩ 取消忽略</button>';
                     } else {
-                        actionsHtml += '<button onclick="event.stopPropagation(); _issueQuickIgnore(' + item.index + ')" class="issue-quick-btn act-ignore">✕ 忽略</button>';
+                        actionsHtml += '<button onclick="event.stopPropagation(); _issueQuickIgnore(\'' + escapeJsHtml(item.dismissalKey) + '\')" class="issue-quick-btn act-ignore">✕ 忽略</button>';
                     }
                     actionsHtml += '<button onclick="event.stopPropagation(); _issueQuickJump(' + item.index + ')" class="issue-quick-btn act-jump">→ 跳轉</button>';
-                    actionsHtml += '<button onclick="event.stopPropagation(); _issueQuickApprove(' + item.index + ')" class="issue-quick-btn act-approve">✓ 通過</button>';
+                    actionsHtml += '<button onclick="event.stopPropagation(); _issueQuickIgnore(\'' + escapeJsHtml(item.dismissalKey) + '\')" class="issue-quick-btn act-approve">✓ 通過</button>';
                 }
 
                 html += '<div class="issue-card' + overriddenClass + '" onclick="_issueQuickJump(' + item.index + ')">' +
@@ -6061,7 +6343,8 @@ function _groupIssues(validationCache) {
                 ruleId: ruleId,
                 ruleSeverity: sev,
                 message: iss.message,
-                overridden: r.overridden,
+                dismissalKey: iss.dismissalKey || '',
+                overridden: !!iss.dismissed,
                 recordSeverity: r.severity
             });
         }
@@ -6108,60 +6391,41 @@ function _issueQuickSupersede(recIdx) {
     setTimeout(function() { _renderSupersessionChain(); }, 300);
 }
 
-function _issueQuickIgnore(recIdx) {
-    if (!isAdmin()) return;
-    var key = String(recIdx);
-    _adminOverrides[key] = true;
-    try { localStorage.setItem('sys_admin_overrides_pro', JSON.stringify(_adminOverrides)); } catch(e) {}
-    try { _adminOverrides = JSON.parse(localStorage.getItem('sys_admin_overrides_pro') || '{}'); } catch(e) { _adminOverrides = {}; }
+
+
+
+
+function _dismissalEntryFromKey(key) {
+    var parts = String(key || '').split('|');
+    if (parts.length < 3) return null;
+    return { movementId: parts[0], ruleId: parts[1],
+             fingerprint: parts.slice(2).join('|'), version: 0 };
+}
+function _afterDismissalChange(message) {
+    _persistDismissals();
     revalidateAll();
     _issueGroupsCache = _groupIssues(_validationCache);
     _renderIssuePanel();
     updateValidationBadge();
     if (_currentTab === 'database') _scheduleRender('db', renderDatabaseTable);
-    showToast('已忽略 record #' + (recIdx + 1) + ' 的問題', 'info', 2000);
+    showToast(message, 'info', 3000);
+    // Persist server-side (Links edge) via the normal delta save; if
+    // other blocking errors exist the save pauses and the dismissal
+    // rides along with the next manual save — local copy already safe.
+    _saveAndAutoSyncSheets();
 }
-
-function _issueQuickUnignore(recIdx) {
+function _issueQuickIgnore(dismissalKey) {
     if (!isAdmin()) return;
-    var key = String(recIdx);
-    delete _adminOverrides[key];
-    try { localStorage.setItem('sys_admin_overrides_pro', JSON.stringify(_adminOverrides)); } catch(e) {}
-    try { _adminOverrides = JSON.parse(localStorage.getItem('sys_admin_overrides_pro') || '{}'); } catch(e) { _adminOverrides = {}; }
-    revalidateAll();
-    _issueGroupsCache = _groupIssues(_validationCache);
-    _renderIssuePanel();
-    updateValidationBadge();
-    if (_currentTab === 'database') _scheduleRender('db', renderDatabaseTable);
-    showToast('已撤銷 record #' + (recIdx + 1) + ' 的忽略', 'info', 2000);
+    var entry = _dismissalEntryFromKey(dismissalKey);
+    if (!entry) return;
+    _validationDismissals[dismissalKey] = entry;
+    _afterDismissalChange('已忽略此問題（儲存後同步至雲端，其他裝置亦生效）');
 }
-
-function _issueQuickApprove(recIdx) {
+function _issueQuickUnignore(dismissalKey) {
     if (!isAdmin()) return;
-    var key = String(recIdx);
-    _adminOverrides[key] = true;
-    try { localStorage.setItem('sys_admin_overrides_pro', JSON.stringify(_adminOverrides)); } catch(e) {}
-    try { _adminOverrides = JSON.parse(localStorage.getItem('sys_admin_overrides_pro') || '{}'); } catch(e) { _adminOverrides = {}; }
-    revalidateAll();
-    _issueGroupsCache = _groupIssues(_validationCache);
-    _renderIssuePanel();
-    updateValidationBadge();
-    showToast('已確認 record #' + (recIdx + 1) + ' 的問題', 'success', 2000);
+    delete _validationDismissals[dismissalKey];
+    _afterDismissalChange('已取消忽略此問題');
 }
-
-function _issueQuickUnignore(recIdx) {
-    if (!isAdmin()) return;
-    var key = String(recIdx);
-    delete _adminOverrides[key];
-    try { localStorage.setItem('sys_admin_overrides_pro', JSON.stringify(_adminOverrides)); } catch(e) {}
-    revalidateAll();
-    _issueGroupsCache = _groupIssues(_validationCache);
-    _renderIssuePanel();
-    updateValidationBadge();
-    if (_currentTab === 'database') _scheduleRender('db', renderDatabaseTable);
-    showToast('已取消忽略 record #' + (recIdx + 1), 'info', 2000);
-}
-
 function _issueQuickJump(recIdx) {
     if (recIdx < 0 || recIdx >= records.length) return;
     var rec = records[recIdx];
@@ -6171,17 +6435,6 @@ function _issueQuickJump(recIdx) {
     }, 260);
 }
 
-function _issueQuickApprove(recIdx) {
-    if (!isAdmin()) return;
-    if (typeof _adminOverrides !== 'object') return;
-    _adminOverrides[String(recIdx)] = true;
-    try { localStorage.setItem('sys_admin_overrides_pro', JSON.stringify(_adminOverrides)); } catch(e) {}
-    revalidateAll();
-    _issueGroupsCache = _groupIssues(_validationCache);
-    _renderIssuePanel();
-    updateValidationBadge();
-    showToast('Record #' + (recIdx + 1) + ' 已標記為通過', 'success', 2000);
-}
 
 // ---- bulk actions -----------------------------------------------------------
 
@@ -6191,19 +6444,21 @@ function _bulkIgnoreWarnings() {
     var count = 0;
     for (var i = 0; i < _validationCache.results.length; i++) {
         var r = _validationCache.results[i];
-        if (r.severity === 'warning' && !r.overridden) {
-            _adminOverrides[String(r.index)] = true;
-            count++;
-        }
+        (r.issues || []).forEach(function(iss) {
+            if (iss.severity === 'warning' && !iss.dismissed && iss.dismissalKey) {
+                var entry = _dismissalEntryFromKey(iss.dismissalKey);
+                if (entry) { _validationDismissals[iss.dismissalKey] = entry; count++; }
+            }
+        });
     }
-    try { localStorage.setItem('sys_admin_overrides_pro', JSON.stringify(_adminOverrides)); } catch(e) {}
-    try { _adminOverrides = JSON.parse(localStorage.getItem('sys_admin_overrides_pro') || '{}'); } catch(e) { _adminOverrides = {}; }
+    _persistDismissals();
     revalidateAll();
     _issueGroupsCache = _groupIssues(_validationCache);
     _renderIssuePanel();
     updateValidationBadge();
     if (_currentTab === 'database') _scheduleRender('db', renderDatabaseTable);
     showToast('已忽略 ' + count + ' 個警告', 'success', 3000);
+    _saveAndAutoSyncSheets();
 }
 
 function _bulkAutoLinkSupersession() {
