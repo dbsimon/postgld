@@ -233,7 +233,8 @@ function createMockGasEnv() {
       return Buffer.from(Array.from(input)).toString('base64');
     },
     base64Decode: (b64) => Array.from(Buffer.from(String(b64), 'base64')),
-    newBlob: (bytes, contentType, name) => makeBlob(bytes, contentType, name)
+    newBlob: (bytes, contentType, name) => makeBlob(bytes, contentType, name),
+    getUuid: () => crypto.randomUUID()
   };
 
   const sandbox = {
@@ -988,7 +989,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.5-title-field');
+  assert.strictEqual(ping.version, '3.6-id-backfill');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1667,4 +1668,41 @@ test('Title field: applyOps Title patch, identity bare, identical patch no-op', 
   get(sandbox, { mode: 'full' }); // regenerates dirty readables
   const cur = ss.getSheetByName('Current View').getDataRange().getValues();
   assert.ok(cur.flat().includes('Dr CHAN Tai-man'), JSON.stringify(cur));
+});
+
+test('ID backfill: blank/duplicate IDs in all masters get UUIDs, idempotent', () => {
+  const { sandbox, ss, scriptProperties } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' }); // creates sheets + migration
+  const mov = ss.getSheetByName('Movements');
+  mov.appendRow(['', 'Miss CHAN Wai-man', 'ASO', 'HAD', 'SO', 'LR', '01.02.2025', '8/2025']);
+  mov.appendRow(['m-dup', 'WONG Tai-man', 'ASO', 'HAD', 'SO', 'LR', '01.03.2025', '9/2025']);
+  mov.appendRow(['m-dup', 'LEE Siu-ming', 'ASO', 'HAD', 'SO', 'LR', '01.04.2025', '10/2025']);
+  mov.appendRow(['m-keep', 'HO Ka-yan', 'ASO', 'HAD', 'SO', 'LR', '01.05.2025', '11/2025']);
+  ss.getSheetByName('Colleagues').appendRow(['', 'CHAN Wai-man']);
+  ss.getSheetByName('Posts').appendRow(['', 'SO', 'LR']);
+  ss.getSheetByName('Notices').appendRow(['', '8/2025']);
+  // Simulate pre-3.6 deployment: flag absent, auto-migrate must rerun.
+  delete scriptProperties.ID_BACKFILL_MIGRATED;
+  const revBefore = sandbox.getWorkbookRevision();
+  sandbox.migrateToSchemaV3_();
+  assert.strictEqual(sandbox.getWorkbookRevision(), revBefore + 1,
+    'backfill bumps revision so clients resync and learn the IDs');
+  const rows = mov.getDataRange().getValues();
+  const ids = rows.slice(1).map((r) => r[0]);
+  assert.ok(ids.every(Boolean), 'every movement row has an ID: ' + ids);
+  assert.strictEqual(new Set(ids).size, ids.length, 'IDs unique');
+  assert.strictEqual(ids[1], 'm-dup', 'first duplicate keeps ID');
+  assert.notStrictEqual(ids[2], 'm-dup', 'later duplicate reassigned');
+  assert.strictEqual(ids[3], 'm-keep', 'existing ID untouched');
+  assert.match(ids[0], /^[0-9a-f-]{36}$/, 'blank ID backfilled with UUID');
+  assert.ok(ss.getSheetByName('Colleagues').getDataRange().getValues()[1][0], 'Person ID backfilled');
+  assert.ok(ss.getSheetByName('Posts').getDataRange().getValues()[1][0], 'Post ID backfilled');
+  assert.ok(ss.getSheetByName('Notices').getDataRange().getValues()[1][0], 'Notice ID backfilled');
+  assert.strictEqual(scriptProperties.ID_BACKFILL_MIGRATED, '1');
+  // Idempotent: rerun changes nothing.
+  sandbox.migrateToSchemaV3_();
+  assert.deepStrictEqual(mov.getDataRange().getValues().slice(1).map((r) => r[0]), ids);
+  // Ping reports the new version.
+  const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
+  assert.strictEqual(ping.version, '3.6-id-backfill');
 });
