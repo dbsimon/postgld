@@ -462,6 +462,21 @@
                             <input type="text" id="manualName" class="w-full px-4 py-2 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500" placeholder="例如：YAU Ho-yin, Edith">
                         </div>
                         <div>
+                            <label class="block text-xs font-bold text-slate-500 mb-1">紀錄類型 (Movement Type)</label>
+                            <select id="manualMovementType" onchange="_syncDepartureForm('manual')" class="w-full px-4 py-2 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
+                                <option value="Posting">調動 Posting</option>
+                                <option value="Departure">離職 Departure</option>
+                            </select>
+                        </div>
+                        <div id="manualDepartureReasonWrap" class="hidden">
+                            <label class="block text-xs font-bold text-slate-500 mb-1">離職原因 (Departure Reason)</label>
+                            <select id="manualDepartureReason" class="w-full px-4 py-2 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
+                                <option value="Retirement">退休 Retirement</option>
+                                <option value="Resignation">辭職 Resignation</option>
+                                <option value="Transfer-out">調出 Transfer-out</option>
+                            </select>
+                        </div>
+                        <div>
                             <label class="block text-xs font-bold text-slate-500 mb-1">原職 (From Post)</label>
                             <input type="text" id="manualFromPost" class="w-full px-4 py-2 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
                         </div>
@@ -469,11 +484,11 @@
                             <label class="block text-xs font-bold text-slate-500 mb-1">原部門 (From Dept)</label>
                             <input type="text" id="manualFromDept" class="w-full px-4 py-2 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
                         </div>
-                        <div>
+                        <div id="manualToPostWrap">
                             <label class="block text-xs font-bold text-slate-500 mb-1">現職 (To Post)</label>
                             <input type="text" id="manualToPost" class="w-full px-4 py-2 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
                         </div>
-                        <div>
+                        <div id="manualToDeptWrap">
                             <label class="block text-xs font-bold text-slate-500 mb-1">現部門 (To Dept)</label>
                             <input type="text" id="manualToDept" class="w-full px-4 py-2 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
                         </div>
@@ -562,6 +577,21 @@
                         <input type="text" id="editName" class="w-full px-4 py-2 border rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
                     </div>
                     <div>
+                        <label class="block text-xs font-bold text-slate-500 mb-1">紀錄類型 (Movement Type)</label>
+                        <select id="editMovementType" onchange="_syncDepartureForm('edit')" class="w-full px-4 py-2 border rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
+                            <option value="Posting">調動 Posting</option>
+                            <option value="Departure">離職 Departure</option>
+                        </select>
+                    </div>
+                    <div id="editDepartureReasonWrap" class="hidden">
+                        <label class="block text-xs font-bold text-slate-500 mb-1">離職原因 (Departure Reason)</label>
+                        <select id="editDepartureReason" class="w-full px-4 py-2 border rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
+                            <option value="Retirement">退休 Retirement</option>
+                            <option value="Resignation">辭職 Resignation</option>
+                            <option value="Transfer-out">調出 Transfer-out</option>
+                        </select>
+                    </div>
+                    <div>
                         <label class="block text-xs font-bold text-slate-500 mb-1">原職 (From Post)</label>
                         <input type="text" id="editFromPost" class="w-full px-4 py-2 border rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
                     </div>
@@ -569,11 +599,11 @@
                         <label class="block text-xs font-bold text-slate-500 mb-1">原部門 (From Dept)</label>
                         <input type="text" id="editFromDept" class="w-full px-4 py-2 border rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
                     </div>
-                    <div>
+                    <div id="editToPostWrap">
                         <label class="block text-xs font-bold text-slate-500 mb-1">現職 (To Post)</label>
                         <input type="text" id="editToPost" class="w-full px-4 py-2 border rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
                     </div>
-                    <div>
+                    <div id="editToDeptWrap">
                         <label class="block text-xs font-bold text-slate-500 mb-1">現部門 (To Dept)</label>
                         <input type="text" id="editToDept" class="w-full px-4 py-2 border rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
                     </div>
@@ -598,7 +628,7 @@
         </div>
     </div>
 
-    <script src="login-bootstrap.js?v=3f-20261215"></script>
+    <script src="login-bootstrap.js?v=3i-20261215"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
