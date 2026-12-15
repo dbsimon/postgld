@@ -88,6 +88,14 @@ function ensureRecordMeta(rec, sourceType) {
   sourceType = sourceType || 'manual';
   var now = new Date().toISOString();
   rec._id = rec._id || generateRecordId();
+  // Stable sync identity from creation (manual / AI / import): delta
+  // save targets movements by _movementId, and a record without one
+  // could block or duplicate on save. Existing IDs are never replaced
+  // (an edit to a server row keeps its Movement ID).
+  if (!rec._movementId) {
+    rec._movementId = (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID() : generateRecordId();
+  }
   rec._createdAt = rec._createdAt || now;
   rec._updatedAt = now;
   rec._updatedBy = sourceType === 'ai-extract' ? 'ai' : (sourceType === 'gdrive-sync' ? 'sync' : (sourceType === 'excel-import' ? 'import' : 'admin'));
