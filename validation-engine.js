@@ -311,14 +311,17 @@ function _isActiveValidationRecord(rec) {
   if (!rec || rec.cancelledFlag || rec.supersededFlag) return false;
   var noticeStatus = String(rec.noticeStatus || '').toLowerCase();
   if (noticeStatus === 'superseded' || noticeStatus === 'cancelled' || noticeStatus === 'canceled') return false;
-  if (rec.noticeSupersededBy) return false;
+  // A notice-level superseded-by LINK alone does not deactivate every
+  // movement in that notice: movement-level supersession is authoritative
+  // (mirrors isMovementActiveForOccupancy, which checks notice STATUS only).
+  // Treating the link as inactive erased tenure ends (e.g. a whole PN's
+  // out-movements), producing false C07 overlaps for later successors.
   var movementId = rec._movementId || rec.movementId || '';
   if (movementId && typeof isMovementSupersededByLink === 'function' && isMovementSupersededByLink(movementId)) return false;
   if (typeof _resolveCanonicalMovement === 'function' && typeof isMovementActiveForOccupancy === 'function') {
     var movement = _resolveCanonicalMovement(rec);
     if (movement && !isMovementActiveForOccupancy(movement)) return false;
   }
-  if (typeof isNoticeSupersededByAdmin === 'function' && rec.posting_notice && isNoticeSupersededByAdmin(rec.posting_notice)) return false;
   return true;
 }
 
