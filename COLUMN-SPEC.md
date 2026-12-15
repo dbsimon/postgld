@@ -94,7 +94,7 @@ Version 2.0  ·  2026-07-05
 | # | Column | R/O | B/T | PK | Format | Front-End Usage | Readable Sheets | GAS Usage |
 |---|---|---|---|---|---|---|---|---|
 | A | **Person ID** | R | T | ✓ | `id` | — | — | hash(normalised name); joins to Movements.L |
-| B | **Name** | R | B | ✓ | `text` | displays in all name fields | Current View C | normalised full name with title prefix |
+| B | **Name** | R | B | ✓ | `text` | bare name; displayed as Title + Name | Current View C (with Title) | bare name — identity key ignores title (Miss/Ms same colleague) |
 | C | **Nickname** | O | B | — | `text` | shown after name in parens: `CHAN Tai-man (阿Man)` | Current View D | sourced from personNicknames localStorage |
 | D | **Inferred Rank** | O | T | — | `text` | — | — | `Mr` / `Miss` / `Ms` / `Mrs` / `Dr` / `Madam` from name parse |
 | E | **Notes** | O | B | — | `note` | shown in history sidebar detail panel | Current View K (appended) | sourced from personNotes localStorage; editable via saveSelectionRemark |
@@ -237,7 +237,7 @@ carry them and the server merges them by entity ID on restore
 | Movements | AA–AD | `Version` (int, from 1), `UpdatedBy` (actorId), `DeletedAt` (ISO tombstone, empty = alive), `LastOpId` |
 | Notices | M–P | same four |
 | Posts | K–N | same four |
-| Colleagues | R–Y | same four, then `ImageFileId`, `ImageThumbFileId` (Drive, Step 2c), `ImageHash` (hash of joined `Image Data 1..8`), `ImageVersion` (0 = no photo, 1 = migrated photo) |
+| Colleagues | R–Z | same four, then `ImageFileId`, `ImageThumbFileId` (Drive, Step 2c), `ImageHash` (hash of joined `Image Data 1..8`), `ImageVersion` (0 = no photo, 1 = migrated photo), `Title` （稱謂， v3.5: Miss/Ms/Mrs/Mr/Dr/Madam or free text; backfilled from Name prefix / latest movement; latest non-empty title wins; identity still bare name) |
 
 New sheets: **Links** (`LinkId, Kind, FromId, ToId, Version, UpdatedBy,
 DeletedAt, LastOpId, CreatedAt, UpdatedAt`; FromId = superseded,
