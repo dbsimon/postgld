@@ -352,6 +352,10 @@
                                 * 此版面展示該對象所有歷史調動。您可以點擊右側的編輯按鈕來修正數據錯誤。
                             </div>
                             <div id="selectionRemarkPanel" class="hidden mt-4 space-y-2">
+                                <div id="selectionTitleGroup" class="space-y-1">
+                                    <label class="block text-xs font-bold text-slate-500">稱謂 (Title)</label>
+                                    <input type="text" id="selectionTitleInput" list="titleOptions" class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none" placeholder="Miss / Ms / Mr...">
+                                </div>
                                 <div id="selectionNicknameGroup" class="space-y-1">
                                     <label class="block text-xs font-bold text-slate-500">Nickname / 暱稱</label>
                                     <input type="text" id="selectionNicknameInput" class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none" placeholder="人物暱稱...">
@@ -449,9 +453,13 @@
                         <p class="text-xs text-slate-500 mt-1">可直接輸入調動資料並加入數據庫。</p>
                     </div>
                     <div class="p-6 grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div class="md:col-span-2">
+                        <div>
+                            <label class="block text-xs font-bold text-slate-500 mb-1">稱謂 (Title)</label>
+                            <input type="text" id="manualTitle" list="titleOptions" class="w-full px-4 py-2 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500" placeholder="Miss / Ms / Mr...">
+                        </div>
+                        <div>
                             <label class="block text-xs font-bold text-slate-500 mb-1">姓名 (Name)</label>
-                            <input type="text" id="manualName" class="w-full px-4 py-2 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500" placeholder="例如：Miss YAU Ho-yin, Edith">
+                            <input type="text" id="manualName" class="w-full px-4 py-2 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500" placeholder="例如：YAU Ho-yin, Edith">
                         </div>
                         <div>
                             <label class="block text-xs font-bold text-slate-500 mb-1">原職 (From Post)</label>
@@ -529,6 +537,12 @@
         </div>
     </div>
 
+    <datalist id="titleOptions">
+        <option value="Miss"></option><option value="Ms"></option>
+        <option value="Mrs"></option><option value="Mr"></option>
+        <option value="Dr"></option><option value="Madam"></option>
+    </datalist>
+
     <!-- Edit Modal -->
     <div id="editModal" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm hidden flex items-center justify-center z-[100] p-4">
         <div class="bg-white rounded-3xl w-full max-w-lg shadow-2xl overflow-hidden">
@@ -539,7 +553,11 @@
             <div class="p-8 space-y-4">
                 <input type="hidden" id="editIndex">
                 <div class="grid grid-cols-2 gap-4">
-                    <div class="col-span-2">
+                    <div>
+                        <label class="block text-xs font-bold text-slate-500 mb-1">稱謂 (Title)</label>
+                        <input type="text" id="editTitle" list="titleOptions" class="w-full px-4 py-2 border rounded-xl outline-none focus:ring-2 focus:ring-blue-500" placeholder="Miss / Ms / Mr...">
+                    </div>
+                    <div>
                         <label class="block text-xs font-bold text-slate-500 mb-1">姓名 (Name)</label>
                         <input type="text" id="editName" class="w-full px-4 py-2 border rounded-xl outline-none focus:ring-2 focus:ring-blue-500">
                     </div>
@@ -580,7 +598,7 @@
         </div>
     </div>
 
-    <script src="login-bootstrap.js?v=3d-20261215"></script>
+    <script src="login-bootstrap.js?v=3e-20261215"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
