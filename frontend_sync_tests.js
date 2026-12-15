@@ -41,7 +41,7 @@ test('fingerprint excludes photo bodies (marker only) and is order-stable', () =
   const big = 'data:image/jpeg;base64,' + 'A'.repeat(200000);
   const snap = { records: [rec()], images: { 'Mr CHAN Tai-man': big } };
   const normalised = sync.normaliseSnapshot(snap);
-  assert.match(normalised.images['Mr CHAN Tai-man'], /^img:\d+:[0-9a-z]+$/);
+  assert.match(normalised.images['CHAN Tai-man'], /^img:\d+:[0-9a-z]+$/);
   assert.ok(!JSON.stringify(normalised).includes('AAAA'));
   assert.strictEqual(
     sync.fingerprintSnapshot(snap),
@@ -388,7 +388,7 @@ test('server-hash marker survives normalise/fingerprint; body hash match', () =>
     images: { 'Mr CHAN Tai-man': marker },
     colleaguesMeta: { 'Mr CHAN Tai-man': { personId: 'p1', imageHash: 'abc123==', imageFileId: 'f1', imageVersion: 1 } }
   };
-  assert.strictEqual(sync.normaliseSnapshot(snap).images['Mr CHAN Tai-man'], marker);
+  assert.strictEqual(sync.normaliseSnapshot(snap).images['CHAN Tai-man'], marker);
   assert.strictEqual(sync.fingerprintSnapshot(snap), sync.fingerprintSnapshot(JSON.parse(JSON.stringify(snap))));
   const body = 'data:image/jpeg;base64,AAAA';
   assert.ok(sync.bodyMatchesImageHash(body, sync.imageMarker(body)));
@@ -429,9 +429,9 @@ test('applyChangeOps: imageChanged with identity folds in, no full sync', () => 
       patch: { imageChanged: true, imageHash: 'H2', imageFileId: 'f2', imageVersion: 2 } }
   ]);
   assert.strictEqual(feed.needsFullSync, false);
-  assert.strictEqual(feed.snapshot.images['Mr CHAN Tai-man'], 'imghash:H2');
-  assert.strictEqual(feed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].imageHash, 'H2');
-  assert.strictEqual(feed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].imageVersion, 2);
+  assert.strictEqual(feed.snapshot.images['CHAN Tai-man'], 'imghash:H2');
+  assert.strictEqual(feed.snapshot.colleaguesMeta['CHAN Tai-man'].imageHash, 'H2');
+  assert.strictEqual(feed.snapshot.colleaguesMeta['CHAN Tai-man'].imageVersion, 2);
   assert.deepStrictEqual(feed.photoInvalidations,
     [{ personId: 'p1', imageVersion: 2, imageHash: 'H2', imageFileId: 'f2', deleted: false }]);
   // Deletion via explicit empty hash.
@@ -440,8 +440,8 @@ test('applyChangeOps: imageChanged with identity folds in, no full sync', () => 
       patch: { imageChanged: true, imageHash: '', imageVersion: 3 } }
   ]);
   assert.strictEqual(delFeed.needsFullSync, false);
-  assert.strictEqual(delFeed.snapshot.images['Mr CHAN Tai-man'], undefined);
-  assert.strictEqual(delFeed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].imageHash, undefined);
+  assert.strictEqual(delFeed.snapshot.images['CHAN Tai-man'], undefined);
+  assert.strictEqual(delFeed.snapshot.colleaguesMeta['CHAN Tai-man'].imageHash, undefined);
   // Bare imageChanged (pre-2c feed) still needs full sync + invalidation.
   const bare = sync.applyChangeOps(base, [
     { entityType: 'person', entityId: 'p1', kind: 'upsert', newVersion: 5, patch: { imageChanged: true } }
@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3c-20261214'"), 'cache-bust step3c perf');
-  assert.ok(index.includes('login-bootstrap.js?v=3c-20261214'));
+  assert.ok(bootstrap.includes("'3d-20261215'"), 'cache-bust step3c perf');
+  assert.ok(index.includes('login-bootstrap.js?v=3d-20261215'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -495,9 +495,9 @@ test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
       patch: { imageChanged: true, imageHash: 'H2', imageVersion: 2 } }
   ]);
   assert.strictEqual(feed.needsFullSync, false);
-  assert.strictEqual(feed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].version, 7);
-  assert.strictEqual(feed.snapshot.colleaguesMeta['Mr CHAN Tai-man'].imageVersion, 2);
-  assert.strictEqual(feed.snapshot.images['Mr CHAN Tai-man'], 'imghash:H2');
+  assert.strictEqual(feed.snapshot.colleaguesMeta['CHAN Tai-man'].version, 7);
+  assert.strictEqual(feed.snapshot.colleaguesMeta['CHAN Tai-man'].imageVersion, 2);
+  assert.strictEqual(feed.snapshot.images['CHAN Tai-man'], 'imghash:H2');
 });
 
 // ---- Step 3: false-conflict banner regression + restore planning ----------
@@ -536,7 +536,7 @@ test('Step 3 content-only diff: stale local meta vs cloud meta = no conflict', (
   assert.match(sync.fingerprintSnapshot(local), /^v3:/);
   // Versions survive in the stored/base snapshot for buildOps baseVersion.
   assert.strictEqual(sync.normaliseSnapshot(cloud).records[0].version, 1);
-  assert.strictEqual(sync.normaliseSnapshot(cloud).colleaguesMeta['Mr CHAN Tai-man'].imageVersion, 2);
+  assert.strictEqual(sync.normaliseSnapshot(cloud).colleaguesMeta['CHAN Tai-man'].imageVersion, 2);
 
   // Genuine content edits still diff/conflict.
   const edited = JSON.parse(JSON.stringify(local));
@@ -667,11 +667,11 @@ test('syncCanonicalStores honours skipMetadataPersist; images persist once', () 
 test('content fingerprint does not hash photo bodies (presence only)', () => {
   const big = 'data:image/jpeg;base64,' + 'A'.repeat(200000);
   const snap = { records: [rec()], images: { 'Mr CHAN Tai-man': big } };
-  assert.strictEqual(sync.contentSnapshot(snap).images['Mr CHAN Tai-man'], 'photo');
+  assert.strictEqual(sync.contentSnapshot(snap).images['CHAN Tai-man'], 'photo');
   assert.strictEqual(sync.normaliseSnapshot(snap, { imagePresenceOnly: true })
-    .images['Mr CHAN Tai-man'], 'photo');
+    .images['CHAN Tai-man'], 'photo');
   // Default normalise (base snapshot / buildOps) still carries identity.
-  assert.match(sync.normaliseSnapshot(snap).images['Mr CHAN Tai-man'], /^img:\d+:/);
+  assert.match(sync.normaliseSnapshot(snap).images['CHAN Tai-man'], /^img:\d+:/);
 });
 
 test('app.js edit path: coalesced idle sync, render-safe validation (source)', () => {
@@ -712,4 +712,123 @@ test('buildOps: empty-PN / default-only notice generates no op (screenshot)', ()
   // Panel belt-and-braces filter exists in app.js.
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   assert.ok(app.includes('_isIdenticalOpConflict'), 'identical conflicts filtered');
+});
+
+// ---- colleague title-insensitive identity (Miss/Ms CHAN Wai-man) ------------
+test('stripTitlePrefix/personIdentityKey: titles ignored, real names intact', () => {
+  const cases = [
+    ['Miss CHAN Wai-man', 'CHAN Wai-man'], ['Ms CHAN Wai-man', 'CHAN Wai-man'],
+    ['Ms. CHAN Wai-man', 'CHAN Wai-man'], ['MRS CHAN Wai-man', 'CHAN Wai-man'],
+    ['Mr. CHAN Tai-man', 'CHAN Tai-man'], ['dr CHAN Tai-man', 'CHAN Tai-man'],
+    ['Dr. CHAN Tai-man', 'CHAN Tai-man'], ['(Ms) CHAN Wai-man', 'CHAN Wai-man'],
+    ['CHAN Wai-man, Miss', 'CHAN Wai-man'], ['CHAN Wai-man (Ms)', 'CHAN Wai-man'],
+    ['CHAN Wai-man', 'CHAN Wai-man'], ['Mistry', 'Mistry'],
+    ['Miss', 'Miss'], ['Ms', 'Ms'], ['Dr', 'Dr'], ['', ''],
+    ['Missy CHAN', 'Missy CHAN'], ['Msc CHAN', 'Msc CHAN']
+  ];
+  for (const [input, expected] of cases) {
+    assert.strictEqual(sync.stripTitlePrefix(input), expected, input);
+  }
+  assert.strictEqual(sync.personIdentityKey('Miss CHAN Wai-man'),
+    sync.personIdentityKey('ms. chan wai man'));
+  assert.ok(sync.samePersonName('Miss CHAN Wai-man', 'Ms CHAN Wai-man'));
+  assert.ok(!sync.samePersonName('Miss CHAN Wai-man', 'Ms CHAN Wai-ling'));
+  assert.ok(!sync.samePersonName('', ''));
+});
+
+test('snapshot merge: Miss/Ms variant rows become one colleague, nothing lost', () => {
+  const snap = {
+    records: [
+      rec({ _movementId: 'a', name: 'Miss CHAN Wai-man', posting_notice: '8/2025' }),
+      rec({ _movementId: 'b', name: 'Ms CHAN Wai-man', posting_notice: '9/2025' })
+    ],
+    nicknames: { 'Miss CHAN Wai-man': '', 'Ms CHAN Wai-man': 'Ah Man' },
+    notes: { 'Miss CHAN Wai-man': 'note from Miss row' },
+    images: { 'Miss CHAN Wai-man': 'imghash:DRIVEHASH' },
+    colleaguesMeta: {
+      'Miss CHAN Wai-man': { personId: 'p-miss', version: 3, imageVersion: 2,
+        imageHash: 'DRIVEHASH', imageFileId: 'f1', inferredRank: 'Miss' },
+      'Ms CHAN Wai-man': { personId: 'p-ms', version: 5, imageVersion: 0, inferredRank: 'Ms' }
+    }
+  };
+  const n = sync.normaliseSnapshot(snap);
+  assert.deepStrictEqual(n.records.map((r) => r.name), ['CHAN Wai-man', 'CHAN Wai-man']);
+  assert.deepStrictEqual(Object.keys(n.colleaguesMeta), ['CHAN Wai-man']);
+  // Drive-photo row is canonical: its Person ID/version/photo win…
+  assert.strictEqual(n.colleaguesMeta['CHAN Wai-man'].personId, 'p-miss');
+  assert.strictEqual(n.colleaguesMeta['CHAN Wai-man'].version, 3);
+  assert.strictEqual(n.images['CHAN Wai-man'], 'imghash:DRIVEHASH');
+  // …while nickname/notes fall back to whichever variant has them.
+  assert.strictEqual(n.nicknames['CHAN Wai-man'], 'Ah Man');
+  assert.strictEqual(n.notes['CHAN Wai-man'], 'note from Miss row');
+  // Miss-titled snapshot and Ms-titled snapshot fingerprint identically.
+  const asMs = JSON.parse(JSON.stringify(snap));
+  asMs.records[0].name = 'Ms CHAN Wai-man';
+  assert.strictEqual(sync.fingerprintSnapshot(snap), sync.fingerprintSnapshot(asMs));
+  assert.strictEqual(sync.diffSnapshots(snap, asMs).changed, 0);
+});
+
+test('buildOps: nickname edit targets existing Person ID, no duplicate person', () => {
+  const base = {
+    records: [rec({ name: 'Miss CHAN Wai-man', personId: 'p-miss', version: 2 })],
+    nicknames: { 'Miss CHAN Wai-man': 'Old' },
+    colleaguesMeta: { 'Miss CHAN Wai-man': { personId: 'p-miss', version: 3 } }
+  };
+  const local = {
+    records: [rec({ name: 'Ms CHAN Wai-man', personId: 'local-hash', version: 2 })],
+    nicknames: { 'CHAN Wai-man': 'New' },
+    colleaguesMeta: { 'CHAN Wai-man': { personId: 'local-hash', version: 0 } }
+  };
+  const built = sync.buildOps(base, local, { idGen: () => 'op-x' });
+  const personOps = built.ops.filter((o) => o.entityType === 'person');
+  assert.strictEqual(personOps.length, 1, JSON.stringify(built.ops));
+  assert.strictEqual(personOps[0].entityId, 'p-miss', 'existing server ID retained');
+  assert.strictEqual(personOps[0].baseVersion, 3);
+  assert.strictEqual(personOps[0].patch.Nickname, 'New');
+  assert.ok(!('Name' in personOps[0].patch) || personOps[0].patch.Name === 'CHAN Wai-man');
+  // Title change alone is not a movement reassignment: no Person ID patch.
+  assert.ok(!built.ops.some((o) => o.entityType === 'movement'),
+    'no movement op for Miss->Ms: ' + JSON.stringify(built.ops));
+});
+
+test('PersonStore grouping: Miss + Ms movements share one person/history', () => {
+  const ctx = { console, Date, Math, JSON, String, Number, Array, Object, Set, Map,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    personNicknames: { 'Ms CHAN Wai-man': 'Ah Man' },
+    personNotes: {}, personImages: { 'Miss CHAN Wai-man': 'data:image/png;base64,ABC' },
+    roleNotes: {} };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'remark-parser.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'data-model.js'), 'utf8'), ctx);
+  const rows = [
+    { name: 'Miss CHAN Wai-man', from_post: 'ASO', from_dept: 'HAD', to_post: 'SO', to_dept: 'LR', date: '01.02.2021', remark: '', posting_notice: '5/2021' },
+    { name: 'Ms CHAN Wai-man', from_post: 'SO', from_dept: 'LR', to_post: 'SSO', to_dept: 'HAD', date: '01.03.2025', remark: '', posting_notice: '8/2025' }
+  ];
+  vm.runInContext('seedCanonicalFromFlat(' + JSON.stringify(rows) + ')', ctx);
+  const people = vm.runInContext('Object.values(PersonStore)', ctx);
+  assert.strictEqual(people.length, 1, 'one colleague');
+  assert.strictEqual(people[0].name, 'CHAN Wai-man');
+  assert.strictEqual(people[0].nickname, 'Ah Man', 'nickname from Ms variant');
+  assert.strictEqual(people[0].image, 'data:image/png;base64,ABC', 'photo from Miss variant');
+  const history = vm.runInContext("findMovementsByPersonName('Ms CHAN Wai-man').length", ctx);
+  assert.strictEqual(history, 2, 'history grouped across titles');
+});
+
+test('validation: Miss vs Ms same person (C02 same-day, C03 holder)', () => {
+  const ctx = loadValidationEngine();
+  const a = { _movementId: 'a', name: 'Miss CHAN Wai-man', from_post: 'ASO', from_dept: 'HAD',
+    to_post: 'SO', to_dept: 'LR', date: '01.02.2025', remark: '', posting_notice: '1/2025' };
+  const b = { _movementId: 'b', name: 'Ms CHAN Wai-man', from_post: 'SO', from_dept: 'LR',
+    to_post: 'SSO', to_dept: 'HAD', date: '01.02.2025', remark: '', posting_notice: '2/2025' };
+  const result = ctx.validateAllRecords([a, b]);
+  const c02 = result.results.flatMap((r) => r.issues).filter((i) => i.ruleId === 'C02');
+  assert.ok(c02.length >= 1, 'same-day duplicate detected across titles');
+  // Same holder re-posted to same post under another title is not C03.
+  const c = { _movementId: 'c', name: 'Miss CHAN Wai-man', from_post: 'ASO', from_dept: 'HAD',
+    to_post: 'SO', to_dept: 'LR', date: '01.01.2024', remark: '', posting_notice: '1/2024' };
+  const d = { _movementId: 'd', name: 'Ms CHAN Wai-man', from_post: 'SO', from_dept: 'LR',
+    to_post: 'SO', to_dept: 'LR', date: '01.06.2024', remark: '', posting_notice: '6/2024' };
+  const r2 = ctx.validateAllRecords([c, d]);
+  assert.ok(!r2.results.flatMap((r) => r.issues).some((i) => i.ruleId === 'C03'),
+    'same person is not a multi-holder conflict');
 });
