@@ -7,7 +7,8 @@ const assert = require('assert');
 const crypto = require('crypto');
 const { test } = require('node:test');
 
-function createMockGasEnv() {
+function createMockGasEnv(options) {
+  options = options || {};
   const sheets = {};
 
   function makeSheet(name) {
@@ -135,6 +136,10 @@ function createMockGasEnv() {
 
   const scriptProperties = {};
   const projectTriggers = [];
+  // Script-lock mock: held=true simulates another execution (readable
+  // trigger / another save) holding the lock. waitLock throws like the
+  // real LockService after its timeout; tryLock reports availability.
+  const lockState = { held: !!options.lockHeld, waitCalls: [], tryCalls: [], releases: 0 };
 
   // ---- DriveApp + Utilities mocks (Step 2c) ----
   const drive = {
@@ -281,9 +286,15 @@ function createMockGasEnv() {
     },
     LockService: {
       getScriptLock: () => ({
-        waitLock: () => {},
-        tryLock: () => true,
-        releaseLock: () => {}
+        waitLock: (ms) => {
+          lockState.waitCalls.push(ms);
+          if (lockState.held) throw new Error('Lock timeout (mock)');
+        },
+        tryLock: (ms) => {
+          lockState.tryCalls.push(ms);
+          return !lockState.held;
+        },
+        releaseLock: () => { lockState.releases++; }
       })
     },
     ContentService: {
@@ -314,7 +325,7 @@ function createMockGasEnv() {
   const gasCode = fs.readFileSync(path.join(__dirname, 'google_app_script.txt'), 'utf8');
   vm.createContext(sandbox);
   vm.runInContext(gasCode, sandbox, { filename: 'google_app_script.txt' });
-  return { sandbox, ss, scriptProperties, projectTriggers, drive };
+  return { sandbox, ss, scriptProperties, projectTriggers, drive, lockState };
 }
 
 test('GAS doPost restoreSnapshot saves canonical Movements, Notices, Colleagues, and Posts without header duplication or data loss', () => {
@@ -645,7 +656,7 @@ test('Step 2a migration: v3 columns, Version backfill, Links, SyncOps, idempoten
   assert.strictEqual(res.deprecated, undefined);
 
   const mov = ss.getSheetByName('Movements').getDataRange().getValues();
-  assert.deepStrictEqual(mov[0].slice(26), ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId']);
+  assert.deepStrictEqual(mov[0].slice(26), ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId', 'MovementType', 'DepartureReason']);
   assert.strictEqual(mov[1][26], 1, 'Version backfilled to 1');
 
   const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
@@ -700,7 +711,7 @@ test('Step 3 restore preserves v3 tail by ID, bumps Version; new rows default Ve
   assert.strictEqual(mov[1][10], 'Edited remark');
   // Restore bumps Version + stamps actor/op so pre-restore baseVersions
   // conflict instead of applying on top of restored fields.
-  assert.deepStrictEqual(mov[1].slice(26), [8, 'restoreSnapshot', '', 'restoreSnapshot'],
+  assert.deepStrictEqual(mov[1].slice(26), [8, 'restoreSnapshot', '', 'restoreSnapshot', 'Posting', ''],
     'v3 tail preserved except Version bump + restore stamp');
 
   const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
@@ -816,7 +827,7 @@ test('Step 2b applyOps: disjoint edits apply, version bump, SyncOps feed', () =>
 
   const mov = ss.getSheetByName('Movements').getDataRange().getValues();
   assert.strictEqual(mov[1][10], 'Delta edit');
-  assert.deepStrictEqual(mov[1].slice(26), [2, 'Simon', '', 'o1']);
+  assert.deepStrictEqual(mov[1].slice(26), [2, 'Simon', '', 'o1', 'Posting', '']);
   const col = ss.getSheetByName('Colleagues').getDataRange().getValues();
   assert.strictEqual(col[1][2], 'Ah Man');
   assert.strictEqual(col[1][17], 2);
@@ -989,7 +1000,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.6-id-backfill');
+  assert.strictEqual(ping.version, '3.8-departure');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1597,7 +1608,7 @@ test('Title field: migration adds Title column, backfills latest movement title'
   const { sandbox, ss, scriptProperties } = createMockGasEnv();
   // Pre-Title workbook: v3 tail without Title, bare colleague names,
   // movements carrying Miss (2021) then Ms (2025).
-  const tail = ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId'];
+  const tail = ['Version', 'UpdatedBy', 'DeletedAt', 'LastOpId', 'MovementType', 'DepartureReason'];
   const colTail = tail.concat(['ImageFileId', 'ImageThumbFileId', 'ImageHash', 'ImageVersion']);
   const movSheet = ss.insertSheet('Movements');
   const movRows = [MOV_HEADERS.concat(tail),
@@ -1704,5 +1715,149 @@ test('ID backfill: blank/duplicate IDs in all masters get UUIDs, idempotent', ()
   assert.deepStrictEqual(mov.getDataRange().getValues().slice(1).map((r) => r[0]), ids);
   // Ping reports the new version.
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.6-id-backfill');
+  assert.strictEqual(ping.version, '3.8-departure');
+});
+
+test('busy: readable trigger skips when lock held, keeps dirty flag, tryLock(0)', () => {
+  const { sandbox, scriptProperties, lockState } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' }); // sheets + migration
+  scriptProperties.READABLES_DIRTY = '1';
+  lockState.tryCalls.length = 0; // ignore initial-migration lock probe
+  lockState.held = true; // a save holds the lock
+  assert.strictEqual(sandbox.regenerateReadableSheetsIfDirty(), false,
+    'trigger must yield instead of queueing behind / blocking saves');
+  assert.strictEqual(scriptProperties.READABLES_DIRTY, '1',
+    'dirty flag kept so the next trigger run regenerates');
+  assert.deepStrictEqual(lockState.tryCalls, [0], 'non-blocking tryLock(0) only');
+  lockState.held = false;
+  assert.strictEqual(sandbox.regenerateReadableSheetsIfDirty(), true);
+  assert.strictEqual(scriptProperties.READABLES_DIRTY, undefined, 'dirty cleared after regen');
+});
+
+test('busy: doPost waits 30s then LOCK_TIMEOUT, writes nothing; retry same batchId applies once', () => {
+  const { sandbox, ss, lockState } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  const payload = {
+    pwd: 'XXXX', schemaVersion: 3, action: 'applyOps', batchId: 'busy-batch-1',
+    baseRevision: sandbox.getWorkbookRevision(),
+    ops: [{
+      opId: 'op-busy-1', entityType: 'movement', entityId: 'm-busy',
+      kind: 'upsert', baseVersion: 0,
+      patch: { Name: 'CHAN Tai-man', 'To Post': 'SO', 'To Dept': 'LR',
+               'Effective Date': '01.02.2027', 'PN No.': '1/2027' }
+    }],
+    auditEvents: []
+  };
+  const revBefore = sandbox.getWorkbookRevision();
+  lockState.held = true; // readable trigger / other device holding lock
+  const busy = post(sandbox, payload);
+  assert.strictEqual(busy.success, false);
+  assert.strictEqual(busy.code, 'LOCK_TIMEOUT');
+  assert.match(busy.message, /Workbook is busy/);
+  assert.deepStrictEqual(lockState.waitCalls, [30000], 'save waits up to 30s before busy');
+  assert.strictEqual(sandbox.getWorkbookRevision(), revBefore, 'busy attempt wrote nothing');
+
+  // Frontend auto-retry resends the identical payload/batchId.
+  lockState.held = false;
+  const ok = post(sandbox, payload);
+  assert.strictEqual(ok.success, true, JSON.stringify(ok));
+  assert.strictEqual(ok.revision, revBefore + 1, 'exactly one revision bump');
+  // A further retry (response lost) is deduped: no double-apply/bump.
+  const replay = post(sandbox, payload);
+  assert.strictEqual(replay.success, true);
+  assert.strictEqual(replay.duplicate, true);
+  assert.strictEqual(sandbox.getWorkbookRevision(), revBefore + 1, 'no double bump on replay');
+  const rows = ss.getSheetByName('Movements').getDataRange().getValues()
+    .filter((r) => r[0] === 'm-busy');
+  assert.strictEqual(rows.length, 1, 'movement written exactly once');
+});
+
+test('busy: doGet serves read without migrating when lock held; migrates when free', () => {
+  const { sandbox, scriptProperties, lockState } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' }); // initial migration, flags set
+  assert.strictEqual(scriptProperties.ID_BACKFILL_MIGRATED, '1');
+  // Simulate first GET after a deploy that adds a migration flag.
+  delete scriptProperties.ID_BACKFILL_MIGRATED;
+  lockState.held = true;
+  const res = get(sandbox, { mode: 'revision' });
+  assert.strictEqual(res.success, true, 'read still served while lock busy');
+  assert.strictEqual(scriptProperties.ID_BACKFILL_MIGRATED, undefined,
+    'migration deferred, not run unlocked');
+  assert.ok(lockState.tryCalls.includes(5000), 'brief lock wait for migration');
+  lockState.held = false;
+  get(sandbox, { mode: 'revision' });
+  assert.strictEqual(scriptProperties.ID_BACKFILL_MIGRATED, '1',
+    'migration runs under lock once free');
+  // Flags set: no lock taken for migration on routine GETs.
+  const tryCount = lockState.tryCalls.length;
+  get(sandbox, { mode: 'revision' });
+  assert.strictEqual(lockState.tryCalls.length, tryCount,
+    'migration never re-runs per request once flags set');
+});
+
+
+// ---- Departure movement type ------------------------------------------------
+
+test('departure migration: legacy fake-post rows converted, idempotent, revision bump', () => {
+  const { sandbox, ss, scriptProperties } = createMockGasEnv();
+  sandbox.doGet({ parameter: { pwd: 'XXXX', mode: 'canonical' } });
+  const rows = [MOV_HEADERS.slice()];
+  const r1 = movementRow(0); r1[4] = 'Resignation'; r1[5] = 'Resignation';
+  const r2 = movementRow(1); r2[4] = 'retirement'; r2[5] = '';
+  const r3 = movementRow(2); // normal posting
+  rows.push(r1, r2, r3);
+  const res = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'restoreSnapshot', confirm: 'RESTORE',
+    baseRevision: 0, sheets: { Movements: rows }
+  });
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  // Restore itself converts legacy destinations.
+  let mov = ss.getSheetByName('Movements').getDataRange().getValues();
+  assert.strictEqual(mov[1][4], '', 'fake to-post cleared');
+  assert.strictEqual(mov[1][30], 'Departure');
+  assert.strictEqual(mov[1][31], 'Resignation');
+  assert.strictEqual(mov[2][30], 'Departure');
+  assert.strictEqual(mov[2][31], 'Retirement');
+  assert.strictEqual(mov[3][30], 'Posting');
+  assert.strictEqual(mov[3][4], 'EO(2)', 'normal posting untouched');
+
+  // Simulate pre-migration Sheet state: legacy row written directly,
+  // departure flag unset -> next migration converts + bumps revision.
+  const sheet = ss.getSheetByName('Movements');
+  sheet.getRange(4, 5, 1, 2).setValues([['Transfer out', 'Transfer out']]);
+  sheet.getRange(4, 31, 1, 2).setValues([['', '']]);
+  delete scriptProperties.DEPARTURE_MIGRATED;
+  const revBefore = parseInt(scriptProperties.WORKBOOK_REVISION || '0', 10);
+  const mig = sandbox.migrateToSchemaV3_();
+  assert.strictEqual(mig.departuresConverted, 1);
+  mov = sheet.getDataRange().getValues();
+  assert.strictEqual(mov[3][4], '');
+  assert.strictEqual(mov[3][30], 'Departure');
+  assert.strictEqual(mov[3][31], 'Transfer-out');
+  assert.strictEqual(parseInt(scriptProperties.WORKBOOK_REVISION, 10), revBefore + 1,
+    'revision bump forces client resync');
+  // Idempotent second run.
+  const mig2 = sandbox.migrateToSchemaV3_();
+  assert.strictEqual(mig2.departuresConverted, 0);
+  assert.strictEqual(parseInt(scriptProperties.WORKBOOK_REVISION, 10), revBefore + 1);
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.8-departure');
+});
+
+test('departure applyOps: type/reason patch stored, destination cleared server-side', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  const rev = seedMovements(sandbox, 2);
+  const res = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'applyOps', batchId: 'dep-1', baseRevision: rev,
+    actor: { deviceId: 'dev1', name: 'Simon' },
+    ops: [{
+      opId: 'dep-op-1', entityType: 'movement', entityId: 'm0', kind: 'upsert', baseVersion: 1,
+      patch: { MovementType: 'Departure', DepartureReason: 'Resignation' }
+    }]
+  });
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  const mov = ss.getSheetByName('Movements').getDataRange().getValues();
+  assert.strictEqual(mov[1][30], 'Departure');
+  assert.strictEqual(mov[1][31], 'Resignation');
+  assert.strictEqual(mov[1][4], '', 'To Post cleared by server');
+  assert.strictEqual(mov[1][5], '', 'To Dept cleared by server');
 });
