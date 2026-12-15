@@ -234,7 +234,7 @@ carry them and the server merges them by entity ID on restore
 
 | Sheet | Cols | Columns |
 |-------|------|---------|
-| Movements | AA–AD | `Version` (int, from 1), `UpdatedBy` (actorId), `DeletedAt` (ISO tombstone, empty = alive), `LastOpId` |
+| Movements | AA–AF | `Version` (int, from 1), `UpdatedBy` (actorId), `DeletedAt` (ISO tombstone, empty = alive), `LastOpId`, `MovementType` (v3.8: `Posting`/`Departure`), `DepartureReason` (`Retirement`/`Resignation`/`Transfer-out`, blank for Posting). Departure rows have blank To Post/Dept; legacy rows with To Post/Dept = Resignation/Retirement/Transfer out are auto-converted by migration (revision bump + SyncOps entry) |
 | Notices | M–P | same four |
 | Posts | K–N | same four |
 | Colleagues | R–Z | same four, then `ImageFileId`, `ImageThumbFileId` (Drive, Step 2c), `ImageHash` (hash of joined `Image Data 1..8`), `ImageVersion` (0 = no photo, 1 = migrated photo), `Title` （稱謂， v3.5: Miss/Ms/Mrs/Mr/Dr/Madam or free text; backfilled from Name prefix / latest movement; latest non-empty title wins; identity still bare name) |
