@@ -56,6 +56,80 @@ try { _photoHashByName = JSON.parse(localStorage.getItem('sys_photo_hashes') || 
 
 let actingTagOverrides = JSON.parse(localStorage.getItem('sys_acting_tag_overrides') || '{}');
 
+// ---- colleague identity (title-insensitive) -------------------------------
+// 'Miss CHAN Wai-man' and 'Ms CHAN Wai-man' are one colleague, identified
+// and displayed by the bare name. Person-keyed maps (nicknames/notes/
+// images/meta) are canonicalised to bare-name keys; lookups accept any
+// title variant. The persisted Colleagues Person ID is resolved from
+// server meta (existing row wins) — never re-derived over an existing row.
+function _bareName(name) {
+    return (typeof stripTitlePrefix === 'function')
+        ? stripTitlePrefix(name || '') : String(name || '').trim();
+}
+function _samePerson(a, b) {
+    return (typeof samePersonName === 'function')
+        ? samePersonName(a || '', b || '')
+        : _bareName(a).toLowerCase() === _bareName(b).toLowerCase();
+}
+function _personMapGet(map, name) {
+    if (!map) return undefined;
+    if (map[name] !== undefined && map[name] !== '') return map[name];
+    var bare = _bareName(name);
+    if (map[bare] !== undefined && map[bare] !== '') return map[bare];
+    var keys = Object.keys(map);
+    for (var i = 0; i < keys.length; i++) {
+        if (_samePerson(keys[i], name) && map[keys[i]] !== '' &&
+            map[keys[i]] !== undefined && map[keys[i]] !== null) return map[keys[i]];
+    }
+    return map[name];
+}
+function _personMapSet(map, name, value) {
+    var bare = _bareName(name);
+    Object.keys(map).forEach(function(k) {
+        if (k !== bare && _samePerson(k, bare)) delete map[k];
+    });
+    if (value === undefined || value === null || value === '') delete map[bare];
+    else map[bare] = value;
+    return bare;
+}
+function _canonicalisePersonMap(map) {
+    var out = {};
+    Object.keys(map || {}).sort().forEach(function(k) {
+        var bare = _bareName(k);
+        if (!bare) return;
+        var v = map[k];
+        if (out[bare] === undefined || out[bare] === '') out[bare] = v;
+        // Bare-key value wins over a title variant's.
+        if (k.trim() === bare && v !== '' && v !== undefined && v !== null) out[bare] = v;
+    });
+    return out;
+}
+function _canonicaliseLocalPersonMaps() {
+    personNicknames = _canonicalisePersonMap(personNicknames);
+    personNotes = _canonicalisePersonMap(personNotes);
+    personImages = _canonicalisePersonMap(personImages);
+    _photoHashByName = _canonicalisePersonMap(_photoHashByName);
+}
+_canonicaliseLocalPersonMaps();
+// Merged colleaguesMeta entry for a person from a possibly variant-keyed
+// map (canonical-row precedence lives in PostgldSync.canonicalPersonMaps).
+function _mergedMetaFrom(map, name) {
+    if (!map) return null;
+    var variants = {};
+    Object.keys(map).forEach(function(k) {
+        if (_samePerson(k, name)) variants[k] = map[k];
+    });
+    var keys = Object.keys(variants);
+    if (!keys.length) return null;
+    if (typeof PostgldSync !== 'undefined' && PostgldSync.canonicalPersonMaps) {
+        var merged = PostgldSync.canonicalPersonMaps({ colleaguesMeta: variants });
+        var bare = _bareName(name);
+        return merged.colleaguesMeta[bare] ||
+            merged.colleaguesMeta[Object.keys(merged.colleaguesMeta)[0]] || null;
+    }
+    return variants[keys[0]];
+}
+
 let syncState = {
     status: 'draft',
     lastSync: null,
@@ -109,7 +183,7 @@ function _localSyncSnapshot() {
             sourceType: rm.sourceType || (m && m.sourceType) || '',
             noticeStatus: rm.noticeStatus || (notice && notice.status) || '',
             noticeSupersededBy: rm.noticeSupersededBy || (notice && notice.supersededByNoticeId) || '',
-            personId: (m && m.personId) || rm.personId || '',
+            personId: rm.personId || (m && m.personId) || '',
             fromPostId: (m && m.fromPostId) || rm.fromPostId || '',
             fromDeptId: (m && m.fromDeptId) || rm.fromDeptId || '',
             toPostId: (m && m.toPostId) || rm.toPostId || '',
@@ -119,11 +193,22 @@ function _localSyncSnapshot() {
         };
     });
     var colleaguesMeta = {};
+    // Server meta merged by identity first (existing Person ID/version of
+    // the canonical row), then local-only people from PersonStore.
+    if (typeof PostgldSync !== 'undefined' && PostgldSync.canonicalPersonMaps) {
+        colleaguesMeta = PostgldSync.canonicalPersonMaps(
+            { colleaguesMeta: meta.colleaguesMeta || {} }).colleaguesMeta;
+    } else {
+        Object.keys(meta.colleaguesMeta || {}).forEach(function(name) {
+            colleaguesMeta[_bareName(name)] = meta.colleaguesMeta[name];
+        });
+    }
     if (typeof PersonStore !== 'undefined') {
         Object.keys(PersonStore).forEach(function(id) {
             var person = PersonStore[id];
-            var rm2 = (meta.colleaguesMeta || {})[person.name] || {};
-            colleaguesMeta[person.name] = {
+            var bare = _bareName(person.name);
+            var rm2 = colleaguesMeta[bare] || {};
+            colleaguesMeta[bare] = {
                 personId: rm2.personId || id,
                 contactUrl: rm2.contactUrl || person.contactUrl || '',
                 inferredRank: rm2.inferredRank || person.inferredRank || '',
@@ -134,9 +219,6 @@ function _localSyncSnapshot() {
             };
         });
     }
-    Object.keys(meta.colleaguesMeta || {}).forEach(function(name) {
-        if (!colleaguesMeta[name]) colleaguesMeta[name] = meta.colleaguesMeta[name];
-    });
     var postsMeta = {};
     var occupancy = {};
     try { if (typeof getCurrentOccupancy === 'function') occupancy = getCurrentOccupancy() || {}; } catch (e) {}
@@ -188,8 +270,8 @@ function _localSyncSnapshot() {
     // its server-hash marker (same as the remote snapshot); a changed or
     // unknown body stays a body, so the diff still sees the edit.
     var snapshotImages = {};
-    Object.keys(personImages || {}).forEach(function(name) {
-        var body = personImages[name];
+    Object.keys(_canonicalisePersonMap(personImages || {})).forEach(function(name) {
+        var body = _personMapGet(personImages, name);
         var meta = colleaguesMeta[name];
         snapshotImages[name] = (body && meta && meta.imageHash &&
             _bodyMatchesMeta(name, body, meta) && typeof PostgldSync !== 'undefined')
@@ -387,17 +469,18 @@ var _photoDirtyNames = {};           // name -> true: local body is an unsaved e
 var _photoMigrationRunning = false;
 var _PHOTO_PLACEHOLDER_SRC = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
-function _markPhotoDirty(name) { if (name) _photoDirtyNames[name] = true; }
+function _markPhotoDirty(name) { if (name) _photoDirtyNames[_bareName(name)] = true; }
 // Unsaved local deletion: dirty with no body. Must stay visible to the diff
 // and must not render/fetch the still-on-server photo.
 function _photoDeletedLocally(name) {
-    return !!(_photoDirtyNames[name] && !personImages[name]);
+    var bare = _bareName(name);
+    return !!(_photoDirtyNames[bare] && !_personMapGet(personImages, bare));
 }
-function _clearPhotoDirty(name) { if (name) delete _photoDirtyNames[name]; }
+function _clearPhotoDirty(name) { if (name) delete _photoDirtyNames[_bareName(name)]; }
 
 function _personMeta(name) {
-    var meta = (_lastRemoteMeta && _lastRemoteMeta.colleaguesMeta || {})[name];
-    if (!meta && _baseSnapshot) meta = (_baseSnapshot.colleaguesMeta || {})[name];
+    var meta = _mergedMetaFrom(_lastRemoteMeta && _lastRemoteMeta.colleaguesMeta, name);
+    if (!meta && _baseSnapshot) meta = _mergedMetaFrom(_baseSnapshot.colleaguesMeta, name);
     return meta || null;
 }
 
@@ -407,7 +490,7 @@ function _personNameById(personId) {
     for (var i = 0; i < maps.length; i++) {
         var names = Object.keys(maps[i]);
         for (var j = 0; j < names.length; j++) {
-            if (String((maps[i][names[j]] || {}).personId) === String(personId)) return names[j];
+            if (String((maps[i][names[j]] || {}).personId) === String(personId)) return _bareName(names[j]);
         }
     }
     return '';
@@ -419,7 +502,7 @@ function _resolvePersonId(name) {
     if (typeof PersonStore !== 'undefined') {
         var ids = Object.keys(PersonStore);
         for (var i = 0; i < ids.length; i++) {
-            if (PersonStore[ids[i]] && PersonStore[ids[i]].name === name) return ids[i];
+            if (PersonStore[ids[i]] && _samePerson(PersonStore[ids[i]].name, name)) return ids[i];
         }
     }
     return '';
@@ -428,7 +511,7 @@ function _resolvePersonId(name) {
 function _recordPhotoHash(name, hash, body) {
     if (!name || !hash || !body || typeof PostgldSync === 'undefined') return;
     if (/^imghash:/.test(body)) return;
-    _photoHashByName[name] = { hash: String(hash), marker: PostgldSync.imageMarker(body) };
+    _photoHashByName[_bareName(name)] = { hash: String(hash), marker: PostgldSync.imageMarker(body) };
     try { localStorage.setItem('sys_photo_hashes', JSON.stringify(_photoHashByName)); } catch (e) {}
 }
 
@@ -437,18 +520,22 @@ function _bodyMatchesMeta(name, body, meta) {
     if (!body || !meta || !meta.imageHash) return false;
     if (typeof PostgldSync !== 'undefined' &&
         PostgldSync.bodyMatchesImageHash(body, meta.imageHash)) return true;
-    var known = _photoHashByName[name];
+    var known = _personMapGet(_photoHashByName, name);
     return !!(known && known.hash === String(meta.imageHash) &&
         typeof PostgldSync !== 'undefined' &&
         known.marker === PostgldSync.imageMarker(body));
 }
 
 function _updatePersonMeta(name, updates) {
+    name = _bareName(name);
     if (!_lastRemoteMeta) _lastRemoteMeta = { recordsById: {}, colleaguesMeta: {}, postsMeta: {}, noticesMeta: {} };
     if (!_lastRemoteMeta.colleaguesMeta) _lastRemoteMeta.colleaguesMeta = {};
-    var meta = _lastRemoteMeta.colleaguesMeta[name] ||
-        Object.assign({}, _personMeta(name) || {}, { personId: _resolvePersonId(name) });
+    var meta = Object.assign({}, _personMeta(name) || {},
+        { personId: (_personMeta(name) || {}).personId || _resolvePersonId(name) });
     Object.assign(meta, updates || {});
+    Object.keys(_lastRemoteMeta.colleaguesMeta).forEach(function(k) {
+        if (_samePerson(k, name)) delete _lastRemoteMeta.colleaguesMeta[k];
+    });
     _lastRemoteMeta.colleaguesMeta[name] = meta;
     return meta;
 }
@@ -456,12 +543,19 @@ function _updatePersonMeta(name, updates) {
 // Fold a confirmed photo change into base + meta so the delta diff does not
 // re-send it. marker: imghash marker, '' for deleted, null to leave as-is.
 function _foldPhotoIntoBase(name, metaUpdates, marker, revision) {
+    name = _bareName(name);
     var meta = _updatePersonMeta(name, metaUpdates);
     if (_baseSnapshot) {
         if (!_baseSnapshot.colleaguesMeta) _baseSnapshot.colleaguesMeta = {};
-        var baseMeta = Object.assign({}, _baseSnapshot.colleaguesMeta[name] || meta, metaUpdates || {});
+        var baseMeta = Object.assign({}, _mergedMetaFrom(_baseSnapshot.colleaguesMeta, name) || meta, metaUpdates || {});
+        Object.keys(_baseSnapshot.colleaguesMeta).forEach(function(k) {
+            if (_samePerson(k, name)) delete _baseSnapshot.colleaguesMeta[k];
+        });
         _baseSnapshot.colleaguesMeta[name] = baseMeta;
         if (!_baseSnapshot.images) _baseSnapshot.images = {};
+        Object.keys(_baseSnapshot.images).forEach(function(k) {
+            if (k !== name && _samePerson(k, name)) delete _baseSnapshot.images[k];
+        });
         if (marker === '') delete _baseSnapshot.images[name];
         else if (marker) _baseSnapshot.images[name] = marker;
         _rememberSyncBaseline(
@@ -516,9 +610,10 @@ function _memPhotoForPerson(personId) {
 
 // Synchronous best-available body for rendering (never fetches).
 function _personPhotoSrc(name, kind) {
+    name = _bareName(name);
     if (_photoDeletedLocally(name)) return '';
     var meta = _personMeta(name);
-    var body = personImages[name] || '';
+    var body = _personMapGet(personImages, name) || '';
     if (body && (!_photoDirtyNames[name] ? (!meta || !meta.imageHash || _bodyMatchesMeta(name, body, meta)) : true)) {
         return body;
     }
@@ -569,6 +664,7 @@ function _gasScriptUrl() {
 // Deduped while in flight; failures leave the placeholder and a later
 // render retries (throttled so render bursts do not hammer GAS).
 function _ensurePersonPhoto(name, kind) {
+    name = _bareName(name);
     kind = kind === 'full' ? 'full' : 'thumb';
     var meta = _personMeta(name);
     if (!meta || typeof PostgldSync === 'undefined' || !PostgldSync.metaHasDrivePhoto(meta)) {
@@ -646,6 +742,7 @@ function _ensurePersonPhoto(name, kind) {
 // (initials, data-person-id) + async thumb fetch if migrated, else initials.
 function _avatarHtml(name, imgClass, placeholderClass, placeholderTag) {
     var tag = placeholderTag || 'span';
+    name = _bareName(name);
     var initial = escapeHtml((name || '?')[0] || '?');
     var src = _personPhotoSrc(name, 'thumb');
     var meta = _personMeta(name);
@@ -670,14 +767,15 @@ function _avatarHtml(name, imgClass, placeholderClass, placeholderTag) {
 // Merge remote image bodies into personImages without ever wiping a body
 // just because canonical chunks are empty after Drive migration.
 function _mergeRemoteImages(remoteImages, metaMap) {
-    var merged = {};
-    Object.keys(personImages || {}).forEach(function(name) { merged[name] = personImages[name]; });
+    // Canonical bare-name keys throughout: a photo under 'Miss CHAN…'
+    // and meta under 'Ms CHAN…' merge into the one colleague.
+    var merged = _canonicalisePersonMap(personImages || {});
     var names = {};
-    Object.keys(remoteImages || {}).forEach(function(name) { names[name] = 1; });
-    Object.keys(metaMap || {}).forEach(function(name) { names[name] = 1; });
+    Object.keys(remoteImages || {}).forEach(function(name) { names[_bareName(name)] = 1; });
+    Object.keys(metaMap || {}).forEach(function(name) { names[_bareName(name)] = 1; });
     Object.keys(names).forEach(function(name) {
-        var meta = (metaMap || {})[name] || {};
-        var remoteBody = (remoteImages || {})[name] || '';
+        var meta = _mergedMetaFrom(metaMap, name) || {};
+        var remoteBody = _personMapGet(remoteImages, name) || '';
         if (/^img:\d+:[0-9a-z]+$/.test(remoteBody)) {
             return; // marker only (snapshot/feed): keep whatever body we hold
         }
@@ -727,8 +825,8 @@ function _isPhotoMetaOnlyDiff(data) {
             var localMarker = PostgldSync.imageMarker((localSnap.images || {})[name] || '');
             var remoteMarker = PostgldSync.imageMarker((remoteSnap.images || {})[name] || '');
             if (localMarker === remoteMarker) return;
-            var meta = (data.colleaguesMeta || {})[name] || {};
-            var body = personImages[name] || '';
+            var meta = _mergedMetaFrom(data.colleaguesMeta, name) || {};
+            var body = _personMapGet(personImages, name) || '';
             if (!meta.imageHash) { ok = false; return; }
             if (body && !_bodyMatchesMeta(name, body, meta)) ok = false;
             if (_photoDirtyNames[name]) ok = false;
@@ -1100,8 +1198,10 @@ function _invalidateAllCaches() {
 function _recordSearchText(r) {
     var cached = _searchTextCache.get(r);
     if (cached !== undefined) return cached;
-    var text = [r.name, r.from_post, r.from_dept, r.to_post, r.to_dept,
-        personNicknames[r.name], personNotes[r.name]]
+    var bare = _bareName(r.name);
+    var text = [r.name, bare, 'miss ' + bare, 'ms ' + bare, 'mrs ' + bare,
+        'mr ' + bare, 'dr ' + bare, r.from_post, r.from_dept, r.to_post, r.to_dept,
+        _personMapGet(personNicknames, r.name), _personMapGet(personNotes, r.name)]
         .map(function(v) { return (v || '').toLowerCase(); }).join('\0');
     _searchTextCache.set(r, text);
     return text;
@@ -1111,8 +1211,10 @@ function _currentRowSearchText(r) {
     var key = [r.name, r.to_post, r.to_dept, r.posting_notice, r.isVacant, r.isDeleted, r.isActing, r.isFutureIncoming, r.onAttachment].join('\0');
     var cached = _searchTextCache.get(key);
     if (cached !== undefined) return cached;
-    var text = [r.name, r.to_post, r.to_dept, r.posting_notice,
-        personNicknames[r.name], personNotes[r.name],
+    var bare2 = _bareName(r.name);
+    var text = [r.name, bare2, 'miss ' + bare2, 'ms ' + bare2, 'mrs ' + bare2,
+        'mr ' + bare2, 'dr ' + bare2, r.to_post, r.to_dept, r.posting_notice,
+        _personMapGet(personNicknames, r.name), _personMapGet(personNotes, r.name),
         roleNotes[getRoleKey(r.to_post, r.to_dept)],
         r.isVacant ? 'vacant' : '', r.isDeleted ? 'obsolete' : '',
         r.isActing ? 'acting' : '', r.isFutureIncoming ? 'future' : '',
@@ -1242,7 +1344,7 @@ function _getMemoHistoryRows() {
             filtered = [];
         } else {
             filtered = records.filter(function(r) {
-                if (historyTarget.type === 'name') return r.name === historyTarget.value;
+                if (historyTarget.type === 'name') return _samePerson(r.name, historyTarget.value);
                 if (historyTarget.type === 'role') return (r.to_post === historyTarget.value && (r.to_dept || '') === (historyTarget.dept || ''));
                 if (historyTarget.type === 'pn') return r.posting_notice === historyTarget.value;
                 return false;
@@ -2020,7 +2122,7 @@ function _buildCanonicalSyncSheets() {
         var toPost = PostStore[m.toPostId] || {};
         var toDept = DeptStore[m.toDeptId] || {};
         var notice = NoticeStore[m.noticeId] || {};
-        return [m.movementId || '', person.name || '', fromPost.title || '', fromDept.name || '', toPost.title || '', toDept.name || '', m.effectiveDate || '', notice.noticeNumber || '', m.parsedRemarkType || 'general', JSON.stringify(m.parsedFlags || []), m.remark || '', m.personId || '', m.fromPostId || '', m.fromDeptId || '', m.toPostId || '', m.toDeptId || '', m.noticeId || '', m.sourceType || '', m.reviewStatus || 'unreviewed', m.validationStatus || 'ok', JSON.stringify(m.validationIssues || []), m.supersededFlag ? 'TRUE' : 'FALSE', m.cancelledFlag ? 'TRUE' : 'FALSE', m.actingFlag ? 'TRUE' : 'FALSE', m.createdAt || '', m.updatedAt || ''];
+        return [m.movementId || '', person.name || '', fromPost.title || '', fromDept.name || '', toPost.title || '', toDept.name || '', m.effectiveDate || '', notice.noticeNumber || '', m.parsedRemarkType || 'general', JSON.stringify(m.parsedFlags || []), m.remark || '', _resolvePersonId(person.name) || m.personId || '', m.fromPostId || '', m.fromDeptId || '', m.toPostId || '', m.toDeptId || '', m.noticeId || '', m.sourceType || '', m.reviewStatus || 'unreviewed', m.validationStatus || 'ok', JSON.stringify(m.validationIssues || []), m.supersededFlag ? 'TRUE' : 'FALSE', m.cancelledFlag ? 'TRUE' : 'FALSE', m.actingFlag ? 'TRUE' : 'FALSE', m.createdAt || '', m.updatedAt || ''];
     });
     var noticeHeaders = ['Notice ID','PN No.','Serial','Issued Month','Issued Year','Status','Review Status','Source File','Movement Count','Superseded By','Created At','Updated At'];
     var noticeMoveCounts = {};
@@ -2035,7 +2137,7 @@ function _buildCanonicalSyncSheets() {
     var colleagueHeaders = ['Person ID','Name','Nickname','Inferred Rank','Notes','Contact URL','Image Filename','Image Data 1','Image Data 2','Image Data 3','Image Data 4','Image Data 5','Image Data 6','Image Data 7','Image Data 8','Created At','Updated At'];
     var colleagueRows = Object.keys(PersonStore || {}).map(function(id) {
         var person = PersonStore[id];
-        var image = person.image || personImages[person.name] || '';
+        var image = person.image || _personMapGet(personImages, person.name) || '';
         // Drive-migrated photo with no unsaved local edit: chunks stay empty
         // (identity travels in the preserved tail columns), so an admin
         // restore does not resurrect the chunk payload.
@@ -2045,7 +2147,7 @@ function _buildCanonicalSyncSheets() {
             image = '';
         }
         var chunks = Array.from({length: chunkCount}, function(_, i) { return image.slice(i * chunkSize, (i + 1) * chunkSize); });
-        return [id, person.name || '', personNicknames[person.name] || person.nickname || '', person.inferredRank || 'Unknown', personNotes[person.name] || person.notes || '', person.contactUrl || '', '', ...chunks, person.createdAt || '', person.updatedAt || ''];
+        return [_resolvePersonId(person.name) || id, person.name || '', _personMapGet(personNicknames, person.name) || person.nickname || '', person.inferredRank || 'Unknown', _personMapGet(personNotes, person.name) || person.notes || '', person.contactUrl || '', '', ...chunks, person.createdAt || '', person.updatedAt || ''];
     });
     var postHeaders = ['Post ID','Post Title','Department','Rank Group','Status','Role Note','Current Holder','Current Since','Created At','Updated At'];
     var postPairs = {};
@@ -2069,7 +2171,7 @@ function _buildCanonicalSyncSheets() {
         var holder = entry.substantiveHolder || entry.actingHolder || null;
         var postId = (typeof hashId === 'function') ? hashId((pair.post || '') + '||' + (pair.dept || '')) : '';
         var sourcePost = postByTitle[pair.post] || {};
-        return [postId, pair.post || '', pair.dept || '', sourcePost.rankGroup || 'OTHER', postOverrides[key] === 'deleted' ? 'deleted' : 'active', roleNotes[key] || sourcePost.roleNote || '', holder ? holder.name || '' : '', entry.heldSince || '', sourcePost.createdAt || '', sourcePost.updatedAt || ''];
+        return [postId, pair.post || '', pair.dept || '', sourcePost.rankGroup || 'OTHER', postOverrides[key] === 'deleted' ? 'deleted' : 'active', roleNotes[key] || sourcePost.roleNote || '', holder ? _bareName(holder.name) || '' : '', entry.heldSince || '', sourcePost.createdAt || '', sourcePost.updatedAt || ''];
     });
     return {
         Movements: [movHeaders].concat(movementRows),
@@ -2205,8 +2307,8 @@ function _applySnapshotToLocal(snapshot) {
             version: r.version
         };
     }));
-    personNicknames = snap.nicknames || {};
-    personNotes = snap.notes || {};
+    personNicknames = _canonicalisePersonMap(snap.nicknames || {});
+    personNotes = _canonicalisePersonMap(snap.notes || {});
     var mergedImages = _mergeRemoteImages(snap.images || {}, snap.colleaguesMeta || {});
     // Drop images for persons no longer present in meta/nicknames/notes.
     var knownNames = {};
@@ -2329,7 +2431,7 @@ function _cloudSnapshotForConflict(entry) {
             actingFlag: server['Acting Flag'], version: entry.conflict.serverVersion
         }));
     } else if (op.entityType === 'person') {
-        var name = server.Name || op.label;
+        var name = _bareName(server.Name || op.label);
         snap.nicknames[name] = server.Nickname || '';
         snap.notes[name] = server.Notes || '';
         snap.colleaguesMeta[name] = {
@@ -2343,8 +2445,8 @@ function _cloudSnapshotForConflict(entry) {
         };
         if (server.ImageHash) {
             snap.images[name] = PostgldSync.serverPhotoMarker(server.ImageHash);
-        } else if ((_baseSnapshot && _baseSnapshot.images || {})[name]) {
-            snap.images[name] = _baseSnapshot.images[name];
+        } else if (_personMapGet(_baseSnapshot && _baseSnapshot.images, name)) {
+            snap.images[name] = _personMapGet(_baseSnapshot.images, name);
         }
     } else if (op.entityType === 'post') {
         var key = (server['Post Title'] || '') + '||' + (server.Department || '');
@@ -2902,8 +3004,8 @@ function applyRemoteDataToLocal(data) {
         noticesMeta: data.noticesMeta || {}
     };
     records = normaliseLocalRecordDates(data.records);
-    personNicknames = data.nicknames || {};
-    personNotes = data.notes || {};
+    personNicknames = _canonicalisePersonMap(data.nicknames || {});
+    personNotes = _canonicalisePersonMap(data.notes || {});
     // Empty chunks after Drive migration must not wipe local bodies.
     personImages = _mergeRemoteImages(data.images || {}, data.colleaguesMeta || {});
     roleNotes = data.roleNotes || {};
@@ -3134,7 +3236,7 @@ function cleanDirectoryName(name) {
 
 function getCurrentRecordByName(name) {
     return (records || [])
-        .filter(r => (r.name || '') === (name || ''))
+        .filter(r => _samePerson(r.name, name))
         .sort((a, b) => parseDateKey(b.date).localeCompare(parseDateKey(a.date)))[0] || null;
 }
 
@@ -3149,7 +3251,7 @@ function buildDirectoryUrl(name, dept = '') {
 
 function getLatestRecordByName(name) {
     return (records || [])
-        .filter(r => (r.name || '') === (name || ''))
+        .filter(r => _samePerson(r.name, name))
         .sort((a, b) => parseDateKey(b.date).localeCompare(parseDateKey(a.date)))[0] || null;
 }
 
@@ -3213,9 +3315,9 @@ function updateSelectionRemarkPanel() {
         const nickGroup = document.getElementById('selectionNicknameGroup');
         const nickInput = document.getElementById('selectionNicknameInput');
         if (nickGroup) nickGroup.classList.remove('hidden');
-        if (nickInput) nickInput.value = personNicknames[historyTarget.value] || '';
+        if (nickInput) nickInput.value = _personMapGet(personNicknames, historyTarget.value) || '';
         label.innerText = '人物備註';
-        input.value = personNotes[historyTarget.value] || '';
+        input.value = _personMapGet(personNotes, historyTarget.value) || '';
         input.placeholder = '可輸入聯絡提示或其他資料...';
         panel.classList.remove('hidden');
 
@@ -3282,11 +3384,8 @@ function saveSelectionRemark() {
         const nickInput = document.getElementById('selectionNicknameInput');
         const nickValue = nickInput ? nickInput.value.trim() : '';
 
-        if (nickValue) personNicknames[historyTarget.value] = nickValue;
-        else delete personNicknames[historyTarget.value];
-
-        if (value) personNotes[historyTarget.value] = value;
-        else delete personNotes[historyTarget.value];
+        _personMapSet(personNicknames, historyTarget.value, nickValue);
+        _personMapSet(personNotes, historyTarget.value, value);
 
         localStorage.setItem('sys_person_nicknames_pro', JSON.stringify(personNicknames));
         localStorage.setItem('sys_person_notes_pro', JSON.stringify(personNotes));
@@ -3354,7 +3453,7 @@ function addManualRecord() {
     }
 
     var idx = records.findIndex(function(r) {
-        return (r.name || '').trim() === rec.name &&
+        return _samePerson(r.name, rec.name) &&
                (r.posting_notice || '').trim() === rec.posting_notice &&
                (r.date || '').trim() === rec.date;
     });
@@ -3459,7 +3558,7 @@ function updatePersonImagePanel() {
             if (typeof getOccupancySnapshot === 'function') {
                 var snapshot = getOccupancySnapshot(getAsOfDateKey());
                 for (var key in snapshot) {
-                    if (snapshot.hasOwnProperty(key) && snapshot[key].actingHolder && snapshot[key].actingHolder.name === historyTarget.value) {
+                    if (snapshot.hasOwnProperty(key) && snapshot[key].actingHolder && _samePerson(snapshot[key].actingHolder.name, historyTarget.value)) {
                         if (!isActingTagOverridden(snapshot[key])) {
                             isActing = true;
                         }
@@ -3523,9 +3622,9 @@ function handlePersonImageUpload(event) {
             canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
             const compressed = canvas.toDataURL('image/jpeg', 0.75);
             const thumb = _makeThumbDataUrl(img, 160);
-            const personName = historyTarget.value;
-            const previousBody = personImages[personName] || '';
-            personImages[personName] = compressed;
+            const personName = _bareName(historyTarget.value);
+            const previousBody = _personMapGet(personImages, personName) || '';
+            _personMapSet(personImages, personName, compressed);
             _markPhotoDirty(personName);
             syncPersonImages();
             updatePersonImagePanel();
@@ -3533,8 +3632,7 @@ function handlePersonImageUpload(event) {
             _uploadPersonPhoto(personName, compressed, thumb).then(function(outcome) {
                 if (outcome === 'conflict') {
                     // Someone else changed the photo: do not overwrite.
-                    if (previousBody) personImages[personName] = previousBody;
-                    else delete personImages[personName];
+                    _personMapSet(personImages, personName, previousBody);
                     _clearPhotoDirty(personName);
                     syncPersonImages();
                     var conflictMsg = '⚠ 相片衝突：' + personName +
@@ -3566,9 +3664,9 @@ function handlePersonImageUpload(event) {
 function removePersonImage() {
     if (!isAdmin()) return;
     if (historyTarget.type !== 'name' || !historyTarget.value) return;
-    const personName = historyTarget.value;
-    const previousBody = personImages[personName] || '';
-    delete personImages[personName];
+    const personName = _bareName(historyTarget.value);
+    const previousBody = _personMapGet(personImages, personName) || '';
+    _personMapSet(personImages, personName, '');
     _markPhotoDirty(personName);
     syncPersonImages();
     updatePersonImagePanel();
@@ -3577,7 +3675,7 @@ function removePersonImage() {
     addLog(`已移除人物相片：${personName}`, 'info');
     _deletePersonPhoto(personName).then(function(outcome) {
         if (outcome === 'conflict') {
-            if (previousBody) personImages[personName] = previousBody;
+            if (previousBody) _personMapSet(personImages, personName, previousBody);
             _clearPhotoDirty(personName);
             syncPersonImages();
             var conflictMsg = '⚠ 相片衝突：' + personName +
@@ -3608,7 +3706,7 @@ function _getActingEntryForPerson(personName) {
     var keys = Object.keys(snapshot);
     for (var i = 0; i < keys.length; i++) {
         var e = snapshot[keys[i]];
-        if (e.actingHolder && e.actingHolder.name === personName) {
+        if (e.actingHolder && _samePerson(e.actingHolder.name, personName)) {
             return { entry: e, postKey: keys[i], actingMovId: e.actingHolder.movementId || '' };
         }
     }
@@ -3735,7 +3833,7 @@ async function processPDF() {
                 if (!normalized.name) return;
 
                 const idx = records.findIndex(r =>
-                    (r.name || '').trim() === normalized.name &&
+                    _samePerson(r.name, normalized.name) &&
                     (r.posting_notice || '').trim() === normalized.posting_notice &&
                     (r.date || '').trim() === normalized.date
                 );
@@ -3985,7 +4083,7 @@ function renderCurrentTable() {
     if (!mobile) {
     for (var ri = 0; ri < rows.length; ri++) {
         var r = rows[ri];
-        var nick = (r.isVacant || r.isDeleted) ? '' : (personNicknames[r.name] || '');
+        var nick = (r.isVacant || r.isDeleted) ? '' : (_personMapGet(personNicknames, r.name) || '');
         var avatarHtml = '';
         if (!r.isVacant && !r.isDeleted) {
             avatarHtml = _avatarHtml(r.name,
@@ -4011,7 +4109,7 @@ function renderCurrentTable() {
         } else if (r.isVacant) {
             nameContent = '<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 text-amber-700 text-xs font-bold border border-amber-200"><svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>懸空 (Vacant)</span>';
         } else {
-            nameContent = avatarHtml + '<span class="align-middle">' + escapeHtml(r.name) + (nick ? ' <span class="text-slate-400 font-normal ml-1 text-[11px]">(' + escapeHtml(nick) + ')</span>' : '') + '</span>';
+            nameContent = avatarHtml + '<span class="align-middle">' + escapeHtml(_bareName(r.name)) + (nick ? ' <span class="text-slate-400 font-normal ml-1 text-[11px]">(' + escapeHtml(nick) + ')</span>' : '') + '</span>';
         }
 
         var badges = '';
@@ -4043,7 +4141,7 @@ function renderCurrentTable() {
         var cardParts = [];
         for (var rj = 0; rj < rows.length; rj++) {
             var rc = rows[rj];
-            var cn = (rc.isVacant || rc.isDeleted) ? '' : (personNicknames[rc.name] || '');
+            var cn = (rc.isVacant || rc.isDeleted) ? '' : (_personMapGet(personNicknames, rc.name) || '');
             var cav = '';
             if (rc.isDeleted) {
                 cav = '<div class="w-10 h-10 rounded-full bg-slate-100 text-slate-400 text-sm flex items-center justify-center shrink-0"><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636"></path></svg></div>';
@@ -4067,7 +4165,7 @@ function renderCurrentTable() {
             } else if (rc.isVacant) {
                 cnContent = '<div class="font-bold text-amber-700 text-base">懸空 (Vacant)</div>';
             } else {
-                cnContent = '<div class="font-bold text-blue-600 text-base cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(rc.name) + '\')">' + escapeHtml(rc.name) + (cn ? ' <span class="text-slate-400 font-normal ml-1 text-sm">(' + escapeHtml(cn) + ')</span>' : '') + mobBadges + '</div>';
+                cnContent = '<div class="font-bold text-blue-600 text-base cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(rc.name) + '\')">' + escapeHtml(_bareName(rc.name)) + (cn ? ' <span class="text-slate-400 font-normal ml-1 text-sm">(' + escapeHtml(cn) + ')</span>' : '') + mobBadges + '</div>';
             }
 
             cardParts.push(
@@ -4130,7 +4228,7 @@ function renderDatabaseTable() {
             }
         }
         return '<tr class="hover:bg-slate-50 transition-colors' + ns + '">' +
-            '<td class="px-6 py-4 font-bold text-blue-600 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')">' + escapeHtml(r.name) + '</td>' +
+            '<td class="px-6 py-4 font-bold text-blue-600 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')">' + escapeHtml(_bareName(r.name)) + '</td>' +
             '<td class="px-6 py-4 cursor-pointer hover:text-blue-500" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.from_post) + '\', \'' + escapeJsHtml(r.from_dept) + '\')">' +
                 '<div class="font-medium">' + escapeHtml(r.from_post) + '</div><div class="text-[10px] text-slate-400 font-bold hover:underline" onclick="event.stopPropagation(); viewHistory(\'dept\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_dept) + '</div>' +
             '</td>' +
@@ -4176,7 +4274,7 @@ function renderDatabaseTable() {
             var idx2 = recIndexMap.has(r2) ? recIndexMap.get(r2) : -1;
             return '<div class="p-4 space-y-3 bg-white border-b border-slate-50">' +
                 '<div class="flex justify-between items-start">' +
-                    '<div class="font-bold text-blue-600 text-base cursor-pointer" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r2.name) + '\')">' + escapeHtml(r2.name) + '</div>' +
+                    '<div class="font-bold text-blue-600 text-base cursor-pointer" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r2.name) + '\')">' + escapeHtml(_bareName(r2.name)) + '</div>' +
                     '<div class="text-[10px] text-slate-400 font-mono">' + escapeHtml(r2.date) + '</div>' +
                 '</div>' +
                 '<div class="grid grid-cols-2 gap-2 text-sm mt-2">' +
@@ -4210,7 +4308,7 @@ function renderDatabaseTable() {
 }
 
 function viewHistory(type, value, dept) {
-    historyTarget = { type: type, value: value, dept: dept || '' };
+    historyTarget = { type: type, value: type === 'name' ? _bareName(value) : value, dept: dept || '' };
     switchTab('history');
 }
 
@@ -4238,8 +4336,8 @@ function renderHistoryView() {
             focusNameEl.innerText = baseName;
         }
     } else {
-        var nick = personNicknames[historyTarget.value];
-        focusNameEl.innerText = nick ? historyTarget.value + ' (' + nick + ')' : historyTarget.value;
+        var nick = _personMapGet(personNicknames, historyTarget.value);
+        focusNameEl.innerText = nick ? _bareName(historyTarget.value) + ' (' + nick + ')' : _bareName(historyTarget.value);
     }
 
     var focusTypeStr = '人物歷史追蹤';
@@ -4270,7 +4368,7 @@ function renderHistoryView() {
                 var dr = deptRows[di];
                 html += '<div class="p-4 bg-emerald-50 rounded-xl border border-emerald-100">' +
                     '<div class="font-bold text-slate-800 text-sm cursor-pointer hover:underline" onclick="viewHistory(\'role\', \'' + escapeJsHtml(dr.to_post) + '\', \'' + escapeJsHtml(dr.to_dept) + '\')">' + escapeHtml(dr.to_post) + ' (' + escapeHtml(dr.to_dept) + ')</div>' +
-                    '<div class="text-slate-600 mt-2 text-sm">現職人員：<span class="font-semibold text-emerald-700 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(dr.name) + '\')">' + escapeHtml(dr.name) + '</span></div>' +
+                    '<div class="text-slate-600 mt-2 text-sm">現職人員：<span class="font-semibold text-emerald-700 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(dr.name) + '\')">' + escapeHtml(_bareName(dr.name)) + '</span></div>' +
                     '<div class="text-[11px] text-slate-400 mt-2">生效日期：' + escapeHtml(dr.date) + ' ・ PN：<span class="cursor-pointer hover:underline" onclick="viewHistory(\'pn\', \'' + escapeJsHtml(dr.posting_notice) + '\')">' + escapeHtml(dr.posting_notice) + '</span></div>' +
                 '</div>';
             }
@@ -4319,7 +4417,7 @@ function renderHistoryView() {
         var tr = document.createElement('tr');
         if (hns) tr.className = hns;
         tr.innerHTML =
-            '<td class="px-6 py-4 font-bold ' + (historyTarget.type === 'name' ? 'text-slate-900' : 'text-blue-600 cursor-pointer hover:underline') + '"' + (historyTarget.type !== 'name' ? ' onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')"' : '') + '>' + escapeHtml(r.name || '') + '</td>' +
+            '<td class="px-6 py-4 font-bold ' + (historyTarget.type === 'name' ? 'text-slate-900' : 'text-blue-600 cursor-pointer hover:underline') + '"' + (historyTarget.type !== 'name' ? ' onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')"' : '') + '>' + escapeHtml(_bareName(r.name)) + '</td>' +
             '<td class="px-6 py-4 text-xs">' +
                 '<div class="mb-1">' +
                     '<button type="button" class="text-slate-500 hover:text-blue-600 hover:underline text-left" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.from_post) + '\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_post || '-') + '</button>' +
@@ -4463,7 +4561,7 @@ async function importFromExcel(e) {
         imported.forEach(item => {
             const personName = item['姓名 (Name)'] || item['Name'] || item.name || '';
             const personRemark = item['人物備註'] || item['Person Remark'] || item['Person Note'] || '';
-            if (personName && personRemark) personNotes[personName] = personRemark;
+            if (personName && personRemark) _personMapSet(personNotes, personName, personRemark);
 
             const fromPost = item['原職 (From Post)'] || item['From Post'] || item.from_post || item.fromPost || '';
             const fromDept = item['原部門 (From Dept)'] || item['From Dept'] || item.from_dept || item.fromDept || '';
@@ -4483,8 +4581,8 @@ async function importFromExcel(e) {
                 const personName = row['姓名 (Name)'] || row['Name'] || '';
                 const personRemark = row['人物備註'] || row['Person Remark'] || row['Person Note'] || '';
                 const photoData = combineExcelSafeText(row, '人物相片資料_');
-                if (personName && personRemark) personNotes[personName] = personRemark;
-                if (personName && photoData) { personImages[personName] = photoData; _markPhotoDirty(personName); }
+                if (personName && personRemark) _personMapSet(personNotes, personName, personRemark);
+                if (personName && photoData) { _personMapSet(personImages, personName, photoData); _markPhotoDirty(personName); }
             });
         }
 
@@ -4494,7 +4592,7 @@ async function importFromExcel(e) {
             photoRows.forEach(row => {
                 const personName = row['姓名 (Name)'] || row['Name'] || '';
                 const photoData = combineExcelSafeText(row, '人物相片資料_') || row['人物相片'] || row['Person Photo'] || '';
-                if (personName && photoData) { personImages[personName] = photoData; _markPhotoDirty(personName); }
+                if (personName && photoData) { _personMapSet(personImages, personName, photoData); _markPhotoDirty(personName); }
             });
         }
 
@@ -4555,9 +4653,9 @@ async function exportToExcel() {
         }));
 
         const colleagueNames = Array.from(new Set([
-            ...normalizedRecords.map(r => r.name).filter(Boolean),
-            ...Object.keys(personNotes || {}),
-            ...Object.keys(personImages || {})
+            ...normalizedRecords.map(r => _bareName(r.name)).filter(Boolean),
+            ...Object.keys(personNotes || {}).map(n => _bareName(n)),
+            ...Object.keys(personImages || {}).map(n => _bareName(n))
         ])).sort((a, b) => a.localeCompare(b, 'en'));
 
         const colleagueRows = colleagueNames.map(name => {
@@ -4565,7 +4663,7 @@ async function exportToExcel() {
             const imgChunks = splitExcelSafeText(imgData, 30000);
             const row = {
                 '姓名 (Name)': name,
-                '人物備註': (personNotes || {})[name] || '',
+                '人物備註': _personMapGet(personNotes, name) || '',
                 '人物相片檔名': imgData ? `${name}.jpg` : ''
             };
             imgChunks.forEach((chunk, idx) => {
@@ -4599,7 +4697,7 @@ async function exportToExcel() {
                 '職位 (Post)': post,
                 '部門 (Department)': dept,
                 '狀態 (Status)': status,
-                '現任 (Holder)': status === 'occupied' ? computed.holder : '',
+                '現任 (Holder)': status === 'occupied' ? _bareName(computed.holder) : '',
                 '崗位備註 (Remark)': (roleNotes||{})[key] || ''
             };
         });
@@ -5609,7 +5707,7 @@ function _bulkAutoLinkSupersession() {
     function _linkMovements(recSuper, recSub) {
         if (!canDoMovement) return false;
         var superMovs = MovementStore.filter(function(m) {
-            var p = PersonStore[m.personId]; return p && p.name === recSuper.name && m.effectiveDate === recSuper.date;
+            var p = PersonStore[m.personId]; return p && _samePerson(p.name, recSuper.name) && m.effectiveDate === recSuper.date;
         });
         var subMovs = MovementStore.filter(function(m) {
             var p = PersonStore[m.personId]; return p && p.name === recSub.name && m.effectiveDate === recSub.date;
@@ -5776,7 +5874,7 @@ function _bulkAutoLinkMovementSupersession() {
                 else continue;
 
                 var superMovs = MovementStore.filter(function(m) {
-                    var p = PersonStore[m.personId]; return p && p.name === recSuper.name && m.effectiveDate === recSuper.date && m.toPostId && m.toDeptId;
+                    var p = PersonStore[m.personId]; return p && _samePerson(p.name, recSuper.name) && m.effectiveDate === recSuper.date && m.toPostId && m.toDeptId;
                 });
                 var subMovs = MovementStore.filter(function(m) {
                     var p = PersonStore[m.personId]; return p && p.name === recSub.name && m.effectiveDate === recSub.date && m.toPostId && m.toDeptId;
