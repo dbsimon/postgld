@@ -136,6 +136,12 @@
                                 <div id="restoreSnapshotStatus" class="mt-2 text-xs text-slate-500 hidden"></div>
                                 <p class="text-[10px] text-slate-400 mt-1 leading-relaxed">災難復原專用：以本機完整快照覆蓋雲端（需輸入 RESTORE 確認）。日常儲存已改為 delta，舊式整表儲存已停用。</p>
                                 <div id="gdriveSyncStatus" class="mt-2 text-xs text-slate-400 hidden"></div>
+                                <button onclick="forceDownloadCloud()" class="w-full mt-1 bg-amber-50 hover:bg-amber-100 text-amber-700 text-xs font-bold py-2 rounded-lg transition-all border border-amber-200">強制下載雲端（丟棄本機差異）</button>
+                                <div id="syncDiagStatus" class="mt-2 text-[10px] text-slate-400 leading-relaxed break-all"></div>
+                                <button id="compareRecordsBtn" onclick="compareRecordsDates()" class="w-full mt-1 bg-sky-50 hover:bg-sky-100 text-sky-700 text-xs font-bold py-2 rounded-lg transition-all border border-sky-200">比對 Records 日期（dry-run）</button>
+                                <button id="applyRecordsDatesBtn" onclick="applyRecordsDates()" disabled class="w-full mt-1 bg-sky-600 hover:bg-sky-700 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-bold py-2 rounded-lg transition-all">以 Records 日期修正 Movements</button>
+                                <div id="recordsReconcileStatus" class="mt-2 text-[11px] text-slate-500 leading-relaxed whitespace-pre-wrap hidden"></div>
+                                <p class="text-[10px] text-slate-400 mt-1 leading-relaxed">舊 Records 分頁保存修正前的生效日期。先 dry-run 比對，確認差異分佈後才可套用；只改 Movements 生效日期，含糊配對不會自動修正。</p>
                             </div>
                             <button onclick="openManualSection(); const p=document.getElementById('menuDropdownPanel'); if(p) p.classList.add('hidden');" class="w-full text-left px-4 py-3 hover:bg-slate-50 text-sm text-slate-700 font-medium flex items-center gap-3 transition-colors">
                                 <svg class="w-4 h-4 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path></svg>
@@ -629,7 +635,7 @@
         </div>
     </div>
 
-    <script src="login-bootstrap.js?v=3k-20261215"></script>
+    <script src="login-bootstrap.js?v=3n-20261215"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
