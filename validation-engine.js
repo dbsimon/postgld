@@ -340,10 +340,41 @@ function _hasEndedPostTenure(idx, priorIndex, postKey, untilDateKey) {
   return false;
 }
 
+// ---- persistent issue dismissal keys -------------------------------------
+// Dismissals used to be keyed by ARRAY INDEX in localStorage only: any
+// sync adopt / reorder / insert silently re-pointed them at a different
+// record, so ignored errors 'kept re-emerging' (and could suppress the
+// wrong record). A dismissal is now keyed by movementId (stable record
+// key fallback) + ruleId + a fingerprint of the issue context
+// (counterpart + message with volatile record numbers stripped), so the
+// same issue stays dismissed across reload/sync/devices, while a
+// materially changed issue (different counterpart/post/date in the
+// message) reappears for review.
+function _dismissalHash(text) {
+  var h = 5381;
+  var t = String(text || '');
+  for (var i = 0; i < t.length; i++) h = ((h << 5) + h + t.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+function validationIssueFingerprint(rec, issue) {
+  issue = issue || {};
+  var msg = String(issue.message || '')
+    .replace(/record #\d+/gi, 'record')
+    .replace(/\s+/g, ' ').trim().toLowerCase();
+  return _dismissalHash([issue.ruleId || '', issue.counterpartId || '',
+    issue.counterpartDate || '', msg].join('|'));
+}
+function validationDismissalKey(rec, issue) {
+  rec = rec || {}; issue = issue || {};
+  var id = rec._movementId || rec.movementId || validationRecordKey(rec);
+  return id + '|' + (issue.ruleId || '') + '|' +
+    validationIssueFingerprint(rec, issue);
+}
+
 /**
  * Validate all records including cross-record conflict detection.
  * @param {Array} records — flat records array
- * @param {Object} options — { adminOverride: Set of record indices to skip }
+ * @param {Object} options — { adminOverride: legacy index map, dismissals: {dismissalKey: entry} }
  * @return {{ summary: object, results: Array<{ index, severity, issues }>, errorsBlocking: int }}
  */
 function validateAllRecords(records, options) {
@@ -357,6 +388,7 @@ function validateAllRecords(records, options) {
     var ok = overrideKeys[oi];
     if (adminOverrideRaw[ok]) adminOverride[String(ok)] = true;
   }
+  var dismissals = options.dismissals || {};
 
   if (!records || records.length === 0) {
     return { summary: { total: 0, ok: 0, warning: 0, error: 0 }, results: [], errorsBlocking: 0 };
@@ -495,17 +527,31 @@ function validateAllRecords(records, options) {
       if (!isActingAppointment && !isNoAppointment) {
         var roleKey = pk + '||' + dk;
         var priorIncoming = idx.byPost[roleKey] || [];
+        // Only the IMMEDIATE prior holder matters: an earlier holder whose
+        // departure was never recorded does not make every later successor
+        // an overlap once an intervening holder has come and gone.
+        var latestPriorDateKey = '';
+        priorIncoming.forEach(function(pi2) {
+          if (pi2 === i) return;
+          var pr = records[pi2];
+          var pdk = valParseDateKey(pr.date || '');
+          if (!pdk || pdk >= dateK || personNormalizeKey(pr.name || '') === nk) return;
+          if (!_isActiveValidationRecord(pr)) return;
+          var pt = _validationRemarkType(pr);
+          if (pt === 'acting' || pt === 'continue-acting' || pt === 'fill-temporary-post' || pt === 'no-pay-leave' || pt === 'transfer-out' || pt === 'retitled' || pt === 'redeployed' || pt === 'cease-acting') return;
+          if (pdk > latestPriorDateKey) latestPriorDateKey = pdk;
+        });
         for (var priorPos = 0; priorPos < priorIncoming.length; priorPos++) {
           var priorIndex = priorIncoming[priorPos];
           if (priorIndex === i) continue;
           var prior = records[priorIndex];
           var priorDateKey = valParseDateKey(prior.date || '');
-          if (!priorDateKey || priorDateKey >= dateK || personNormalizeKey(prior.name || '') === nk) continue;
+          if (!priorDateKey || priorDateKey !== latestPriorDateKey || personNormalizeKey(prior.name || '') === nk) continue;
           if (!_isActiveValidationRecord(prior)) continue;
           var priorType = _validationRemarkType(prior);
           if (priorType === 'acting' || priorType === 'continue-acting' || priorType === 'fill-temporary-post' || priorType === 'no-pay-leave' || priorType === 'transfer-out' || priorType === 'retitled' || priorType === 'redeployed' || priorType === 'cease-acting') continue;
           if (_hasEndedPostTenure(idx, priorIndex, roleKey, dateK)) continue;
-          issues.push({ ruleId: 'C07', message: 'Possible overlapping tenure: ' + prior.name + ' was assigned to "' + rec.to_post + '" (' + rec.to_dept + ') before ' + rec.name + ', with no effective departure recorded.', severity: VALIDATION_SEVERITY.ERROR });
+          issues.push({ ruleId: 'C07', counterpartId: prior._movementId || prior.movementId || validationRecordKey(prior), counterpartDate: priorDateKey, message: 'Possible overlapping tenure: ' + prior.name + ' was assigned to "' + rec.to_post + '" (' + rec.to_dept + ') before ' + rec.name + ', with no effective departure recorded.', severity: VALIDATION_SEVERITY.ERROR });
           break;
         }
       }
@@ -539,16 +585,24 @@ function validateAllRecords(records, options) {
       }
     }
 
+    // ---- Persistent dismissals (keyed, not index-based) ------------------
+    issues.forEach(function(issue) {
+      issue.dismissalKey = validationDismissalKey(rec, issue);
+      issue.dismissed = !!dismissals[issue.dismissalKey];
+    });
+    if (issues.some(function(issue) { return issue.dismissed; })) isOverridden = true;
+
     // ---- Determine final severity -----------------------------------------
     var hasError = false;
     var hasWarning = false;
     for (var iss = 0; iss < issues.length; iss++) {
+      if (issues[iss].dismissed) continue;
       if (issues[iss].severity === VALIDATION_SEVERITY.ERROR) hasError = true;
       if (issues[iss].severity === VALIDATION_SEVERITY.WARNING) hasWarning = true;
     }
 
     var finalSeverity;
-    if (isOverridden) {
+    if (adminOverride[i] === true) {
       finalSeverity = VALIDATION_SEVERITY.OK;
     } else if (hasError) {
       finalSeverity = VALIDATION_SEVERITY.ERROR;
@@ -568,13 +622,16 @@ function validateAllRecords(records, options) {
         var superBy = isNoticeSupersededByAdmin(pn);
         issues.push({ ruleId: 'C07', message: 'PN ' + pn + ' has been superseded by PN ' + superBy + ' (admin-confirmed)', severity: VALIDATION_SEVERITY.OK });
       } else {
-        issues.push({ ruleId: 'C07', message: 'PN ' + pn + ' is superseded but movement has no supersession remark', severity: VALIDATION_SEVERITY.WARNING });
-        if (!isOverridden && finalSeverity === VALIDATION_SEVERITY.OK) finalSeverity = VALIDATION_SEVERITY.WARNING;
+        var supIssue = { ruleId: 'C07', message: 'PN ' + pn + ' is superseded but movement has no supersession remark', severity: VALIDATION_SEVERITY.WARNING };
+        supIssue.dismissalKey = validationDismissalKey(rec, supIssue);
+        supIssue.dismissed = !!dismissals[supIssue.dismissalKey];
+        issues.push(supIssue);
+        if (supIssue.dismissed) isOverridden = true;
+        if (!supIssue.dismissed && adminOverride[i] !== true && finalSeverity === VALIDATION_SEVERITY.OK) finalSeverity = VALIDATION_SEVERITY.WARNING;
       }
     }
 
-    // Count — overridden records always count as ok regardless of finalSeverity
-    if (isOverridden) {
+    if (finalSeverity === VALIDATION_SEVERITY.OK) {
       summary.ok++;
     } else if (finalSeverity === VALIDATION_SEVERITY.ERROR) {
       summary.error++;
