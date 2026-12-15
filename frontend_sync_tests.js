@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3n-20261215'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3n-20261215'));
+  assert.ok(bootstrap.includes("'3o-20261215'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3o-20261215'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1434,7 +1434,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3n-20261215'") && idx.includes('login-bootstrap.js?v=3n-20261215'));
+  assert.ok(boot.includes("'3o-20261215'") && idx.includes('login-bootstrap.js?v=3o-20261215'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -1593,4 +1593,33 @@ test('app wiring: keyed dismissals, legacy index migration, per-issue ignore (so
     'no new index-keyed overrides');
   assert.ok(app.includes("title: _normaliseTitle(r.title) || _personTitle(r.name)"),
     'snapshot record carries title for Name registration');
+});
+
+test('C07: notice-level superseded-by link does not erase tenure chain', () => {
+  const ctx = loadValidationEngine();
+  const mk = (id, name, fp, fd, tp, td, date, pn, extra) => Object.assign({
+    _movementId: id, name, from_post: fp, from_dept: fd, to_post: tp, to_dept: td,
+    date, remark: '', posting_notice: pn }, extra || {});
+  // A in 2021; A out + B in same day 2023 (PN 5/2023 carries a notice-level
+  // superseded-by link); B out + C in same day 2026. No C07 anywhere.
+  const rows = [
+    mk('a-in', 'Mr AAA One', 'New appointee', '', 'ASO(T)2', 'FSD', '14.10.2021', '9/2021'),
+    mk('a-out', 'Mr AAA One', 'ASO(T)2', 'FSD', 'ASO(P)A', 'EMSD', '25.09.2023', '5/2023',
+      { noticeStatus: 'valid', noticeSupersededBy: 'notice-x' }),
+    mk('b-in', 'Mr BBB Two', 'ASO(Admin)', 'C&ED', 'ASO(T)2', 'FSD', '25.09.2023', '5/2023',
+      { noticeStatus: 'valid', noticeSupersededBy: 'notice-x' }),
+    mk('b-out', 'Mr BBB Two', 'ASO(T)2', 'FSD', 'ASO(AM)GS', 'HKPO', '14.09.2026', '6/2026'),
+    mk('c-in', 'Mr CCC Three', 'ASO(HD)', 'GLD', 'ASO(T)2', 'FSD', '14.09.2026', '6/2026')
+  ];
+  const r = ctx.validateAllRecords(rows);
+  r.results.forEach((res, i) => assert.ok(
+    !res.issues.some((x) => x.ruleId === 'C07' && /overlapping/.test(x.message)),
+    rows[i]._movementId + ' ' + JSON.stringify(res.issues)));
+  // Genuine whole-notice supersession (status superseded) still inactive:
+  // B-in superseded-status + A-out superseded-status => C errors naming A.
+  const rows2 = rows.map((row) => row.posting_notice === '5/2023'
+    ? Object.assign({}, row, { noticeStatus: 'superseded' }) : row);
+  const r2 = ctx.validateAllRecords(rows2);
+  assert.ok(r2.results[4].issues.some((x) => x.ruleId === 'C07' && /AAA One/.test(x.message)),
+    'status-superseded chain still errors: ' + JSON.stringify(r2.results[4].issues));
 });
