@@ -198,6 +198,29 @@
     return 'core:' + [n.name, n.date, n.posting_notice, n.to_post, n.to_dept, n.from_post, n.from_dept].join('\0');
   }
 
+  // User-authored core of a movement. Everything else on a normalised
+  // record is derived or a default (validation status/issues, notice
+  // status, remark type / acting flag parsed from the remark, review /
+  // source defaults, person/post/notice IDs resolved locally, version):
+  // the base snapshot (from the Sheet, often blank) and the local
+  // snapshot (enriched from the canonical stores) routinely disagree on
+  // those for the SAME movement. Comparing full records therefore made
+  // untouched id-less movements look "changed" and blocked every save
+  // (screenshot 2026-12-15). Title is likewise display-only: name is
+  // already bare here.
+  var MOVEMENT_CORE_FIELDS = ['name', 'from_post', 'from_dept', 'to_post',
+    'to_dept', 'date', 'posting_notice', 'remark',
+    'supersededFlag', 'cancelledFlag'];
+  function movementCore(record) {
+    var n = normaliseRecord(record);
+    var core = {};
+    MOVEMENT_CORE_FIELDS.forEach(function(f) { core[f] = n[f]; });
+    return core;
+  }
+  function movementCoreKey(record) {
+    return stableStringify(movementCore(record));
+  }
+
   function cleanMap(map, transform) {
     var out = {};
     Object.keys(map || {}).sort().forEach(function (key) {
@@ -446,6 +469,25 @@
   // Multiset-aware record diff: exact matches cancel first, remaining records
   // sharing a key pair up as "changed", leftovers are only-local / only-cloud.
   function diffRecords(localRecords, cloudRecords) {
+    // Exact user-authored-core matches cancel first, whatever the ID /
+    // derived-field state on each side: an id-less Sheet row and its
+    // locally enriched twin are the same movement, not a change.
+    var cloudByCore = {};
+    cloudRecords.forEach(function(r) {
+      var key = movementCoreKey(r);
+      if (!cloudByCore[key]) cloudByCore[key] = [];
+      cloudByCore[key].push(r);
+    });
+    var localRest = [];
+    localRecords.forEach(function(r) {
+      var bucket = cloudByCore[movementCoreKey(r)];
+      if (bucket && bucket.length) bucket.pop(); else localRest.push(r);
+    });
+    var cloudRest = [];
+    Object.keys(cloudByCore).forEach(function(k) {
+      cloudByCore[k].forEach(function(r) { cloudRest.push(r); });
+    });
+    localRecords = localRest; cloudRecords = cloudRest;
     function bucket(records) {
       var map = {};
       records.forEach(function (r) {
@@ -630,7 +672,7 @@
     options = options || {};
     var base = normaliseSnapshot(baseSnapshot);
     var local = normaliseSnapshot(localSnapshot);
-    var ops = [], unsupported = [];
+    var ops = [], unsupported = [], unsupportedDetails = [], idAssignments = [];
     var seq = 0;
     function nextOpId(entityType, entityId) {
       seq++;
@@ -640,18 +682,163 @@
     }
     function push(op) { op.opId = nextOpId(op.entityType, op.entityId); ops.push(op); }
 
-    // Movements (only ID-keyed records can delta-sync).
+    // Movements. ID-keyed records delta-sync directly. Records without
+    // a usable ID need care (screenshot 2026-12-15: whole save blocked
+    // with 'movements without ID changed'):
+    //  - Legacy Sheet rows can have a blank Movement ID. The local
+    //    snapshot enriches them from the canonical stores (resolved
+    //    person/post/notice IDs, validation, defaults) while the base
+    //    snapshot carries Sheet blanks, and title-variant names
+    //    ('Miss CHAN…' vs bare canonical 'CHAN…') broke canonical
+    //    resolution so no ID was borrowed either. Comparing full
+    //    records made untouched rows look changed.
+    //  - So id-less comparison uses the user-authored core only
+    //    (movementCore): derived/display-only differences never count.
+    //  - Exact core matches cancel (same movement, ID missing on one
+    //    side). A local record paired with a base id-less record is a
+    //    genuine edit delta cannot target: reported precisely in
+    //    unsupportedDetails (never silently dropped, never turned into
+    //    a duplicate create) so the caller can partial-save the rest.
+    //    Paired with a base record that HAS an ID, the edit patches
+    //    that ID. An unpaired local record is a local creation: it gets
+    //    a deterministic ID and a create op (retry-safe: GAS no-ops an
+    //    identical patch). An unpaired base id-less record is a
+    //    deletion delta cannot target, likewise reported.
     function byId(records) {
       var map = {};
       records.forEach(function(r) { if (r.id) map[r.id] = r; });
       return map;
     }
     var baseMov = byId(base.records), localMov = byId(local.records);
+    function movLabel(r) {
+      return r.name + (r.date ? ' ' + r.date : '') +
+        (r.posting_notice ? ' PN ' + r.posting_notice : '');
+    }
+    var pairKeys = [
+      function(r) { return [r.name, r.date, r.posting_notice].join('\0'); },
+      function(r) { return [r.name, r.posting_notice, r.to_post].join('\0'); },
+      function(r) { return [r.name, r.date, r.to_post].join('\0'); }
+    ];
+    function pairMatch(a, b) {
+      return pairKeys.some(function(k) { return k(a) === k(b); });
+    }
+    var baseNoId = base.records.filter(function(r) { return !r.id; });
+    // Local records needing classification: no ID, or an ID the base
+    // does not know (locally derived hash) that may really be a base
+    // record whose ID is blank/lost locally.
+    var classify = local.records.filter(function(r) {
+      return !r.id || !baseMov[r.id];
+    });
+    var consumedLocalIds = {};   // local IDs handled below, skip in ID loop
+    var matchedBaseIds = {};     // base IDs matched below, not deletions
+    var baseNoIdPool = baseNoId.slice();
+    var baseIdPool = base.records.filter(function(r) { return r.id; });
+    var localPool = [];
+    var coreIndex = [baseNoIdPool, baseIdPool].map(function(pool) {
+      var map = {};
+      pool.forEach(function(r) {
+        var k = movementCoreKey(r);
+        if (!map[k]) map[k] = [];
+        map[k].push(r);
+      });
+      return map;
+    });
+    classify.forEach(function(l) {
+      var coreKey = movementCoreKey(l);
+      for (var p = 0; p < coreIndex.length; p++) {
+        var bucket = coreIndex[p][coreKey];
+        if (bucket && bucket.length) {
+          var matched = bucket.pop();
+          var pool = p === 0 ? baseNoIdPool : baseIdPool;
+          pool.splice(pool.indexOf(matched), 1);
+          if (l.id) consumedLocalIds[l.id] = 1;
+          if (matched.id) matchedBaseIds[matched.id] = 1;
+          return;
+        }
+      }
+      localPool.push(l);
+    });
+    // Genuine edits: pair leftovers by identity keys.
+    var editedNoId = [], editedWithId = [];
+    pairKeys.forEach(function(keyFn, keyIndex) {
+      for (var li = localPool.length - 1; li >= 0; li--) {
+        var l = localPool[li], lk = keyFn(l), hit = null, hitPool = null;
+        // Redirecting an edit onto a known server ID requires the
+        // strongest identity (name+date+PN, the manual/AI dedup key);
+        // broader keys only pair id-less rows, where pairing is the
+        // safe direction (precise block, never a duplicate create).
+        var pools = keyIndex === 0 ? [baseNoIdPool, baseIdPool] : [baseNoIdPool];
+        pools.forEach(function(pool) {
+          if (hit) return;
+          for (var bi = 0; bi < pool.length; bi++) {
+            if (keyFn(pool[bi]) === lk) {
+              hit = pool.splice(bi, 1)[0]; hitPool = pool; break;
+            }
+          }
+        });
+        if (!hit) continue;
+        localPool.splice(li, 1);
+        if (l.id) consumedLocalIds[l.id] = 1;
+        if (hit.id) { matchedBaseIds[hit.id] = 1; editedWithId.push({ base: hit, local: l }); }
+        else editedNoId.push({ base: hit, local: l });
+      }
+    });
+    editedWithId.forEach(function(e) {
+      var diff = movementPatch(e.base, e.local);
+      if (samePersonName(e.base.name, e.local.name)) {
+        delete diff.patch['Person ID'];
+        delete diff.baseValues['Person ID'];
+        delete diff.localValues['Person ID'];
+      }
+      if (Object.keys(diff.patch).length) {
+        push({ entityType: 'movement', entityId: e.base.id, kind: 'upsert',
+               baseVersion: e.base.version || 0, patch: diff.patch,
+               label: movLabel(e.local),
+               baseValues: diff.baseValues, localValues: diff.localValues });
+      }
+    });
+    if (editedNoId.length) {
+      var eLabels = editedNoId.map(function(e) { return movLabel(e.local); });
+      unsupported.push(editedNoId.length + ' 筆雲端紀錄未有 Movement ID、已被修改，delta 無法定位' +
+        '（' + eLabels.slice(0, 3).join('；') + (eLabels.length > 3 ? ' 等' : '') + '）');
+      unsupportedDetails.push({ kind: 'idless-movement-edit',
+        count: editedNoId.length, labels: eLabels,
+        baseRecords: editedNoId.map(function(e) { return e.base; }),
+        localRecords: editedNoId.map(function(e) { return e.local; }) });
+    }
+    if (baseNoIdPool.length) {
+      var dLabels = baseNoIdPool.map(movLabel);
+      unsupported.push(baseNoIdPool.length + ' 筆雲端紀錄未有 Movement ID、已被刪除，delta 無法定位' +
+        '（' + dLabels.slice(0, 3).join('；') + (dLabels.length > 3 ? ' 等' : '') + '）');
+      unsupportedDetails.push({ kind: 'idless-movement-delete',
+        count: baseNoIdPool.length, labels: dLabels,
+        baseRecords: baseNoIdPool.slice(), localRecords: [] });
+    }
+    // Unpaired local records with a base-unknown ID are ordinary
+    // creates handled by the ID loop; unpaired id-less ones are local
+    // creations that never got an ID: assign deterministically.
+    var seenCore = {};
+    localPool.forEach(function(l) {
+      if (l.id) return;
+      var coreKey = movementCoreKey(l);
+      var occ = seenCore[coreKey] || 0;
+      seenCore[coreKey] = occ + 1;
+      var entityId = 'mov-' + hashText(coreKey + '|' + occ);
+      var created = movementPatch(null, l);
+      push({ entityType: 'movement', entityId: entityId, kind: 'upsert',
+             baseVersion: 0, patch: created.patch, label: movLabel(l),
+             baseValues: {}, localValues: created.localValues });
+      idAssignments.push({ entityId: entityId, coreKey: coreKey,
+                           record: l, label: movLabel(l) });
+    });
+
     var movIds = {};
     Object.keys(baseMov).forEach(function(k) { movIds[k] = 1; });
     Object.keys(localMov).forEach(function(k) { movIds[k] = 1; });
     Object.keys(movIds).sort().forEach(function(id) {
       var b = baseMov[id], l = localMov[id];
+      if (l && consumedLocalIds[id]) return;
+      if (b && !l && matchedBaseIds[id]) return;
       var label = (l || b).name + ' ' + (l || b).date;
       if (b && !l) {
         push({ entityType: 'movement', entityId: id, kind: 'delete',
@@ -679,11 +866,6 @@
         }
       }
     });
-    if (local.records.some(function(r) { return !r.id; }) &&
-        stableStringify(local.records.filter(function(r) { return !r.id; })) !==
-        stableStringify(base.records.filter(function(r) { return !r.id; }))) {
-      unsupported.push('movements without ID changed');
-    }
 
     // Persons (nickname/notes/contact/rank/photo).
     var names = {};
@@ -871,7 +1053,9 @@
              localValues: l ? { ToId: l.toId } : {} });
     });
 
-    return { ops: ops, unsupported: unsupported };
+    return { ops: ops, unsupported: unsupported,
+             unsupportedDetails: unsupportedDetails,
+             idAssignments: idAssignments };
   }
 
   // Copy one entity from source snapshot into target (conflict resolution /
@@ -1237,6 +1421,8 @@
     contentSnapshot: contentSnapshot,
     diffSnapshots: diffSnapshots,
     recordKey: recordKey,
+    movementCore: movementCore,
+    movementCoreKey: movementCoreKey,
     buildOps: buildOps,
     snapshotWithEntityFrom: snapshotWithEntityFrom,
     applyChangeOps: applyChangeOps,
