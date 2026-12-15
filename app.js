@@ -44,6 +44,11 @@ records = normaliseLocalRecordDates(records);
 let sortState = { key: 'date', direction: 'desc' };
 let historyTarget = { type: null, value: null };
 let personNicknames = JSON.parse(localStorage.getItem('sys_person_nicknames_pro')) || {};
+// Explicit colleague titles (稱謂), bare-name keyed. Synced via the
+// Colleagues Title column once GAS supports it; before that they persist
+// locally and display still derives from movement name prefixes.
+let personTitles = {};
+try { personTitles = JSON.parse(localStorage.getItem('sys_person_titles_pro')) || {}; } catch (e) { personTitles = {}; }
 let personNotes = JSON.parse(localStorage.getItem('sys_person_notes_pro')) || {};
 let postOverrides = JSON.parse(localStorage.getItem('sys_post_overrides') || '{}');
 let roleNotes = JSON.parse(localStorage.getItem('sys_role_notes_pro')) || {};
@@ -106,6 +111,7 @@ function _canonicalisePersonMap(map) {
 }
 function _canonicaliseLocalPersonMaps() {
     personNicknames = _canonicalisePersonMap(personNicknames);
+    personTitles = _canonicalisePersonMap(personTitles);
     personNotes = _canonicalisePersonMap(personNotes);
     personImages = _canonicalisePersonMap(personImages);
     _photoHashByName = _canonicalisePersonMap(_photoHashByName);
@@ -128,6 +134,97 @@ function _mergedMetaFrom(map, name) {
             merged.colleaguesMeta[Object.keys(merged.colleaguesMeta)[0]] || null;
     }
     return variants[keys[0]];
+}
+
+// ---- colleague title (稱謂) ------------------------------------------------
+// Stored/displayed separately from the bare name; identity unchanged.
+// Precedence: explicit local edit > server Title column > latest
+// movement's name prefix (so lists show the title immediately, even
+// before the GAS Title column is deployed/backfilled).
+function _normaliseTitle(title) {
+    if (typeof normaliseTitle === 'function') return normaliseTitle(title || '');
+    if (typeof PostgldSync !== 'undefined' && PostgldSync.normaliseTitle) {
+        return PostgldSync.normaliseTitle(title || '');
+    }
+    return String(title || '').trim();
+}
+function _extractTitle(name) {
+    if (typeof extractTitle === 'function') return extractTitle(name || '');
+    if (typeof PostgldSync !== 'undefined' && PostgldSync.extractTitle) {
+        return PostgldSync.extractTitle(name || '');
+    }
+    return '';
+}
+var _derivedTitlesCache = { stamp: '', map: {} };
+function _derivedTitle(name) {
+    var stamp = String(typeof _dataVersion !== 'undefined' ? _dataVersion : 0) +
+        '|' + (records ? records.length : 0);
+    if (_derivedTitlesCache.stamp !== stamp) {
+        var map = {};
+        (records || []).forEach(function(r) {
+            var t = _extractTitle(r && r.name) || _normaliseTitle(r && r.title);
+            if (!t) return;
+            var bare = _bareName(r.name);
+            var date = String(r.dateISO || r.date || '');
+            if (!map[bare] || date >= map[bare].date) map[bare] = { title: t, date: date };
+        });
+        _derivedTitlesCache = { stamp: stamp, map: map };
+    }
+    var entry = _derivedTitlesCache.map[_bareName(name)];
+    return entry ? entry.title : '';
+}
+function _personTitle(name) {
+    if (Object.prototype.hasOwnProperty.call(personTitles, _bareName(name))) {
+        return _normaliseTitle(personTitles[_bareName(name)]);
+    }
+    var explicit = _personMapGet(personTitles, name);
+    if (explicit) return _normaliseTitle(explicit);
+    var meta = _mergedMetaFrom(_lastRemoteMeta && _lastRemoteMeta.colleaguesMeta, name) ||
+        _mergedMetaFrom(_baseSnapshot && _baseSnapshot.colleaguesMeta, name);
+    if (meta && meta.title) return _normaliseTitle(meta.title);
+    if (typeof PersonStore !== 'undefined') {
+        var ids = Object.keys(PersonStore);
+        for (var i = 0; i < ids.length; i++) {
+            var person = PersonStore[ids[i]];
+            if (person && person.title && _samePerson(person.name, name)) {
+                return _normaliseTitle(person.title);
+            }
+        }
+    }
+    return _derivedTitle(name) || _extractTitle(name);
+}
+function _displayName(name) {
+    var bare = _bareName(name);
+    var title = _personTitle(name);
+    return title && bare ? title + ' ' + bare : bare;
+}
+// Latest non-empty title wins on movement save / AI / import; an explicit
+// edit (allowClear) may also clear it.
+function _setPersonTitle(name, title, allowClear) {
+    var bare = _bareName(name);
+    if (!bare) return '';
+    var t = _normaliseTitle(title);
+    if (!t && !allowClear) return _personTitle(name);
+    // Keep an explicit '' so clearing a server title diffs/syncs instead
+    // of falling back to the remote value in the local snapshot.
+    Object.keys(personTitles).forEach(function(k) {
+        if (k !== bare && _samePerson(k, bare)) delete personTitles[k];
+    });
+    personTitles[bare] = t;
+    try { localStorage.setItem('sys_person_titles_pro', JSON.stringify(personTitles)); } catch (e) {}
+    return t;
+}
+function _titleFieldSupported() {
+    var maps = [(_lastRemoteMeta && _lastRemoteMeta.colleaguesMeta) || {},
+                (_baseSnapshot && _baseSnapshot.colleaguesMeta) || {}];
+    for (var i = 0; i < maps.length; i++) {
+        var names = Object.keys(maps[i]);
+        for (var j = 0; j < names.length; j++) {
+            var meta = maps[i][names[j]];
+            if (meta && Object.prototype.hasOwnProperty.call(meta, 'title')) return true;
+        }
+    }
+    return false;
 }
 
 let syncState = {
@@ -211,6 +308,11 @@ function _localSyncSnapshot() {
             colleaguesMeta[bare] = {
                 personId: rm2.personId || id,
                 contactUrl: rm2.contactUrl || person.contactUrl || '',
+                // Explicit/remote title only: derived-from-movement titles
+                // stay display-only so they cannot false-diff vs old GAS.
+                title: Object.prototype.hasOwnProperty.call(personTitles, bare)
+                    ? personTitles[bare]
+                    : (Object.prototype.hasOwnProperty.call(rm2, 'title') ? (rm2.title || '') : undefined),
                 inferredRank: rm2.inferredRank || person.inferredRank || '',
                 imageFilename: rm2.imageFilename || '',
                 imageFileId: rm2.imageFileId || '', imageThumbFileId: rm2.imageThumbFileId || '',
@@ -2147,7 +2249,12 @@ function _buildCanonicalSyncSheets() {
             image = '';
         }
         var chunks = Array.from({length: chunkCount}, function(_, i) { return image.slice(i * chunkSize, (i + 1) * chunkSize); });
-        return [_resolvePersonId(person.name) || id, person.name || '', _personMapGet(personNicknames, person.name) || person.nickname || '', person.inferredRank || 'Unknown', _personMapGet(personNotes, person.name) || person.notes || '', person.contactUrl || '', '', ...chunks, person.createdAt || '', person.updatedAt || ''];
+        return [_resolvePersonId(person.name) || id,
+            // Restore payload is v2-width: carry explicit title as a name
+            // variant; GAS mergeV3Tail_ splits it into Title + bare Name.
+            (Object.prototype.hasOwnProperty.call(personTitles, _bareName(person.name)) && personTitles[_bareName(person.name)])
+                ? _displayName(person.name) : (person.name || ''),
+            _personMapGet(personNicknames, person.name) || person.nickname || '', person.inferredRank || 'Unknown', _personMapGet(personNotes, person.name) || person.notes || '', person.contactUrl || '', '', ...chunks, person.createdAt || '', person.updatedAt || ''];
     });
     var postHeaders = ['Post ID','Post Title','Department','Rank Group','Status','Role Note','Current Holder','Current Since','Created At','Updated At'];
     var postPairs = {};
@@ -2436,6 +2543,7 @@ function _cloudSnapshotForConflict(entry) {
         snap.notes[name] = server.Notes || '';
         snap.colleaguesMeta[name] = {
             personId: op.entityId, contactUrl: server['Contact URL'] || '',
+            title: server.Title !== undefined ? server.Title : undefined,
             inferredRank: server['Inferred Rank'] || '',
             imageFilename: server['Image Filename'] || '',
             imageFileId: server.ImageFileId || '',
@@ -2548,6 +2656,7 @@ async function _tryDeltaSave(url, manualSave, options) {
     var localSnap = _localSyncSnapshot();
     var built = PostgldSync.buildOps(_baseSnapshot, localSnap, {
         imageBodies: personImages,
+        titleFieldSupported: _titleFieldSupported(),
         idGen: function() { return _newOperationId(); }
     });
     if (built.unsupported.length) {
@@ -2982,9 +3091,9 @@ function readRemoteData(json) {
     }
     var colleagueSheet=json.Colleagues;
     if(Array.isArray(colleagueSheet)&&colleagueSheet.length>1){
-        var ch=colleagueSheet[0].map(String); var ci={name:_remoteColumn(ch,['Name','姓名 (Name)']),nick:_remoteColumn(ch,['Nickname','暱稱 (Nickname)']),notes:_remoteColumn(ch,['Notes','人物備註','Person Remark']),imageFile:_remoteColumn(ch,['Image Filename','人物相片檔名']),personId:_remoteColumn(ch,['Person ID']),rank:_remoteColumn(ch,['Inferred Rank']),contact:_remoteColumn(ch,['Contact URL']),version:_remoteColumn(ch,['Version']),imageVersion:_remoteColumn(ch,['ImageVersion']),imageFileId:_remoteColumn(ch,['ImageFileId']),imageThumbFileId:_remoteColumn(ch,['ImageThumbFileId']),imageHash:_remoteColumn(ch,['ImageHash'])};
+        var ch=colleagueSheet[0].map(String); var ci={name:_remoteColumn(ch,['Name','姓名 (Name)']),nick:_remoteColumn(ch,['Nickname','暱稱 (Nickname)']),notes:_remoteColumn(ch,['Notes','人物備註','Person Remark']),imageFile:_remoteColumn(ch,['Image Filename','人物相片檔名']),personId:_remoteColumn(ch,['Person ID']),rank:_remoteColumn(ch,['Inferred Rank']),contact:_remoteColumn(ch,['Contact URL']),version:_remoteColumn(ch,['Version']),imageVersion:_remoteColumn(ch,['ImageVersion']),imageFileId:_remoteColumn(ch,['ImageFileId']),imageThumbFileId:_remoteColumn(ch,['ImageThumbFileId']),imageHash:_remoteColumn(ch,['ImageHash']),title:_remoteColumn(ch,['Title','稱謂 (Title)','稱謂'])};
         var dataCols=[]; for(var c=0;c<ch.length;c++) if(/Image Data \d+|人物相片資料_\d+/.test(ch[c])) dataCols.push(c);
-        for(var cr=1;cr<colleagueSheet.length;cr++){var crow=colleagueSheet[cr];if(!Array.isArray(crow))continue;var name=String(_remoteValue(crow,ci.name)||'').trim();if(!name)continue;var img='';dataCols.forEach(function(idx){img+=String(crow[idx]||'');});result.nicknames[name]=String(_remoteValue(crow,ci.nick)||'');result.notes[name]=String(_remoteValue(crow,ci.notes)||'');result.images[name]=img;result.colleaguesMeta[name]={personId:String(_remoteValue(crow,ci.personId)||''),contactUrl:String(_remoteValue(crow,ci.contact)||''),inferredRank:String(_remoteValue(crow,ci.rank)||''),imageFilename:String(_remoteValue(crow,ci.imageFile)||''),version:parseInt(_remoteValue(crow,ci.version),10)||0,imageVersion:parseInt(_remoteValue(crow,ci.imageVersion),10)||0,imageFileId:String(_remoteValue(crow,ci.imageFileId)||''),imageThumbFileId:String(_remoteValue(crow,ci.imageThumbFileId)||''),imageHash:String(_remoteValue(crow,ci.imageHash)||'')};if(img&&result.colleaguesMeta[name].imageHash)_recordPhotoHash(name,result.colleaguesMeta[name].imageHash,img);}
+        for(var cr=1;cr<colleagueSheet.length;cr++){var crow=colleagueSheet[cr];if(!Array.isArray(crow))continue;var name=String(_remoteValue(crow,ci.name)||'').trim();if(!name)continue;var img='';dataCols.forEach(function(idx){img+=String(crow[idx]||'');});result.nicknames[name]=String(_remoteValue(crow,ci.nick)||'');result.notes[name]=String(_remoteValue(crow,ci.notes)||'');result.images[name]=img;result.colleaguesMeta[name]={personId:String(_remoteValue(crow,ci.personId)||''),contactUrl:String(_remoteValue(crow,ci.contact)||''),inferredRank:String(_remoteValue(crow,ci.rank)||''),imageFilename:String(_remoteValue(crow,ci.imageFile)||''),version:parseInt(_remoteValue(crow,ci.version),10)||0,imageVersion:parseInt(_remoteValue(crow,ci.imageVersion),10)||0,imageFileId:String(_remoteValue(crow,ci.imageFileId)||''),imageThumbFileId:String(_remoteValue(crow,ci.imageThumbFileId)||''),imageHash:String(_remoteValue(crow,ci.imageHash)||'')};if(ci.title>=0)result.colleaguesMeta[name].title=String(_remoteValue(crow,ci.title)||'');if(img&&result.colleaguesMeta[name].imageHash)_recordPhotoHash(name,result.colleaguesMeta[name].imageHash,img);}
     }
     var postsSheet=json.Posts;
     if(Array.isArray(postsSheet)&&postsSheet.length>1){var ph=postsSheet[0].map(String);var pi={post:_remoteColumn(ph,['Post Title','職位 (Post)']),dept:_remoteColumn(ph,['Department','部門 (Department)']),status:_remoteColumn(ph,['Status','狀態 (Status)']),remark:_remoteColumn(ph,['Role Note','崗位備註 (Remark)']),postId:_remoteColumn(ph,['Post ID']),rank:_remoteColumn(ph,['Rank Group']),holder:_remoteColumn(ph,['Current Holder']),since:_remoteColumn(ph,['Current Since']),version:_remoteColumn(ph,['Version'])};for(var pr=1;pr<postsSheet.length;pr++){var prow=postsSheet[pr];if(!Array.isArray(prow))continue;var post=String(_remoteValue(prow,pi.post)||'').trim(),dept=String(_remoteValue(prow,pi.dept)||'').trim(),status=String(_remoteValue(prow,pi.status)||'').trim(),remark=String(_remoteValue(prow,pi.remark)||'').trim();if(post||dept){var key=getRoleKey(post,dept);result.postData[key]={post:post,dept:dept,status:status,remark:remark};result.roleNotes[key]=remark;result.postsMeta[key]={postId:String(_remoteValue(prow,pi.postId)||''),rankGroup:String(_remoteValue(prow,pi.rank)||''),status:status,holder:String(_remoteValue(prow,pi.holder)||''),since:_remoteDate(_remoteValue(prow,pi.since)),version:parseInt(_remoteValue(prow,pi.version),10)||0};if(status==='deleted')result.overrides[key]='deleted';}}}
@@ -3006,6 +3115,21 @@ function applyRemoteDataToLocal(data) {
     records = normaliseLocalRecordDates(data.records);
     personNicknames = _canonicalisePersonMap(data.nicknames || {});
     personNotes = _canonicalisePersonMap(data.notes || {});
+    // Server Title column wins on adopt/sync; keep local explicit titles
+    // for people the server has no title for yet (pre-GAS-deploy edits).
+    var _remoteTitles = {};
+    Object.keys(data.colleaguesMeta || {}).forEach(function(nm) {
+        var m = data.colleaguesMeta[nm] || {};
+        if (Object.prototype.hasOwnProperty.call(m, 'title') && m.title) {
+            _remoteTitles[_bareName(nm)] = _normaliseTitle(m.title);
+        }
+    });
+    Object.keys(personTitles || {}).forEach(function(nm) {
+        if (!_remoteTitles[_bareName(nm)] && personTitles[nm]) {
+            _remoteTitles[_bareName(nm)] = personTitles[nm];
+        }
+    });
+    personTitles = _remoteTitles;
     // Empty chunks after Drive migration must not wipe local bodies.
     personImages = _mergeRemoteImages(data.images || {}, data.colleaguesMeta || {});
     roleNotes = data.roleNotes || {};
@@ -3017,6 +3141,7 @@ function applyRemoteDataToLocal(data) {
     localStorage.setItem('sys_posting_records_pro', JSON.stringify(records));
     localStorage.setItem('sys_person_nicknames_pro', JSON.stringify(personNicknames));
     localStorage.setItem('sys_person_notes_pro', JSON.stringify(personNotes));
+    try { localStorage.setItem('sys_person_titles_pro', JSON.stringify(personTitles)); } catch (e) {}
     localStorage.setItem('sys_person_images_pro', JSON.stringify(personImages));
     localStorage.setItem('sys_role_notes_pro', JSON.stringify(roleNotes));
     localStorage.setItem('sys_post_overrides', JSON.stringify(postOverrides));
@@ -3312,6 +3437,10 @@ function updateSelectionRemarkPanel() {
     }
 
     if (historyTarget.type === 'name') {
+        const titleGroup = document.getElementById('selectionTitleGroup');
+        const titleInput = document.getElementById('selectionTitleInput');
+        if (titleGroup) titleGroup.classList.remove('hidden');
+        if (titleInput) titleInput.value = _personTitle(historyTarget.value) || '';
         const nickGroup = document.getElementById('selectionNicknameGroup');
         const nickInput = document.getElementById('selectionNicknameInput');
         if (nickGroup) nickGroup.classList.remove('hidden');
@@ -3327,6 +3456,8 @@ function updateSelectionRemarkPanel() {
     }
 
     if (historyTarget.type === 'role') {
+        const titleGroup = document.getElementById('selectionTitleGroup');
+        if (titleGroup) titleGroup.classList.add('hidden');
         const nickGroup = document.getElementById('selectionNicknameGroup');
         if (nickGroup) nickGroup.classList.add('hidden');
         const key = getRoleKey(historyTarget.value, historyTarget.dept || '');
@@ -3381,6 +3512,8 @@ function saveSelectionRemark() {
     const value = input.value.trim();
 
     if (historyTarget.type === 'name') {
+        const titleInput = document.getElementById('selectionTitleInput');
+        if (titleInput) _setPersonTitle(historyTarget.value, titleInput.value, true);
         const nickInput = document.getElementById('selectionNicknameInput');
         const nickValue = nickInput ? nickInput.value.trim() : '';
 
@@ -3415,20 +3548,17 @@ function saveSelectionRemark() {
     });
 }
 
+// Split a combined 'Miss CHAN…' / 'CHAN…, (Miss)' into title + bare name.
+function splitPersonName(nameStr) {
+    var n = (nameStr || '').trim().replace(/\s+/g, ' ');
+    return { title: _extractTitle(n), name: _bareName(n) };
+}
 function formatPersonName(nameStr) {
-    let n = (nameStr || '').trim().replace(/\s+/g, ' ');
-    const match = n.match(/\((Miss|Ms|Mr|Mrs|Dr|Madam)\)/i);
-    if (match) {
-        const title = match[1].charAt(0).toUpperCase() + match[1].slice(1).toLowerCase();
-        n = n.replace(match[0], '').trim();
-        if (n.endsWith(',')) n = n.slice(0, -1).trim();
-        return title + ' ' + n;
-    }
-    return n;
+    return splitPersonName(nameStr).name;
 }
 
 function clearManualForm() {
-    ['manualName','manualFromPost','manualFromDept','manualToPost','manualToDept','manualDate','manualPN','manualRemark'].forEach(id => {
+    ['manualTitle','manualName','manualFromPost','manualFromDept','manualToPost','manualToDept','manualDate','manualPN','manualRemark'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.value = '';
     });
@@ -3436,8 +3566,10 @@ function clearManualForm() {
 
 function addManualRecord() {
     if (!isAdmin()) return;
+    var manualSplit = splitPersonName(document.getElementById('manualName')?.value || '');
     var rec = {
-        name: formatPersonName(document.getElementById('manualName')?.value || ''),
+        title: _normaliseTitle(document.getElementById('manualTitle')?.value || '') || manualSplit.title,
+        name: manualSplit.name,
         from_post: (document.getElementById('manualFromPost')?.value || '').trim(),
         from_dept: (document.getElementById('manualFromDept')?.value || '').trim(),
         to_post: (document.getElementById('manualToPost')?.value || '').trim(),
@@ -3452,6 +3584,7 @@ function addManualRecord() {
         return;
     }
 
+    if (rec.title) _setPersonTitle(rec.name, rec.title);
     var idx = records.findIndex(function(r) {
         return _samePerson(r.name, rec.name) &&
                (r.posting_notice || '').trim() === rec.posting_notice &&
@@ -3805,22 +3938,15 @@ async function processPDF() {
 
             let fileAffected = 0;
             result.forEach(newRec => {
+                // Title (稱謂) and bare name are separate fields. The AI
+                // is asked to split them; defensively split again here if
+                // it returns a combined name anyway. No title indicated
+                // keeps the legacy assumption: title = Mr.
+                const aiSplit = splitPersonName(newRec.name || '');
+                const aiTitle = _normaliseTitle(newRec.title) || aiSplit.title || 'Mr';
                 let normalized = {
-                    name: (() => {
-                        let n = (newRec.name || '').trim().replace(/\s+/g, ' ');
-                        const match = n.match(/\((Miss|Ms|Mr|Mrs|Dr|Madam)\)/i);
-                        if (match) {
-                            const title = match[1].charAt(0).toUpperCase() + match[1].slice(1).toLowerCase();
-                            n = n.replace(match[0], '').trim();
-                            if (n.endsWith(',')) n = n.slice(0, -1).trim();
-                            return title + ' ' + n;
-                        }
-                        const existingTitleMatch = n.match(/^(Miss|Ms|Mr\.|Mr|Mrs|Dr\.|Dr|Madam)\b/i);
-                        if (!existingTitleMatch && n.length > 0) {
-                            return 'Mr ' + n;
-                        }
-                        return n;
-                    })(),
+                    title: aiTitle,
+                    name: aiSplit.name,
                     from_post: (newRec.from_post || '').trim(),
                     from_dept: (newRec.from_dept || '').trim(),
                     to_post: (newRec.to_post || '').trim(),
@@ -3829,6 +3955,9 @@ async function processPDF() {
                     remark: (newRec.remark || '').trim(),
                     posting_notice: (newRec.posting_notice || '').trim()
                 };
+                if (normalized.name && normalized.title) {
+                    _setPersonTitle(normalized.name, normalized.title);
+                }
 
                 if (!normalized.name) return;
 
@@ -3893,11 +4022,11 @@ async function callDeepSeek(apiKey, text) {
     const systemPrompt = `Extract  personnel moves from the Posting Notice text into a JSON array.
 Rules:
 1. Look for Posting Notice No (e.g., 1/2018 or 4/2026).
-2. For each person, identify Name, From Post, From Dept, To Post, To Dept, Date (DD.MM.YYYY), and Remarks.
-3. If "Name & Rank" are combined, ignore the Rank part for the Name field. You MUST place titles like (Miss), (Ms), or (Mr) at the FRONT of the name. If there is NO title indicated for a person, assume it is "Mr" and add "Mr " to the front of their name (e.g., "CHU Tik-lun" becomes "Mr CHU Tik-lun").
+2. For each person, identify Title, Name, From Post, From Dept, To Post, To Dept, Date (DD.MM.YYYY), and Remarks.
+3. Title (稱謂) and Name are SEPARATE fields: put the courtesy title (Miss, Ms, Mrs, Mr, Dr, Madam) in "title" WITHOUT brackets or period, and the bare name WITHOUT any title in "name" (e.g. title="Miss", name="CHAN Wai-man"). Titles may appear as (Miss), Ms., or after the name; extract them into "title" wherever they appear. If "Name & Rank" are combined, ignore the Rank part. If there is NO title indicated for a person, assume title="Mr" (e.g. title="Mr", name="CHU Tik-lun").
 4. In older formats (e.g. 2018), "From" and "To" might be structured differently. E.g. "From: ASO(P&I)SD ", so from_post="ASO(P&I)SD", from_dept="".
 5. If someone is a "New appointee" in the From column, set from_post="New appointee" and from_dept="".
-Return ONLY a raw JSON array. Fields: name, from_post, from_dept, to_post, to_dept, date, remark, posting_notice. No markdown, no markdown blocks.`;
+Return ONLY a raw JSON array. Fields: title, name, from_post, from_dept, to_post, to_dept, date, remark, posting_notice. No markdown, no markdown blocks.`;
 
     const response = await fetch('https://api.deepseek.com/v1/chat/completions', {
         method: 'POST',
@@ -3940,6 +4069,7 @@ Return ONLY a raw JSON array. Fields: name, from_post, from_dept, to_post, to_de
             : [];
 
     return arr.map(item => ({
+        title: item.title || item.Title || '',
         name: item.name || '',
         from_post: item.from_post || item.fromPost || '',
         from_dept: item.from_dept || item.fromDept || '',
@@ -4109,7 +4239,7 @@ function renderCurrentTable() {
         } else if (r.isVacant) {
             nameContent = '<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 text-amber-700 text-xs font-bold border border-amber-200"><svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path></svg>懸空 (Vacant)</span>';
         } else {
-            nameContent = avatarHtml + '<span class="align-middle">' + escapeHtml(_bareName(r.name)) + (nick ? ' <span class="text-slate-400 font-normal ml-1 text-[11px]">(' + escapeHtml(nick) + ')</span>' : '') + '</span>';
+            nameContent = avatarHtml + '<span class="align-middle">' + escapeHtml(_displayName(r.name)) + (nick ? ' <span class="text-slate-400 font-normal ml-1 text-[11px]">(' + escapeHtml(nick) + ')</span>' : '') + '</span>';
         }
 
         var badges = '';
@@ -4165,7 +4295,7 @@ function renderCurrentTable() {
             } else if (rc.isVacant) {
                 cnContent = '<div class="font-bold text-amber-700 text-base">懸空 (Vacant)</div>';
             } else {
-                cnContent = '<div class="font-bold text-blue-600 text-base cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(rc.name) + '\')">' + escapeHtml(_bareName(rc.name)) + (cn ? ' <span class="text-slate-400 font-normal ml-1 text-sm">(' + escapeHtml(cn) + ')</span>' : '') + mobBadges + '</div>';
+                cnContent = '<div class="font-bold text-blue-600 text-base cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(rc.name) + '\')">' + escapeHtml(_displayName(rc.name)) + (cn ? ' <span class="text-slate-400 font-normal ml-1 text-sm">(' + escapeHtml(cn) + ')</span>' : '') + mobBadges + '</div>';
             }
 
             cardParts.push(
@@ -4228,7 +4358,7 @@ function renderDatabaseTable() {
             }
         }
         return '<tr class="hover:bg-slate-50 transition-colors' + ns + '">' +
-            '<td class="px-6 py-4 font-bold text-blue-600 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')">' + escapeHtml(_bareName(r.name)) + '</td>' +
+            '<td class="px-6 py-4 font-bold text-blue-600 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')">' + escapeHtml(_displayName(r.name)) + '</td>' +
             '<td class="px-6 py-4 cursor-pointer hover:text-blue-500" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.from_post) + '\', \'' + escapeJsHtml(r.from_dept) + '\')">' +
                 '<div class="font-medium">' + escapeHtml(r.from_post) + '</div><div class="text-[10px] text-slate-400 font-bold hover:underline" onclick="event.stopPropagation(); viewHistory(\'dept\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_dept) + '</div>' +
             '</td>' +
@@ -4274,7 +4404,7 @@ function renderDatabaseTable() {
             var idx2 = recIndexMap.has(r2) ? recIndexMap.get(r2) : -1;
             return '<div class="p-4 space-y-3 bg-white border-b border-slate-50">' +
                 '<div class="flex justify-between items-start">' +
-                    '<div class="font-bold text-blue-600 text-base cursor-pointer" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r2.name) + '\')">' + escapeHtml(_bareName(r2.name)) + '</div>' +
+                    '<div class="font-bold text-blue-600 text-base cursor-pointer" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r2.name) + '\')">' + escapeHtml(_displayName(r2.name)) + '</div>' +
                     '<div class="text-[10px] text-slate-400 font-mono">' + escapeHtml(r2.date) + '</div>' +
                 '</div>' +
                 '<div class="grid grid-cols-2 gap-2 text-sm mt-2">' +
@@ -4337,7 +4467,7 @@ function renderHistoryView() {
         }
     } else {
         var nick = _personMapGet(personNicknames, historyTarget.value);
-        focusNameEl.innerText = nick ? _bareName(historyTarget.value) + ' (' + nick + ')' : _bareName(historyTarget.value);
+        focusNameEl.innerText = nick ? _displayName(historyTarget.value) + ' (' + nick + ')' : _displayName(historyTarget.value);
     }
 
     var focusTypeStr = '人物歷史追蹤';
@@ -4368,7 +4498,7 @@ function renderHistoryView() {
                 var dr = deptRows[di];
                 html += '<div class="p-4 bg-emerald-50 rounded-xl border border-emerald-100">' +
                     '<div class="font-bold text-slate-800 text-sm cursor-pointer hover:underline" onclick="viewHistory(\'role\', \'' + escapeJsHtml(dr.to_post) + '\', \'' + escapeJsHtml(dr.to_dept) + '\')">' + escapeHtml(dr.to_post) + ' (' + escapeHtml(dr.to_dept) + ')</div>' +
-                    '<div class="text-slate-600 mt-2 text-sm">現職人員：<span class="font-semibold text-emerald-700 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(dr.name) + '\')">' + escapeHtml(_bareName(dr.name)) + '</span></div>' +
+                    '<div class="text-slate-600 mt-2 text-sm">現職人員：<span class="font-semibold text-emerald-700 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(dr.name) + '\')">' + escapeHtml(_displayName(dr.name)) + '</span></div>' +
                     '<div class="text-[11px] text-slate-400 mt-2">生效日期：' + escapeHtml(dr.date) + ' ・ PN：<span class="cursor-pointer hover:underline" onclick="viewHistory(\'pn\', \'' + escapeJsHtml(dr.posting_notice) + '\')">' + escapeHtml(dr.posting_notice) + '</span></div>' +
                 '</div>';
             }
@@ -4417,7 +4547,7 @@ function renderHistoryView() {
         var tr = document.createElement('tr');
         if (hns) tr.className = hns;
         tr.innerHTML =
-            '<td class="px-6 py-4 font-bold ' + (historyTarget.type === 'name' ? 'text-slate-900' : 'text-blue-600 cursor-pointer hover:underline') + '"' + (historyTarget.type !== 'name' ? ' onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')"' : '') + '>' + escapeHtml(_bareName(r.name)) + '</td>' +
+            '<td class="px-6 py-4 font-bold ' + (historyTarget.type === 'name' ? 'text-slate-900' : 'text-blue-600 cursor-pointer hover:underline') + '"' + (historyTarget.type !== 'name' ? ' onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')"' : '') + '>' + escapeHtml(_displayName(r.name)) + '</td>' +
             '<td class="px-6 py-4 text-xs">' +
                 '<div class="mb-1">' +
                     '<button type="button" class="text-slate-500 hover:text-blue-600 hover:underline text-left" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.from_post) + '\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_post || '-') + '</button>' +
@@ -4538,8 +4668,13 @@ async function importFromExcel(e) {
         const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
         const imported = XLSX.utils.sheet_to_json(firstSheet);
 
-        const cleaned = imported.map(item => ({
-            name: item['姓名 (Name)'] || item['Name'] || item.name || '',
+        const cleaned = imported.map(item => {
+            const split = splitPersonName(item['姓名 (Name)'] || item['Name'] || item.name || '');
+            const title = _normaliseTitle(item['稱謂 (Title)'] || item['Title'] || item.title || '') || split.title;
+            if (split.name && title) _setPersonTitle(split.name, title);
+            return {
+            title: title,
+            name: split.name,
             from_post: item['原職 (From Post)'] || item['From Post'] || item.from_post || item.fromPost || '',
             from_dept: item['原部門 (From Dept)'] || item['From Dept'] || item.from_dept || item.fromDept || '',
             to_post: item['現職 (To Post)'] || item['To Post'] || item.to_post || item.toPost || '',
@@ -4556,7 +4691,8 @@ async function importFromExcel(e) {
                 item.pn_no ||
                 item.pnNo ||
                 ''
-        }));
+            };
+        });
 
         imported.forEach(item => {
             const personName = item['姓名 (Name)'] || item['Name'] || item.name || '';
@@ -4578,7 +4714,10 @@ async function importFromExcel(e) {
         if (colleagueSheetName) {
             const colleagueRows = XLSX.utils.sheet_to_json(workbook.Sheets[colleagueSheetName]);
             colleagueRows.forEach(row => {
-                const personName = row['姓名 (Name)'] || row['Name'] || '';
+                const personSplit = splitPersonName(row['姓名 (Name)'] || row['Name'] || '');
+                const personName = personSplit.name;
+                const personTitle = _normaliseTitle(row['稱謂 (Title)'] || row['Title'] || row.title || '') || personSplit.title;
+                if (personName && personTitle) _setPersonTitle(personName, personTitle);
                 const personRemark = row['人物備註'] || row['Person Remark'] || row['Person Note'] || '';
                 const photoData = combineExcelSafeText(row, '人物相片資料_');
                 if (personName && personRemark) _personMapSet(personNotes, personName, personRemark);
@@ -4640,7 +4779,8 @@ async function exportToExcel() {
         }));
 
         const recordRows = normalizedRecords.map(r => ({
-            '姓名 (Name)': r.name,
+            '稱謂 (Title)': _normaliseTitle(r.title) || _personTitle(r.name) || '',
+            '姓名 (Name)': _bareName(r.name),
             '原職 (From Post)': r.from_post,
             '原部門 (From Dept)': r.from_dept,
             '原崗位備註': roleNotes[getRoleKey(r.from_post, r.from_dept)] || '',
@@ -4662,6 +4802,7 @@ async function exportToExcel() {
             const imgData = _personPhotoSrc(name, 'full') || '';
             const imgChunks = splitExcelSafeText(imgData, 30000);
             const row = {
+                '稱謂 (Title)': _personTitle(name) || '',
                 '姓名 (Name)': name,
                 '人物備註': _personMapGet(personNotes, name) || '',
                 '人物相片檔名': imgData ? `${name}.jpg` : ''
@@ -4697,12 +4838,13 @@ async function exportToExcel() {
                 '職位 (Post)': post,
                 '部門 (Department)': dept,
                 '狀態 (Status)': status,
-                '現任 (Holder)': status === 'occupied' ? _bareName(computed.holder) : '',
+                '現任 (Holder)': status === 'occupied' ? _displayName(computed.holder) : '',
                 '崗位備註 (Remark)': (roleNotes||{})[key] || ''
             };
         });
 
         const recordsWs = XLSX.utils.json_to_sheet(recordRows.length ? recordRows : [{
+            '稱謂 (Title)': '',
             '姓名 (Name)': '',
             '原職 (From Post)': '',
             '原部門 (From Dept)': '',
@@ -4716,7 +4858,7 @@ async function exportToExcel() {
         }]);
 
       // Convert 「生效日期」 from text into genuine Excel date cells.
-var effectiveDateColumn = 7; // Column H, zero-based index 7
+var effectiveDateColumn = 8; // Column I (after 稱謂), zero-based index 8
 var effectiveDateHeader = '生效日期';
 
 for (var i = 0; i < recordRows.length; i++) {
@@ -4749,6 +4891,7 @@ for (var i = 0; i < recordRows.length; i++) {
 }
 
         const colleaguesWs = XLSX.utils.json_to_sheet(colleagueRows.length ? colleagueRows : [{
+            '稱謂 (Title)': '',
             '姓名 (Name)': '',
             '人物備註': '',
             '人物相片檔名': '',
@@ -4806,7 +4949,9 @@ function openEditModalByName(name, pn) {
     if (idx === -1) return;
     const r = records[idx];
     document.getElementById('editIndex').value = idx;
-    document.getElementById('editName').value = r.name;
+    var editTitleEl = document.getElementById('editTitle');
+    if (editTitleEl) editTitleEl.value = _normaliseTitle(r.title) || _personTitle(r.name) || '';
+    document.getElementById('editName').value = _bareName(r.name);
     document.getElementById('editFromPost').value = r.from_post;
     document.getElementById('editFromDept').value = r.from_dept;
     document.getElementById('editToPost').value = r.to_post;
@@ -4822,8 +4967,10 @@ function saveEdit() {
     var idx = parseInt(document.getElementById('editIndex').value, 10);
     if (isNaN(idx) || idx < 0 || idx >= records.length) return;
 
+    var editSplit = splitPersonName(document.getElementById('editName').value);
     var newRec = {
-        name: document.getElementById('editName').value,
+        title: _normaliseTitle(document.getElementById('editTitle')?.value || '') || editSplit.title,
+        name: editSplit.name,
         from_post: document.getElementById('editFromPost').value,
         from_dept: document.getElementById('editFromDept').value,
         to_post: document.getElementById('editToPost').value,
@@ -4839,6 +4986,8 @@ function saveEdit() {
     } catch (e) {
         newRec.dateISO = '';
     }
+    // Explicit title field: latest wins, clearing clears the colleague title.
+    _setPersonTitle(newRec.name, newRec.title, true);
 
     if (typeof ensureRecordMeta === 'function') {
         var oldSnap = JSON.parse(JSON.stringify(records[idx]));
