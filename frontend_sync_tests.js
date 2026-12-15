@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3f-20261215'"), 'cache-bust step3c perf');
-  assert.ok(index.includes('login-bootstrap.js?v=3f-20261215'));
+  assert.ok(bootstrap.includes("'3i-20261215'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3i-20261215'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1020,4 +1020,327 @@ test('local creation assigns stable _movementId; app partial-save contract', () 
   assert.ok(app.includes('var id = r._movementId || \'\';'), 'local snapshot never borrows canonical hash ID');
   assert.ok(app.includes('partialIdlessNote'), 'partial save path present');
   assert.ok(app.includes('_bareName(record.name'), 'canonical resolution by bare name');
+});
+
+test('busy retry: succeeds after LOCK_TIMEOUTs, same payload/batchId resent', async () => {
+  const busy = { success: false, code: 'LOCK_TIMEOUT', message: 'Workbook is busy; retry the request.' };
+  assert.strictEqual(sync.isWorkbookBusyResult(busy), true);
+  assert.strictEqual(sync.isWorkbookBusyResult({ success: true }), false);
+  assert.strictEqual(sync.isWorkbookBusyResult({ success: false, code: 'REVISION_CONFLICT' }), false);
+  assert.deepStrictEqual(sync.BUSY_RETRY_DELAYS_MS, [2000, 5000, 10000]);
+
+  const payload = { action: 'applyOps', batchId: 'batch-xyz', ops: [] };
+  const seenBodies = [];
+  const sleeps = [];
+  const retries = [];
+  let calls = 0;
+  const result = await sync.retryOnBusy(() => {
+    calls++;
+    seenBodies.push(JSON.stringify(payload));
+    return Promise.resolve(calls < 3 ? busy : { success: true, revision: 22 });
+  }, {
+    sleep: (ms) => { sleeps.push(ms); return Promise.resolve(); },
+    onRetry: (n, ms) => retries.push([n, ms])
+  });
+  assert.strictEqual(result.success, true);
+  assert.strictEqual(result.revision, 22);
+  assert.strictEqual(calls, 3, 'two busy responses then success');
+  assert.deepStrictEqual(sleeps, [2000, 5000], 'backoff 2s then 5s');
+  assert.deepStrictEqual(retries, [[1, 2000], [2, 5000]], 'UI notified before each wait');
+  assert.ok(seenBodies.every((b) => b === seenBodies[0]),
+    'identical payload (same batchId) resent: GAS dedupes, no double-apply');
+});
+
+test('busy retry: exhaustion returns busy after 3 retries; non-busy never retries', async () => {
+  const busy = { success: false, code: 'LOCK_TIMEOUT', message: 'Workbook is busy; retry the request.' };
+  let calls = 0;
+  const sleeps = [];
+  const result = await sync.retryOnBusy(() => {
+    calls++;
+    return Promise.resolve(busy);
+  }, { sleep: (ms) => { sleeps.push(ms); return Promise.resolve(); } });
+  assert.strictEqual(calls, 4, 'initial attempt + 3 retries');
+  assert.deepStrictEqual(sleeps, [2000, 5000, 10000]);
+  assert.strictEqual(sync.isWorkbookBusyResult(result), true, 'still busy: caller shows clear message');
+  assert.match(sync.busyExhaustedMessage('儲存'), /已自動重試 3 次/);
+  assert.match(sync.busyExhaustedMessage('儲存'), /改動仍保留在本機/);
+
+  let okCalls = 0;
+  const ok = await sync.retryOnBusy(() => {
+    okCalls++;
+    return Promise.resolve({ success: false, code: 'REVISION_CONFLICT' });
+  }, { sleep: () => Promise.resolve() });
+  assert.strictEqual(okCalls, 1, 'non-busy failure is not retried');
+  assert.strictEqual(ok.code, 'REVISION_CONFLICT');
+});
+
+test('app.js busy handling: save + sync auto-retry with waiting status (source)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes('function _postAppsScriptJson'), 'shared busy-retry POST helper');
+  assert.ok(app.includes("await _postAppsScriptJson(url, payloadObj, '儲存')"),
+    'delta save retries busy with same payloadObj/batchId');
+  assert.ok(app.includes('PostgldSync.retryOnBusy(attemptFetch'),
+    'sync GET retries busy');
+  assert.ok(app.includes('工作表忙碌，等候中'), 'waiting status shown during retry');
+  assert.ok(app.includes('busyExhaustedMessage'), 'clear message after retries exhausted');
+  const saveFetch = app.slice(app.indexOf('async function _tryDeltaSave'),
+    app.indexOf('// Normal save (Step 3)'));
+  assert.ok(!saveFetch.includes('fetch(url'), 'delta save has no un-retried direct fetch');
+});
+
+
+// ---- Departure movement type ------------------------------------------------
+
+test('departure: legacy fake-post rows recognised + canonicalised', () => {
+  const r = sync.normaliseRecord(rec({ to_post: 'Resignation', to_dept: 'Resignation' }));
+  assert.strictEqual(r.movementType, 'Departure');
+  assert.strictEqual(r.departureReason, 'Resignation');
+  assert.strictEqual(r.to_post, '');
+  assert.strictEqual(r.to_dept, '');
+  assert.strictEqual(sync.departureInfo({ to_post: 'retirement' }).departureReason, 'Retirement');
+  assert.strictEqual(sync.departureInfo({ to_post: 'Transfer out' }).departureReason, 'Transfer-out');
+  assert.strictEqual(sync.departureInfo({ to_post: 'SO(1)' }).movementType, 'Posting');
+  assert.strictEqual(sync.isDepartureRecord({ movementType: 'Departure', departureReason: 'Resignation' }), true);
+});
+
+test('departure: delta ops carry type/reason when supported, suppressed on old GAS', () => {
+  const base = { records: [rec({ _version: 3, movementType: 'Posting', departureSupported: true })] };
+  const local = { records: [rec({ _version: 3, movementType: 'Departure', departureReason: 'Retirement', to_post: '', to_dept: '' })] };
+  const built = sync.buildOps(base, local);
+  const op = built.ops.find((o) => o.entityType === 'movement');
+  assert.ok(op, JSON.stringify(built));
+  assert.strictEqual(op.patch.MovementType, 'Departure');
+  assert.strictEqual(op.patch.DepartureReason, 'Retirement');
+  assert.strictEqual(op.patch['To Post'], '');
+
+  const oldBase = { records: [rec({ _version: 3 })] }; // no departureSupported
+  const oldBuilt = sync.buildOps(oldBase, local);
+  const oldOp = oldBuilt.ops.find((o) => o.entityType === 'movement');
+  assert.ok(oldOp);
+  assert.strictEqual(oldOp.patch.MovementType, undefined, 'suppressed until GAS support proven');
+  assert.strictEqual(oldOp.patch['To Post'], '', 'destination clearing still saves');
+});
+
+test('departure: validation — many departures no C03, tenure ends, successor ok, D03 duplicate', () => {
+  const ctx = loadValidationEngine();
+  const dep = (id, name, from, date, reason) => ({
+    _movementId: id, name, from_post: from, from_dept: 'Dept A',
+    to_post: 'Resignation', to_dept: 'Resignation', date,
+    posting_notice: '1/2027', remark: reason || 'Resignation'
+  });
+  // 20 legacy departures same date: no post-holder conflicts at all.
+  const many = [];
+  for (let i = 0; i < 20; i++) many.push(dep('d' + i, 'Person ' + i, 'SO(' + i + ')', '01.04.2027'));
+  const rMany = ctx.validateAllRecords(many).results;
+  many.forEach((m, i) => {
+    const codes = (rMany[i].issues || []).map((x) => x.ruleId);
+    assert.ok(!codes.includes('C03') && !codes.includes('C01') && !codes.includes('C02'),
+      'departure ' + i + ' codes ' + codes);
+  });
+  // Tenure: holder departs 01.04, successor joins same post same day.
+  const holder = { _movementId: 'h1', name: 'CHAN A', from_post: '', from_dept: '',
+    to_post: 'SO(1)', to_dept: 'Dept A', date: '01.01.2026', posting_notice: '1/2026', remark: '' };
+  const depart = dep('h2', 'CHAN A', 'SO(1)', '01.04.2027', 'Retirement');
+  depart.to_post = ''; depart.to_dept = '';
+  depart.movementType = 'Departure'; depart.departureReason = 'Retirement';
+  const successor = { _movementId: 'h3', name: 'WONG B', from_post: 'ASO(9)', from_dept: 'Dept B',
+    to_post: 'SO(1)', to_dept: 'Dept A', date: '01.04.2027', posting_notice: '2/2027', remark: '' };
+  const rTenure = ctx.validateAllRecords([holder, depart, successor]).results;
+  [0, 1, 2].forEach((i) => {
+    const codes = (rTenure[i].issues || []).map((x) => x.ruleId);
+    assert.ok(!codes.includes('C07') && !codes.includes('C03'), 'tenure row ' + i + ' ' + codes);
+  });
+  // Duplicate departure without intervening posting -> D03; posting after
+  // departure reactivates and clears it.
+  const dep2 = Object.assign({}, depart, { _movementId: 'h4', date: '01.05.2027' });
+  const rDup = ctx.validateAllRecords([holder, depart, dep2]).results;
+  assert.ok((rDup[2].issues || []).some((x) => x.ruleId === 'D03'), 'D03 on second departure');
+  const rejoin = { _movementId: 'h5', name: 'CHAN A', from_post: '', from_dept: '',
+    to_post: 'SO(2)', to_dept: 'Dept A', date: '01.06.2027', posting_notice: '3/2027', remark: '' };
+  const dep3 = Object.assign({}, depart, { _movementId: 'h6', date: '01.07.2027', from_post: 'SO(2)' });
+  const rRe = ctx.validateAllRecords([holder, depart, rejoin, dep3]).results;
+  assert.ok(!(rRe[3].issues || []).some((x) => x.ruleId === 'D03'), 'posting after departure ok');
+  // Departure with no from-post: D01 warning, no R04/R05.
+  const noFrom = Object.assign({}, depart, { _movementId: 'h7', from_post: '', from_dept: '' });
+  const rNo = ctx.validateAllRecords([noFrom]).results;
+  const codesNo = (rNo[0].issues || []).map((x) => x.ruleId);
+  assert.ok(codesNo.includes('D01') && !codesNo.includes('R04') && !codesNo.includes('R05'), codesNo);
+});
+
+test('departure: occupancy excludes departed holder, post vacant, successor holds', () => {
+  const ctx = { console, Date, Math, JSON, String, Number, Array, Object, RegExp, Map, Set,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    personNicknames: {}, personNotes: {}, personImages: {}, roleNotes: {}, records: [] };
+  vm.createContext(ctx);
+  ['remark-parser.js', 'data-model.js', 'validation-engine.js', 'as-of-date-engine.js'].forEach((f) =>
+    vm.runInContext(fs.readFileSync(path.join(__dirname, f), 'utf8'), ctx));
+  const flat = [
+    { _movementId: 'a1', name: 'CHAN A', from_post: '', from_dept: '', to_post: 'SO(1)', to_dept: 'Dept A', date: '01.01.2026', posting_notice: '1/2026', remark: '' },
+    { _movementId: 'a2', name: 'CHAN A', from_post: 'SO(1)', from_dept: 'Dept A', to_post: 'Retirement', to_dept: 'Retirement', date: '01.04.2027', posting_notice: '2/2027', remark: 'Retirement' },
+    { _movementId: 'a3', name: 'WONG B', from_post: '', from_dept: '', to_post: 'SO(1)', to_dept: 'Dept A', date: '01.05.2027', posting_notice: '3/2027', remark: '' }
+  ];
+  ctx.seedCanonicalFromFlat(flat);
+  const snapAfter = ctx.getOccupancySnapshot('20270402');
+  const rowsAfter = ctx.occupancyToRows(snapAfter, 'to_post', 'asc');
+  const so1After = rowsAfter.find((r) => r.to_post === 'SO(1)');
+  assert.ok(!so1After || so1After.isVacant || !so1After.name, 'SO(1) vacant after departure: ' + JSON.stringify(so1After));
+  assert.ok(!rowsAfter.some((r) => r.to_post === 'Retirement'), 'no fake Retirement post');
+  const snapLater = ctx.getOccupancySnapshot('20270601');
+  const so1Later = ctx.occupancyToRows(snapLater, 'to_post', 'asc').find((r) => r.to_post === 'SO(1)');
+  assert.ok(so1Later && /WONG/.test(so1Later.name), 'successor holds SO(1)');
+  const person = Object.values(ctx.PersonStore).find((p) => /CHAN/.test(p.displayName || p.name || ''));
+  if (person && ctx.getPersonDepartureStatus) {
+    const st = ctx.getPersonDepartureStatus(person.personId || person.id);
+    assert.ok(st && st.departed && st.reason === 'Retirement', JSON.stringify(st));
+  }
+});
+
+test('departure: AI/Excel/UI wiring (source assertions)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const index = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  assert.ok(app.includes('NEVER put Resignation/Retirement in to_post'), 'AI prompt departure rule');
+  assert.ok(app.includes("'紀錄類型 (Movement Type)'"), 'Excel type column');
+  assert.ok(app.includes("'離職原因 (Departure Reason)'"), 'Excel reason column');
+  assert.ok(app.includes('_syncDepartureForm'), 'form toggle');
+  assert.ok(app.includes('_departureBadge'), 'badge');
+  assert.ok(index.includes('id="editMovementType"') && index.includes('id="manualMovementType"'));
+  assert.ok(index.includes('退休 Retirement') && index.includes('調出 Transfer-out'));
+});
+
+// Remark-only departures: the departed colleague has no line of their
+// own in the notice; name + status appear only in the successor's
+// Remarks. All names below are fictional.
+test('departure: remark-only resignation with stated date synthesised', () => {
+  const successor = {
+    title: 'Mr', name: 'TAM Ka-ho', from_post: 'ASO(2)', from_dept: 'GLD',
+    to_post: 'SO(1)', to_dept: 'GLD', date: '04.01.2027',
+    posting_notice: '9/2027', movementType: 'Posting', departureReason: '',
+    remark: 'Vice Ms WONG Ka-yan, Karen who resigned with effect from 31.3.2027'
+  };
+  const out = sync.synthesizeRemarkDepartures([successor], []);
+  assert.strictEqual(out.length, 2);
+  assert.deepStrictEqual(out[0], successor, 'successor row unchanged');
+  const dep = out[1];
+  assert.strictEqual(dep.title, 'Ms');
+  assert.strictEqual(dep.name, 'WONG Ka-yan, Karen');
+  assert.strictEqual(dep.movementType, 'Departure');
+  assert.strictEqual(dep.departureReason, 'Resignation');
+  assert.strictEqual(dep.from_post, 'SO(1)', 'from = successor To post');
+  assert.strictEqual(dep.from_dept, 'GLD');
+  assert.strictEqual(dep.to_post, '');
+  assert.strictEqual(dep.date, '31.03.2027', 'stated departure date used');
+  assert.strictEqual(dep.posting_notice, '9/2027');
+  assert.match(dep.remark, /Extracted from remarks of PN 9\/2027/);
+  assert.ok(!/assumed/.test(dep.remark), 'no date assumption when stated');
+});
+
+test('departure: remark-only retirement without date assumes successor date', () => {
+  const successor = {
+    title: 'Miss', name: 'HO Mei-ling', from_post: 'ASO(3)', from_dept: 'GLD',
+    to_post: 'SO(2)', to_dept: 'HKPF', date: '04.01.2027',
+    posting_notice: '10/2027', movementType: 'Posting', departureReason: '',
+    remark: 'To replace Mr CHAN Tai-man on his retirement'
+  };
+  const out = sync.synthesizeRemarkDepartures([successor], []);
+  assert.strictEqual(out.length, 2);
+  const dep = out[1];
+  assert.strictEqual(dep.title, 'Mr');
+  assert.strictEqual(dep.name, 'CHAN Tai-man');
+  assert.strictEqual(dep.departureReason, 'Retirement');
+  assert.strictEqual(dep.from_post, 'SO(2)');
+  assert.strictEqual(dep.from_dept, 'HKPF');
+  assert.strictEqual(dep.date, '04.01.2027', 'successor effective date assumed');
+  assert.match(dep.remark, /departure date not stated, assumed successor effective date/);
+  // Month-name stated date parses too.
+  const dated = sync.parseRemarkDepartureMentions(
+    'To replace Mrs LAM Suk-yee, who will retire on 1 April 2027');
+  assert.deepStrictEqual(dated, [{ title: 'Mrs', name: 'LAM Suk-yee',
+    reason: 'Retirement', date: '01.04.2027', dateStated: true }]);
+});
+
+test('departure: vice-only and cease-acting swap create no departure', () => {
+  const line = (name, from, to, remark) => ({
+    title: 'Ms', name, from_post: from, from_dept: 'GLD', to_post: to,
+    to_dept: 'HKPF', date: '04.01.2027', posting_notice: '9/2027',
+    movementType: 'Posting', departureReason: '', remark
+  });
+  // Acting swap: each line is "vice" the other, no departure status.
+  const swap = [
+    line('HO Mei-ling, Alice', 'PSO(P1)', 'CSO(T&SYS)',
+      'To cease acting as PSO vice Ms WONG Ka-yan, Karen'),
+    line('WONG Ka-yan, Karen', 'CSO(T&SYS)', 'PSO(P1)',
+      'To act as PSO vice Ms HO Mei-ling, Alice')
+  ];
+  assert.strictEqual(sync.synthesizeRemarkDepartures(swap, []).length, 2);
+  // Bare vice / leave / negated status: no departure either.
+  ['Vice Ms WONG Ka-yan, Karen',
+   'To act vice Ms WONG Ka-yan during her leave',
+   'Vice Ms WONG Ka-yan who is on retirement leave',
+   'Vice Ms WONG Ka-yan who has not resigned',
+   'Vice Ms WONG Ka-yan whose resignation was withdrawn'
+  ].forEach((remark) => {
+    assert.deepStrictEqual(sync.parseRemarkDepartureMentions(remark), [], remark);
+  });
+});
+
+test('departure: transfer-out remark variants', () => {
+  const cases = [
+    ['vice Dr NG Chi-keung (transferred out on 15.5.2027)', 'NG Chi-keung', '15.05.2027'],
+    ['Vice Mr CHAN Tai-man following his transfer out', 'CHAN Tai-man', ''],
+    ['Consequent upon the transfer-out of Miss YIP Wing-sze', 'YIP Wing-sze', '']
+  ];
+  cases.forEach(([remark, name, date]) => {
+    const mentions = sync.parseRemarkDepartureMentions(remark);
+    assert.strictEqual(mentions.length, 1, remark);
+    assert.strictEqual(mentions[0].name, name, remark);
+    assert.strictEqual(mentions[0].reason, 'Transfer-out', remark);
+    assert.strictEqual(mentions[0].date, date, remark);
+  });
+});
+
+test('departure: AI-emitted departure not doubled; re-extract deduped', () => {
+  const successor = {
+    title: 'Mr', name: 'TAM Ka-ho', from_post: 'ASO(2)', from_dept: 'GLD',
+    to_post: 'SO(1)', to_dept: 'GLD', date: '04.01.2027',
+    posting_notice: '9/2027', movementType: 'Posting', departureReason: '',
+    remark: 'Vice Ms WONG Ka-yan, Karen who resigned with effect from 31.3.2027'
+  };
+  const aiDeparture = {
+    title: 'Ms', name: 'WONG Ka-yan, Karen', from_post: 'SO(1)', from_dept: 'GLD',
+    to_post: '', to_dept: '', date: '31.03.2027', posting_notice: '9/2027',
+    movementType: 'Departure', departureReason: 'Resignation',
+    remark: 'Extracted from remarks of PN 9/2027.'
+  };
+  // AI already emitted it: batch stays at 2 rows.
+  assert.strictEqual(
+    sync.synthesizeRemarkDepartures([successor, aiDeparture], []).length, 2);
+  // Re-extracting the same notice against existing records: no new row.
+  assert.strictEqual(
+    sync.synthesizeRemarkDepartures([successor], [aiDeparture]).length, 1);
+  // Existing departure under a different PN but same post + close date
+  // (e.g. manually entered) also dedupes.
+  const manual = Object.assign({}, aiDeparture,
+    { posting_notice: '', date: '01.04.2027', remark: 'Resignation' });
+  assert.strictEqual(
+    sync.synthesizeRemarkDepartures([successor], [manual]).length, 1);
+  // Predecessor with their own posting line in the batch: no synthesis.
+  const ownLine = {
+    title: 'Ms', name: 'WONG Ka-yan, Karen', from_post: 'SO(1)', from_dept: 'GLD',
+    to_post: 'SO(9)', to_dept: 'HAD', date: '04.01.2027',
+    posting_notice: '9/2027', movementType: 'Posting', departureReason: '',
+    remark: 'Transfer'
+  };
+  assert.strictEqual(
+    sync.synthesizeRemarkDepartures([successor, ownLine], []).length, 2);
+});
+
+test('departure: AI prompt + import wiring for remark-only departures (source)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes('Remark-only departures'), 'prompt rule present');
+  assert.ok(app.includes('NO line of their own'), 'prompt explains notice format');
+  assert.ok(app.includes('assumed successor effective date'), 'prompt date assumption');
+  assert.ok(app.includes('synthesizeRemarkDepartures(normalizedRows, records)'),
+    'deterministic synthesis wired into import, deduped vs existing records');
+  assert.ok(app.includes('_findAiImportIndex(normalized)'),
+    'departure-aware upsert match');
 });
