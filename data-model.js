@@ -64,6 +64,39 @@ function composeDisplayName(title, name) {
   return t && bare ? t + ' ' + bare : bare;
 }
 
+// Departure movements: Retirement/Resignation/Transfer-out is a type,
+// not a destination. Legacy rows put the reason in to_post/to_dept.
+// Keep in sync with sync-utils.js departureInfo.
+function departureReasonFromValue(v) {
+  var k = String(v == null ? '' : v).toLowerCase().replace(/[^a-z\u4e00-\u9fff]+/g, '');
+  if (k === 'retirement' || k === 'retire' || k === 'retired' || k === '退休') return 'Retirement';
+  if (k === 'resignation' || k === 'resign' || k === 'resigned' || k === '辭職' || k === '辞职') return 'Resignation';
+  if (k === 'transferout' || k === 'transferredout' || k === '調出' || k === '调出') return 'Transfer-out';
+  return '';
+}
+function departureInfo(rec) {
+  rec = rec || {};
+  var reason = departureReasonFromValue(rec.departureReason || rec.DepartureReason || '');
+  var type = String(rec.movementType || rec.MovementType || '').trim().toLowerCase();
+  if (!reason) {
+    reason = departureReasonFromValue(rec.to_post) ||
+             departureReasonFromValue(rec.to_dept) || '';
+    if (reason) type = 'departure';
+  }
+  return type === 'departure'
+    ? { movementType: 'Departure', departureReason: reason }
+    : { movementType: 'Posting', departureReason: '' };
+}
+function isDepartureRecord(rec) { return departureInfo(rec).movementType === 'Departure'; }
+var DEPARTURE_REASON_LABELS = {
+  'Retirement': '退休 Retirement',
+  'Resignation': '辭職 Resignation',
+  'Transfer-out': '調出 Transfer-out'
+};
+function departureReasonLabel(reason) {
+  return DEPARTURE_REASON_LABELS[departureReasonFromValue(reason)] || reason || '';
+}
+
 function personIdentityKey(name) {
   return stripTitlePrefix(name).toLowerCase()
     .replace(/[^a-z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
@@ -454,6 +487,23 @@ function isMovementActiveForOccupancy(movement) {
   return true;
 }
 
+// Current departure status: departed iff the person's latest active
+// movement (by effective date) is a departure. A later posting
+// reactivates them. Returns null when active / unknown.
+function getPersonDepartureStatus(personId) {
+  var latest = null;
+  (MovementStore || []).forEach(function(m) {
+    if (m.personId !== personId) return;
+    if (!isMovementActiveForOccupancy(m)) return;
+    if (!latest || String(m.effectiveDateKey || '') >= String(latest.effectiveDateKey || '')) {
+      latest = m;
+    }
+  });
+  if (!latest || latest.movementType !== 'Departure') return null;
+  return { departed: true, reason: latest.departureReason || '',
+           date: latest.effectiveDate || '', movementId: latest.movementId || '' };
+}
+
 function dumpSupersessionLinks() {
   console.log('=== Supersession Links ===');
   console.log('Raw links:', _supersessionLinks);
@@ -652,6 +702,12 @@ function createUniqueMovementId(seed) {
 }
 
 function createMovement(flatRec, sourceType) {
+  // Departure (incl. legacy fake-post rows): no destination post/dept is
+  // created, so 'Resignation' never becomes a PostStore entry or holder.
+  var dep = departureInfo(flatRec);
+  flatRec.movementType = dep.movementType;
+  flatRec.departureReason = dep.departureReason;
+  if (dep.movementType === 'Departure') { flatRec.to_post = ''; flatRec.to_dept = ''; }
   flatRec.dateISO = normaliseEffectiveDate(flatRec.dateISO || flatRec.date);
   flatRec.date = formatEffectiveDate(flatRec.dateISO);
   sourceType = sourceType || 'manual';
@@ -732,6 +788,8 @@ function createMovement(flatRec, sourceType) {
     temporaryPostFlag:    remarkMeta.temporaryPostFlag    || false,
     redeployedFlag:       remarkMeta.redeployedFlag       || false,
     retitledFlag:         remarkMeta.retitledFlag         || false,
+    movementType:         dep.movementType,
+    departureReason:      dep.departureReason,
     supersededFlag:       flatRec.supersededFlag !== undefined ? !!flatRec.supersededFlag : (remarkMeta.supersededFlag || false),
     cancelledFlag:        flatRec.cancelledFlag !== undefined ? !!flatRec.cancelledFlag : (remarkMeta.cancelledFlag || false),
     parserConfidence:     remarkMeta.parserConfidence     || 'low',
@@ -757,6 +815,13 @@ function createMovement(flatRec, sourceType) {
 }
 
 function updateMovementFromFlat(existing, flatRec, sourceType) {
+  var depU = departureInfo(flatRec);
+  existing.movementType = depU.movementType;
+  existing.departureReason = depU.departureReason;
+  if (depU.movementType === 'Departure') {
+    existing.toPostId = ''; existing.toDeptId = '';
+    flatRec.to_post = ''; flatRec.to_dept = '';
+  }
   flatRec.dateISO = normaliseEffectiveDate(flatRec.dateISO || flatRec.date);
   flatRec.date = formatEffectiveDate(flatRec.dateISO);
   existing.remark = flatRec.remark || existing.remark;
