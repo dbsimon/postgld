@@ -36,6 +36,34 @@ function stripTitlePrefix(name) {
 
 function barePersonName(name) { return stripTitlePrefix(name); }
 
+// Canonical colleague title (稱謂), stored/displayed separately from the
+// bare name; never part of identity. Keep in sync with sync-utils.js.
+var TITLE_CANON = { miss:'Miss', ms:'Ms', mrs:'Mrs', mr:'Mr', dr:'Dr', madam:'Madam' };
+function normaliseTitle(title) {
+  var t = String(title == null ? '' : title).trim().replace(/\s+/g, ' ')
+    .replace(/^\(|\)$/g, '').trim();
+  if (!t) return '';
+  return TITLE_CANON[t.toLowerCase().replace(/\.$/, '')] || t;
+}
+function extractTitle(name) {
+  var n = String(name == null ? '' : name).trim().replace(/\s+/g, ' ');
+  if (!n) return '';
+  var m = n.match(/^\(\s*(miss|ms|mrs|mr|dr|madam)\.?\s*\)\s+\S/i) ||
+          n.match(/^(miss|ms|mrs|mr|dr|madam)\.?\s+\S/i) ||
+          n.match(/\S[,\s]+\(?\s*(miss|ms|mrs|mr|dr|madam)\.?\s*\)?\s*$/i);
+  if (!m) return '';
+  if (!stripTitlePrefix(n) || stripTitlePrefix(n) === n) return '';
+  return normaliseTitle(m[1]);
+}
+function splitTitleName(name) {
+  return { title: extractTitle(name), name: stripTitlePrefix(name) };
+}
+function composeDisplayName(title, name) {
+  var bare = stripTitlePrefix(name);
+  var t = normaliseTitle(title) || extractTitle(name);
+  return t && bare ? t + ' ' + bare : bare;
+}
+
 function personIdentityKey(name) {
   return stripTitlePrefix(name).toLowerCase()
     .replace(/[^a-z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
@@ -448,7 +476,15 @@ function createPerson(name, meta) {
   // ID is resolved in the sync layer (existing server ID wins there);
   // this ID is the identity for genuinely new colleagues.
   var id = hashId(personIdentityKey(name));
+  var incomingTitle = normaliseTitle(meta.title) || extractTitle(name);
   if (PersonStore[id]) {
+    // Latest non-empty title wins (Miss -> Ms over the years), judged by
+    // movement date when known; explicit edits pass titleForce.
+    if (incomingTitle && (meta.titleForce || !PersonStore[id].title ||
+        String(meta.titleDate || '') >= String(PersonStore[id].titleDate || ''))) {
+      PersonStore[id].title = incomingTitle;
+      if (meta.titleDate) PersonStore[id].titleDate = meta.titleDate;
+    }
     if (meta.nickname && !PersonStore[id].nickname) PersonStore[id].nickname = meta.nickname;
     if (meta.notes && !PersonStore[id].notes)       PersonStore[id].notes    = meta.notes;
     if (meta.image && !PersonStore[id].image)       PersonStore[id].image    = meta.image;
@@ -460,6 +496,8 @@ function createPerson(name, meta) {
   PersonStore[id] = {
     personId:  id,
     name:      norm,
+    title:     incomingTitle,
+    titleDate: meta.titleDate || '',
     nameRaw:   name,
     aliases:   name ? [name] : [],
     nickname:  meta.nickname  || '',
@@ -618,7 +656,7 @@ function createMovement(flatRec, sourceType) {
   flatRec.date = formatEffectiveDate(flatRec.dateISO);
   sourceType = sourceType || 'manual';
 
-  var person     = createPerson(flatRec.name,  { nickname: personMapValue(personNicknames, flatRec.name), notes: personMapValue(personNotes, flatRec.name), image: personMapValue(personImages, flatRec.name) });
+  var person     = createPerson(flatRec.name,  { title: flatRec.title || '', titleDate: flatRec.dateISO || '', nickname: personMapValue(personNicknames, flatRec.name), notes: personMapValue(personNotes, flatRec.name), image: personMapValue(personImages, flatRec.name) });
   var fromPost   = flatRec.from_post ? createPost(flatRec.from_post) : null;
   var fromDept   = flatRec.from_dept ? createDept(flatRec.from_dept) : null;
   var toPost     = flatRec.to_post   ? createPost(flatRec.to_post)   : null;
