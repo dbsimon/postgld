@@ -64,6 +64,7 @@ var ALLOWED_WRITE_SHEETS = ['Movements', 'Notices', 'Colleagues', 'Posts',
 
 var SETUP_DONE_KEY = 'SETUP_DONE_SCHEMA_2';
 var SCHEMA_V3_MIGRATED_KEY = 'SCHEMA_V3_MIGRATED';
+var TITLE_COLUMN_MIGRATED_KEY = 'TITLE_COLUMN_MIGRATED';
 var WORKBOOK_REVISION_PROP = 'WORKBOOK_REVISION';
 var SERVER_SCHEMA_VERSION = 3;
 var READABLES_DIRTY_KEY = 'READABLES_DIRTY';
@@ -180,7 +181,10 @@ var V3_COLUMNS = {
   Notices:    ['Version','UpdatedBy','DeletedAt','LastOpId'],
   Posts:      ['Version','UpdatedBy','DeletedAt','LastOpId'],
   Colleagues: ['Version','UpdatedBy','DeletedAt','LastOpId',
-               'ImageFileId','ImageThumbFileId','ImageHash','ImageVersion']
+               'ImageFileId','ImageThumbFileId','ImageHash','ImageVersion',
+               // Colleague title (稱謂), additive tail column: displayed
+               // before the bare Name, never part of identity.
+               'Title']
 };
 
 SCHEMAS.Links = {
@@ -553,6 +557,11 @@ function mergeV3Tail_(name, sheet, rows) {
       //    ImageHash and bump ImageVersion. The orphaned Drive files are
       //    left in the folder unreferenced (no Drive call on this path).
       //  - no ImageFileId: chunks are the photo; empty chunks = deleted.
+      // Title (tail[8]): payload carries none; preserve existing, else
+      // derive from a title-variant Name and store the bare Name.
+      var payloadTitle = extractTitle_(out[1]);
+      tail[8] = payloadTitle || normaliseTitle_(tail[8]) || '';
+      if (out[1]) out[1] = stripTitlePrefix_(out[1]);
       var chunks = out.slice(7, 15).join('');
       var prevChunks = prev ? prev.slice(7, 15).join('') : '';
       var prevFileId = prev ? String(prev[v2Width + 4] || '') : '';
@@ -675,7 +684,11 @@ function applyAlternatingColors(sheet, rowCount, colCount, altColor) {
 function buildColleagueMap(col) {
   var map = {};
   for (var i = 0; i < (col || []).length; i++) {
-    if (col[i].name) map[col[i].name] = col[i];
+    if (!col[i].name) continue;
+    map[col[i].name] = col[i];
+    // Identity lookup: holder names are bare, rows may be title variants.
+    var bare = stripTitlePrefix_(col[i].name);
+    if (!map[bare] || (col[i].title && !map[bare].title)) map[bare] = col[i];
   }
   return map;
 }
@@ -690,7 +703,7 @@ function refreshAllReadableSheets() {
   var colMap = buildColleagueMap(col);
 
   refreshCurrentView(mov, posts, col, occupancy, colMap, today);
-  refreshFutureMovements(mov, today);
+  refreshFutureMovements(mov, today, colMap);
   refreshNoticeReview(notices);
   refreshDepartmentSummary(mov, posts, occupancy, today);
   refreshExceptions(mov);
@@ -746,17 +759,18 @@ function refreshCurrentView(mov, posts, col, occupancy, colMap, today) {
     var personRec = occ.holder ? colMap[occ.holder] : null;
     var nick = personRec ? (personRec.nickname || '') : '';
     var pNote = personRec ? (personRec.notes || '') : '';
+    var futureRec = occ.futureIncoming ? colMap[stripTitlePrefix_(occ.futureIncoming)] : null;
     rows.push([
       p.post || '',
       p.dept || '',
-      occ.holder || '',
+      composeDisplayName_(personRec ? personRec.title : '', occ.holder || ''),
       nick,
       p.status === 'deleted' ? 'Obsolete' : (occ.status || 'Vacant'),
       occ.since || '',
       occ.pn || '',
       occ.holderType || '',
       occ.onAttachment || '',
-      occ.futureIncoming || '',
+      composeDisplayName_(futureRec ? futureRec.title : '', occ.futureIncoming || ''),
       (p.roleNote || '') + (pNote ? '  |  ' + pNote : '')
     ]);
   }
@@ -767,7 +781,7 @@ function refreshCurrentView(mov, posts, col, occupancy, colMap, today) {
     rows, [180,160,190,130,100,105,95,110,100,160,280], currentViewConditionalRules());
 }
 
-function refreshFutureMovements(mov, today) {
+function refreshFutureMovements(mov, today, colMap) {
   mov = mov || readSheetData('Movements');
   today = today || todayKey();
   var rows = [];
@@ -776,7 +790,7 @@ function refreshFutureMovements(mov, today) {
     var dk = m.dateKey || '';
     if (!dk || dk <= today) continue;
     rows.push([
-      m.name || '',
+      composeDisplayName_((colMap && colMap[stripTitlePrefix_(m.name || '')] || {}).title || '', m.name || ''),
       m.toPost || '',
       m.toDept || '',
       m.effDate || '',
@@ -956,6 +970,16 @@ function readSheetData(name) {
   var readCols = (name === 'Colleagues') ? Math.min(lastCol, 5) : lastCol;
   var data = sheet.getRange(1, 1, lastRow, readCols).getValues();
   var headers = data[0];
+  // Colleagues Title lives in the tail (past the photo chunks): read just
+  // that column so readable generation can compose title + bare name.
+  var titleColValues = null;
+  if (name === 'Colleagues' && lastCol > readCols) {
+    var fullHeaders = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    var titleIdx = fullHeaders.indexOf('Title');
+    if (titleIdx >= 0) {
+      titleColValues = sheet.getRange(1, titleIdx + 1, lastRow, 1).getValues();
+    }
+  }
 
   // column index lookup
   var idx = {};
@@ -997,6 +1021,7 @@ function readSheetData(name) {
       // colleagues
       nickname:    row[idx['Nickname']],
       notes:       row[idx['Notes']],
+      title:       titleColValues ? titleColValues[r][0] : '',
       // posts
       post:        row[idx['Post Title']],
       dept:        row[idx['Department']],
@@ -1166,6 +1191,28 @@ function samePersonName_(a, b) {
   var ka = personIdentityKey_(a), kb = personIdentityKey_(b);
   return !!ka && ka === kb;
 }
+var TITLE_CANON_ = { miss:'Miss', ms:'Ms', mrs:'Mrs', mr:'Mr', dr:'Dr', madam:'Madam' };
+function normaliseTitle_(title) {
+  var t = String(title == null ? '' : title).replace(/\s+/g, ' ').trim()
+    .replace(/^\(|\)$/g, '').trim();
+  if (!t) return '';
+  return TITLE_CANON_[t.toLowerCase().replace(/\.$/, '')] || t;
+}
+function extractTitle_(name) {
+  var n = String(name == null ? '' : name).replace(/\s+/g, ' ').trim();
+  if (!n) return '';
+  var m = n.match(/^\(\s*(miss|ms|mrs|mr|dr|madam)\.?\s*\)\s+\S/i) ||
+          n.match(/^(miss|ms|mrs|mr|dr|madam)\.?\s+\S/i) ||
+          n.match(/\S[,\s]+\(?\s*(miss|ms|mrs|mr|dr|madam)\.?\s*\)?\s*$/i);
+  if (!m) return '';
+  if (!stripTitlePrefix_(n) || stripTitlePrefix_(n) === n) return '';
+  return normaliseTitle_(m[1]);
+}
+function composeDisplayName_(title, name) {
+  var bare = stripTitlePrefix_(name);
+  var t = normaliseTitle_(title) || extractTitle_(name);
+  return t && bare ? t + ' ' + bare : bare;
+}
 
 // ---- row normalisation ----------------------------------------------------
 
@@ -1244,6 +1291,7 @@ function writeColleaguesFromPayload(rows) {
     var identity = personIdentityKey_(name);
     if (!name || !identity) continue;
     var nick  = rowVal(row, map['暱稱 (Nickname)'])   || rowVal(row, map['Nickname'])   || '';
+    var titleIn = normaliseTitle_(rowVal(row, map['稱謂 (Title)']) || rowVal(row, map['Title']) || '') || extractTitle_(rawName);
     var notes = rowVal(row, map['人物備註'])          || rowVal(row, map['Person Remark']) || '';
     var chunks = [];
     for (var ck = 0; ck < hdr.length; ck++) {
@@ -1253,6 +1301,7 @@ function writeColleaguesFromPayload(rows) {
       // Title variant of a seen colleague: fill blanks, never duplicate.
       var existing = seen[identity];
       if (!existing[2] && nick) existing[2] = nick;
+      if (!extractTitle_(existing[1]) && titleIn) existing[1] = composeDisplayName_(titleIn, name);
       if (!existing[4] && notes) existing[4] = notes;
       if (!existing.slice(7, 15).join('') && chunks.join('')) {
         for (var ci = 0; ci < 8; ci++) existing[7 + ci] = chunks[ci] || '';
@@ -1261,7 +1310,9 @@ function writeColleaguesFromPayload(rows) {
     }
     var outRow = [
       hashIdLocal(identity),
-      name, nick, 'Unknown', notes, '', '',
+      // mergeV3Tail_ extracts Title from a variant Name + stores bare.
+      titleIn ? composeDisplayName_(titleIn, name) : name,
+      nick, 'Unknown', notes, '', '',
       chunks[0]||'', chunks[1]||'', chunks[2]||'', chunks[3]||'',
       chunks[4]||'', chunks[5]||'', chunks[6]||'', chunks[7]||'',
       new Date().toISOString(), new Date().toISOString()
@@ -1403,19 +1454,21 @@ function projectRecordsFromMovements(movSheet) {
  */
 function projectColleaguesFromColleagues(colSheet) {
   if (!colSheet || colSheet.getLastRow() <= 1) {
-    return [['姓名 (Name)','暱稱 (Nickname)','人物備註','人物相片檔名','人物相片資料_1',
+    return [['稱謂 (Title)','姓名 (Name)','暱稱 (Nickname)','人物備註','人物相片檔名','人物相片資料_1',
              '人物相片資料_2','人物相片資料_3','人物相片資料_4','人物相片資料_5',
              '人物相片資料_6','人物相片資料_7','人物相片資料_8']];
   }
   var raw = colSheet.getDataRange().getValues();
-  var result = [['姓名 (Name)','暱稱 (Nickname)','人物備註','人物相片檔名','人物相片資料_1',
+  var result = [['稱謂 (Title)','姓名 (Name)','暱稱 (Nickname)','人物備註','人物相片檔名','人物相片資料_1',
                  '人物相片資料_2','人物相片資料_3','人物相片資料_4','人物相片資料_5',
                  '人物相片資料_6','人物相片資料_7','人物相片資料_8']];
+  var titleIdx = raw[0].indexOf('Title');
 
   for (var r = 1; r < raw.length; r++) {
     var row = raw[r];
     result.push([
-      cellStr(row[1]),   // B = Name
+      titleIdx >= 0 ? cellStr(row[titleIdx]) : extractTitle_(cellStr(row[1])),
+      stripTitlePrefix_(cellStr(row[1])),   // B = Name (bare)
       cellStr(row[2]),   // C = Nickname
       cellStr(row[4]),   // E = Notes
       cellStr(row[6]),   // G = Image Filename
@@ -1805,7 +1858,8 @@ function recordProcessedOperation_(operationId, revision, acceptedEventIds, acti
 // ---- schema v3 migration + GET modes (Step 2a) ----------------------------
 
 function ensureSchemaV3_() {
-  if (getProp_(SCHEMA_V3_MIGRATED_KEY) === '1') return false;
+  if (getProp_(SCHEMA_V3_MIGRATED_KEY) === '1' &&
+      getProp_(TITLE_COLUMN_MIGRATED_KEY) === '1') return false;
   migrateToSchemaV3_();
   return true;
 }
@@ -1825,6 +1879,26 @@ function migrateToSchemaV3_() {
   ensureSheet('Links', SCHEMAS.Links);
   ensureSheet('SyncOps', SCHEMAS.SyncOps);
   ensureSheet('ProcessedBatches', SCHEMAS.ProcessedBatches);
+
+  // Latest movement title per colleague identity, for Title backfill
+  // when the Colleagues Name itself is already bare (Miss -> Ms: the
+  // most recent notice's title wins).
+  var latestTitleByIdentity = {};
+  var movSheetForTitle = ss.getSheetByName('Movements');
+  if (movSheetForTitle && movSheetForTitle.getLastRow() > 1) {
+    var movWidth = Math.min(movSheetForTitle.getLastColumn(), 8);
+    var movData = movSheetForTitle.getRange(2, 1, movSheetForTitle.getLastRow() - 1, movWidth).getValues();
+    for (var mi = 0; mi < movData.length; mi++) {
+      var mTitle = extractTitle_(movData[mi][1]);
+      if (!mTitle) continue;
+      var mIdk = personIdentityKey_(movData[mi][1]);
+      var mDate = parseDateKeyLocal(movData[mi][6] || '');
+      if (!latestTitleByIdentity[mIdk] ||
+          mDate >= latestTitleByIdentity[mIdk].date) {
+        latestTitleByIdentity[mIdk] = { title: mTitle, date: mDate };
+      }
+    }
+  }
 
   for (var i = 0; i < ENTITY_SHEETS.length; i++) {
     var name = ENTITY_SHEETS[i];
@@ -1859,6 +1933,15 @@ function migrateToSchemaV3_() {
             var chunks = data[r].slice(7, 15).join('');
             if (chunks && !tail[6]) { tail[6] = hashContent_(chunks); changed = true; }
             if (tail[7] === '' || tail[7] === null) { tail[7] = chunks ? 1 : 0; changed = true; }
+            // Title backfill (tail[8]): existing value wins, then the
+            // Name prefix, then the latest movement's title.
+            var existingTitle = normaliseTitle_(tail[8]);
+            if (existingTitle && tail[8] !== existingTitle) { tail[8] = existingTitle; changed = true; }
+            if (!existingTitle) {
+              var derivedTitle = extractTitle_(data[r][1]) ||
+                (latestTitleByIdentity[personIdentityKey_(data[r][1])] || {}).title || '';
+              if (derivedTitle) { tail[8] = derivedTitle; changed = true; }
+            }
           }
         }
         tails.push(tail);
@@ -1876,6 +1959,7 @@ function migrateToSchemaV3_() {
     setConfigValue('SCHEMA_VERSION', '3', 'Workbook schema version');
   }
   setProp_(SCHEMA_V3_MIGRATED_KEY, '1');
+  setProp_(TITLE_COLUMN_MIGRATED_KEY, '1');
 }
 
 /**
@@ -2100,6 +2184,7 @@ function opFieldAllowlist_(entityType) {
   var allow = {};
   for (var i = 1; i < headers.length; i++) allow[headers[i]] = true;  // not the ID column
   if (entityType === 'person') {
+    allow.Title = true;           // colleague title tail column (稱謂)
     allow.imageData = true;       // photo body, this person only (Step 2c: routed to Drive)
     allow.imageThumbData = true;  // optional thumbnail body for the same photo
   }
@@ -2326,6 +2411,20 @@ function applyOpsUnderLock_(payload) {
     var serverVersion = row ? (parseInt(row[idx.Version], 10) || 0) : 0;
     var serverDeleted = row ? !!row[idx.DeletedAt] : false;
     var baseVersion = Number(op.baseVersion) || 0;
+
+    // Person title/name split: a patch Name carrying a title variant
+    // ('Ms CHAN…') stores bare Name + Title (latest title wins); an
+    // explicit Title patch is canonicalised. Identity unchanged.
+    if (op.entityType === 'person' && op.kind === 'upsert' && op.patch) {
+      if (op.patch.Title !== undefined) {
+        op.patch.Title = normaliseTitle_(op.patch.Title);
+      }
+      if (op.patch.Name) {
+        var nameTitle = extractTitle_(op.patch.Name);
+        if (nameTitle && op.patch.Title === undefined) op.patch.Title = nameTitle;
+        op.patch.Name = stripTitlePrefix_(op.patch.Name);
+      }
+    }
 
     function conflict(reason) {
       var serverEntity = null;
@@ -3232,7 +3331,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.4-name-identity',
+        version: '3.5-title-field',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
@@ -3699,7 +3798,7 @@ function setup() {
       ' — authorise Drive access and re-run setup(), or it will be ' +
       'created on the first photo upload. Setup otherwise complete.';
   }
-  Logger.log('Posting Manager v3.2 (Step 2c) setup complete: schema v3 migration + formatting + 5-min readable refresh trigger. ' + photosNote);
+  Logger.log('Posting Manager v3.5 (title field) setup complete: schema v3 migration + formatting + 5-min readable refresh trigger. ' + photosNote);
   return { success: true, photosFolderId: photosFolderId, note: photosNote };
 }
 
