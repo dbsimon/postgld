@@ -79,7 +79,8 @@ var _photosFolderCache = null;  // per-execution cache of the Drive folder
 // overwrite/syncWorkbook stay recognised so retired v2 clients get a clear
 // V2_SAVE_RETIRED error instead of "unknown action" (Step 3).
 var ALLOWED_ACTIONS = ['overwrite', 'syncWorkbook', 'restoreSnapshot', 'applyOps',
-                       'imageUpload', 'imageDelete', 'migratePhotos'];
+                       'imageUpload', 'imageDelete', 'migratePhotos',
+                       'compareRecords', 'applyRecordsDates'];
 
 // Step 3 kill-switch: Script Property ALLOW_V2_SAVE='true' temporarily
 // re-enables the retired v2 whole-workbook save (emergency rollback only,
@@ -431,8 +432,35 @@ function readPersistedJsonConfig(key) {
   } catch (e) { return {}; }
 }
 
+function readValidationDismissals_() {
+  var out = {};
+  try {
+    var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Links');
+    if (sheet && sheet.getLastRow() > 1) {
+      var data = sheet.getRange(2, 1, sheet.getLastRow() - 1,
+        SCHEMAS.Links.headers.length).getValues();
+      data.forEach(function(row) {
+        if (row[6]) return;  // tombstone = un-ignored
+        if (String(row[1]) !== 'validation-dismissal') return;
+        var movementId = String(row[2] || '');
+        var toId = String(row[3] || '');
+        var sep = toId.indexOf(':');
+        if (!movementId || sep < 1) return;
+        var ruleId = toId.substring(0, sep);
+        var fingerprint = toId.substring(sep + 1);
+        out[movementId + '|' + ruleId + '|' + fingerprint] = {
+          movementId: movementId, ruleId: ruleId, fingerprint: fingerprint,
+          version: parseInt(row[4], 10) || 0
+        };
+      });
+    }
+  } catch (e) { /* Links absent pre-migration: no dismissals */ }
+  return out;
+}
+
 function addWorkbookMetadata(result) {
   result.revision = getWorkbookRevision();
+  result.validationDismissals = readValidationDismissals_();
   result.supersessionLinks = readPersistedJsonConfig('SUPERSESSION_LINKS');
   result.movementSupersessionLinks = readPersistedJsonConfig('MOVEMENT_SUPERSESSION_LINKS');
   result.snapshotHash = workbookContentHash_();
@@ -2184,6 +2212,12 @@ function syncLinksFromConfigMaps_() {
   // Edges no longer in the maps: keep as tombstones (history for Step 2b).
   Object.keys(existing).sort().forEach(function(key) {
     var prev = existing[key];
+    // Validation dismissals live in Links too and are not supersession
+    // edges: a restore must never tombstone them.
+    if (String(prev[1]) === 'validation-dismissal' && !prev[6]) {
+      out.push(prev.slice(0, SCHEMAS.Links.headers.length));
+      return;
+    }
     out.push([prev[0], prev[1], prev[2], prev[3], prev[4], prev[5],
               prev[6] || nowIso, prev[7], prev[8], prev[9]]);
   });
@@ -2327,6 +2361,7 @@ function buildSnapshotResponse_(ss) {
     : [SCHEMAS.Links.headers];
   result.supersessionLinks = readPersistedJsonConfig('SUPERSESSION_LINKS');
   result.movementSupersessionLinks = readPersistedJsonConfig('MOVEMENT_SUPERSESSION_LINKS');
+  result.validationDismissals = readValidationDismissals_();
   result.snapshotHash = workbookContentHash_();
   return result;
 }
@@ -2760,10 +2795,16 @@ function applyOpsUnderLock_(payload) {
       }
     }
     if (!row && baseVersion !== 0) { conflict('unknown-entity'); return; }
-    if (row && baseVersion === 0 && op.kind === 'upsert' && !serverDeleted) {
-      conflict('already-exists'); return;
+    // Link edges are presence/absence facts (supersession, validation
+    // dismissal): upsert/delete is idempotent and version-agnostic, so
+    // re-ignoring after an un-ignore (tombstone row, stale baseVersion)
+    // applies instead of conflicting forever.
+    if (op.entityType !== 'link') {
+      if (row && baseVersion === 0 && op.kind === 'upsert' && !serverDeleted) {
+        conflict('already-exists'); return;
+      }
+      if (row && baseVersion !== serverVersion) { conflict('version-mismatch'); return; }
     }
-    if (row && baseVersion !== serverVersion) { conflict('version-mismatch'); return; }
     if (serverDeleted && op.kind === 'upsert' && baseVersion === serverVersion && baseVersion !== 0) {
       // Edit based on the tombstone version itself: resurrect explicitly.
     } else if (serverDeleted && op.kind === 'delete') {
@@ -3584,6 +3625,382 @@ function validatePhotoActionStructure_(payload) {
   return '';
 }
 
+// ---- Records date reconciliation (3.10-records-reconcile) -----------------
+// The physical legacy Records tab is frozen (nothing writes it since the
+// Movements master took over), so it still holds pre-ratchet effective
+// dates while Movements dates drifted earlier via the old UTC-instant
+// bug. compareRecords is a read-only dry run; applyRecordsDates copies
+// Records dates into Movements for unambiguous matches only. Titles and
+// every other field are never touched in this pass (title diffs are
+// counted and reported only).
+var RECORDS_HEADERS_ = ['姓名 (Name)','原職 (From Post)','原部門 (From Dept)','原崗位備註',
+                        '現職 (To Post)','現部門 (To Dept)','現崗位備註','生效日期',
+                        '備註 (Remark)','PN No.'];
+var RECORDS_APPLY_CONFIRM_ = 'APPLY_RECORDS_DATES';
+var RECONCILE_DETAIL_CAP_ = 50;
+var RECONCILE_SAMPLE_CAP_ = 20;
+
+function reconcileNorm_(v) {
+  return String(v == null ? '' : v).toLowerCase()
+    .replace(/[^a-z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+}
+function reconcilePn_(v) {
+  if (v instanceof Date && !isNaN(v)) return (v.getMonth() + 1) + '/' + v.getFullYear();
+  var s = String(v == null ? '' : v).replace(/\s+/g, '').trim();
+  var iso = s.match(/^(\d{4})-(\d{1,2})-\d{1,2}/);
+  if (iso) return Number(iso[2]) + '/' + iso[1];
+  var m = s.match(/^0*(\d+)\/(\d{4})$/);
+  if (m) return Number(m[1]) + '/' + m[2];
+  return s.toLowerCase();
+}
+function reconcileDateIso_(v) {
+  try { return normaliseEffectiveDate(v); } catch (e) { return ''; }
+}
+function reconcileDateText_(iso) {
+  var p = String(iso || '').split('-');
+  return p.length === 3 ? p[2] + '.' + p[1] + '.' + p[0] : '';
+}
+function reconcileColLetter_(idx) {
+  var s = '', n = idx + 1;
+  while (n > 0) { var r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); }
+  return s;
+}
+// Route part of the match key. Departures: Movements carries
+// MovementType/DepartureReason with blank destination, legacy Records
+// encodes the reason AS the destination — normalise both to the reason.
+function reconcileRouteKey_(fromPost, fromDept, toPost, toDept, type, reason) {
+  var dep = departureInfo_(type, reason, toPost, toDept);
+  var toKey, toDeptKey;
+  if (dep.movementType === 'Departure') {
+    toKey = 'departure' + reconcileNorm_(dep.departureReason);
+    toDeptKey = '';
+  } else {
+    toKey = reconcileNorm_(toPost);
+    toDeptKey = reconcileNorm_(toDept);
+  }
+  return [reconcileNorm_(fromPost), reconcileNorm_(fromDept), toKey, toDeptKey].join('|');
+}
+function reconcileMatchKey_(name, pn, fromPost, fromDept, toPost, toDept, type, reason) {
+  return [personIdentityKey_(name), reconcilePn_(pn),
+          reconcileRouteKey_(fromPost, fromDept, toPost, toDept, type, reason)].join('|');
+}
+
+/**
+ * Read Records + Movements and classify every row. Returns
+ * { error: {code, message, ...} } or { summary, changes, movSheet,
+ * movValues, movCol } where changes are the unambiguous date fixes.
+ * Read-only: writes nothing.
+ */
+function buildRecordsReconcile_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var recSheet = ss.getSheetByName('Records');
+  if (!recSheet) {
+    return { error: { code: 'RECORDS_TAB_MISSING',
+      message: '找不到 Records 工作表，無法比對。請確認舊 Records 分頁仍然存在（未被改名或刪除）。' } };
+  }
+  var recValues = recSheet.getLastRow() > 0 ? recSheet.getDataRange().getValues() : [];
+  var recHeaders = (recValues[0] || []).map(function(h) { return String(h == null ? '' : h).trim(); });
+  var headersOk = recHeaders.length >= RECORDS_HEADERS_.length &&
+    RECORDS_HEADERS_.every(function(h, i) { return recHeaders[i] === h; });
+  if (!headersOk) {
+    return { error: { code: 'RECORDS_HEADERS_MISMATCH',
+      message: 'Records 工作表標題不符，停止比對以免配錯欄位。預期首十欄：' +
+        RECORDS_HEADERS_.join(' / ') + '；實際：' + recHeaders.slice(0, 10).join(' / ') } };
+  }
+  var movSheet = ss.getSheetByName('Movements');
+  if (!movSheet) {
+    return { error: { code: 'MOVEMENTS_TAB_MISSING', message: '找不到 Movements 工作表。' } };
+  }
+  var movValues = movSheet.getLastRow() > 0 ? movSheet.getDataRange().getValues() : [];
+  var movHeaders = (movValues[0] || []).map(function(h) { return String(h == null ? '' : h).trim(); });
+  var movCol = {};
+  ['Movement ID','Name','From Post','From Dept','To Post','To Dept','Effective Date',
+   'PN No.','Updated At','Version','UpdatedBy','DeletedAt','LastOpId',
+   'MovementType','DepartureReason'].forEach(function(h) { movCol[h] = movHeaders.indexOf(h); });
+  var required = ['Name','From Post','From Dept','To Post','To Dept','Effective Date','PN No.'];
+  for (var qi = 0; qi < required.length; qi++) {
+    if (movCol[required[qi]] < 0) {
+      return { error: { code: 'MOVEMENTS_HEADERS_MISMATCH',
+        message: 'Movements 工作表缺少欄位：' + required[qi] } };
+    }
+  }
+
+  // Colleague titles by identity, for the title-diff count only.
+  var titleByIdentity = {}, titleConflict = {};
+  var colSheet = ss.getSheetByName('Colleagues');
+  if (colSheet && colSheet.getLastRow() > 1) {
+    var colValues = colSheet.getDataRange().getValues();
+    var colHeaders = (colValues[0] || []).map(function(h) { return String(h == null ? '' : h).trim(); });
+    var cName = colHeaders.indexOf('Name'), cTitle = colHeaders.indexOf('Title'),
+        cDel = colHeaders.indexOf('DeletedAt');
+    if (cName >= 0 && cTitle >= 0) {
+      for (var ci = 1; ci < colValues.length; ci++) {
+        if (cDel >= 0 && colValues[ci][cDel]) continue;
+        var cId = personIdentityKey_(cellStr(colValues[ci][cName]));
+        var cT = normaliseTitle_(cellStr(colValues[ci][cTitle]));
+        if (!cId || !cT) continue;
+        if (titleByIdentity[cId] && titleByIdentity[cId] !== cT) titleConflict[cId] = true;
+        else titleByIdentity[cId] = cT;
+      }
+    }
+  }
+
+  function recEntry(row, idx) {
+    return {
+      sheetRow: idx + 1, name: cellStr(row[0]),
+      fromPost: cellStr(row[1]), fromDept: cellStr(row[2]),
+      toPost: cellStr(row[4]), toDept: cellStr(row[5]),
+      dateIso: reconcileDateIso_(row[7]), pn: reconcilePn_(row[9]),
+      title: extractTitle_(cellStr(row[0]))
+    };
+  }
+  function movEntry(row, idx) {
+    function v(h) { return movCol[h] >= 0 ? cellStr(row[movCol[h]]) : ''; }
+    return {
+      sheetRow: idx + 1, movementId: v('Movement ID'), name: v('Name'),
+      fromPost: v('From Post'), fromDept: v('From Dept'),
+      toPost: v('To Post'), toDept: v('To Dept'),
+      dateIso: reconcileDateIso_(row[movCol['Effective Date']]),
+      pn: reconcilePn_(row[movCol['PN No.']]),
+      type: v('MovementType'), reason: v('DepartureReason'),
+      title: extractTitle_(v('Name'))
+    };
+  }
+
+  var recByKey = {}, movByKey = {}, recordsRows = 0, movementsRows = 0, tombstoned = 0;
+  var ri, mi, e, k;
+  for (ri = 1; ri < recValues.length; ri++) {
+    if (!cellStr(recValues[ri][0]) && !cellStr(recValues[ri][9])) continue;
+    e = recEntry(recValues[ri], ri);
+    recordsRows++;
+    k = reconcileMatchKey_(e.name, e.pn, e.fromPost, e.fromDept, e.toPost, e.toDept, '', '');
+    (recByKey[k] = recByKey[k] || []).push(e);
+  }
+  for (mi = 1; mi < movValues.length; mi++) {
+    if (movCol['DeletedAt'] >= 0 && movValues[mi][movCol['DeletedAt']]) { tombstoned++; continue; }
+    if (!cellStr(movValues[mi][movCol['Name']]) && !cellStr(movValues[mi][movCol['PN No.']])) continue;
+    e = movEntry(movValues[mi], mi);
+    movementsRows++;
+    k = reconcileMatchKey_(e.name, e.pn, e.fromPost, e.fromDept, e.toPost, e.toDept, e.type, e.reason);
+    (movByKey[k] = movByKey[k] || []).push(e);
+  }
+
+  var summary = {
+    success: true, revision: getWorkbookRevision(),
+    recordsRows: recordsRows, movementsRows: movementsRows,
+    tombstonedMovementsSkipped: tombstoned,
+    matched: 0, matchedSameDate: 0, matchedDifferingDate: 0,
+    recordsOnly: 0, movementsOnly: 0,
+    ambiguousKeys: 0, ambiguousRecordsRows: 0, ambiguousMovementsRows: 0,
+    invalidDateRows: 0, titleDiffs: 0,
+    // deltaDays = Records date − Movements date; positive means the
+    // Movements date sits earlier than Records (the ratchet direction).
+    deltaDistribution: {},
+    differingSample: [], ambiguousSample: [],
+    recordsOnlySample: [], movementsOnlySample: []
+  };
+  var changes = [];
+
+  function onlySample(list, entry) {
+    if (list.length >= RECONCILE_SAMPLE_CAP_) return;
+    list.push({ name: entry.name, pn: entry.pn, sheetRow: entry.sheetRow,
+      from: entry.fromPost + ' (' + entry.fromDept + ')',
+      to: entry.toPost + ' (' + entry.toDept + ')',
+      date: reconcileDateText_(entry.dateIso) });
+  }
+
+  var allKeys = {};
+  Object.keys(recByKey).forEach(function(key) { allKeys[key] = true; });
+  Object.keys(movByKey).forEach(function(key) { allKeys[key] = true; });
+  Object.keys(allKeys).sort().forEach(function(key) {
+    var recs = recByKey[key] || [], movs = movByKey[key] || [];
+    if (recs.length && !movs.length) {
+      summary.recordsOnly += recs.length;
+      recs.forEach(function(r) { onlySample(summary.recordsOnlySample, r); });
+      return;
+    }
+    if (movs.length && !recs.length) {
+      summary.movementsOnly += movs.length;
+      movs.forEach(function(m) { onlySample(summary.movementsOnlySample, m); });
+      return;
+    }
+    if (recs.length !== 1 || movs.length !== 1) {
+      // Ambiguous: never auto-corrected, listed for manual review.
+      summary.ambiguousKeys++;
+      summary.ambiguousRecordsRows += recs.length;
+      summary.ambiguousMovementsRows += movs.length;
+      if (summary.ambiguousSample.length < RECONCILE_SAMPLE_CAP_) {
+        summary.ambiguousSample.push({
+          name: recs[0].name, pn: recs[0].pn,
+          from: recs[0].fromPost + ' (' + recs[0].fromDept + ')',
+          to: recs[0].toPost + ' (' + recs[0].toDept + ')',
+          recordsRows: recs.map(function(r) { return r.sheetRow; }),
+          movementsRows: movs.map(function(m) { return m.sheetRow; }),
+          recordsDates: recs.map(function(r) { return reconcileDateText_(r.dateIso); }),
+          movementsDates: movs.map(function(m) { return reconcileDateText_(m.dateIso); })
+        });
+      }
+      return;
+    }
+    var rec = recs[0], mov = movs[0];
+    summary.matched++;
+    var identity = personIdentityKey_(rec.name);
+    var movTitle = (!titleConflict[identity] && titleByIdentity[identity]) || mov.title;
+    if (rec.title && movTitle && rec.title !== movTitle) summary.titleDiffs++;
+    if (!rec.dateIso || !mov.dateIso) { summary.invalidDateRows++; return; }
+    if (rec.dateIso === mov.dateIso) { summary.matchedSameDate++; return; }
+    var delta = daysBetweenDK(mov.dateIso.replace(/-/g, ''), rec.dateIso.replace(/-/g, ''));
+    summary.matchedDifferingDate++;
+    var dKey = (delta > 0 ? '+' : '') + delta;
+    summary.deltaDistribution[dKey] = (summary.deltaDistribution[dKey] || 0) + 1;
+    if (summary.differingSample.length < RECONCILE_DETAIL_CAP_) {
+      summary.differingSample.push({
+        name: rec.name, pn: rec.pn, movementId: mov.movementId,
+        recordsRow: rec.sheetRow, movementsRow: mov.sheetRow,
+        from: rec.fromPost + ' (' + rec.fromDept + ')',
+        to: rec.toPost + ' (' + rec.toDept + ')',
+        recordsDate: reconcileDateText_(rec.dateIso),
+        movementsDate: reconcileDateText_(mov.dateIso),
+        deltaDays: delta
+      });
+    }
+    changes.push({ sheetRow: mov.sheetRow, movementId: mov.movementId,
+                   recordsDateIso: rec.dateIso, movementsDateIso: mov.dateIso,
+                   deltaDays: delta });
+  });
+
+  return { summary: summary, changes: changes,
+           movSheet: movSheet, movValues: movValues, movCol: movCol };
+}
+
+function compareRecordsUnderLock_() {
+  var built = buildRecordsReconcile_();
+  if (built.error) {
+    return jsonResp({ success: false, code: built.error.code, message: built.error.message });
+  }
+  var out = built.summary;
+  out.action = 'compareRecords';
+  out.dryRun = true;
+  return jsonResp(out);
+}
+
+function applyRecordsDatesUnderLock_(payload) {
+  if (String(payload.confirm || '') !== RECORDS_APPLY_CONFIRM_) {
+    return jsonResp({ success: false, code: 'RECORDS_APPLY_CONFIRM_REQUIRED',
+      currentRevision: getWorkbookRevision(),
+      message: 'applyRecordsDates requires confirm:"' + RECORDS_APPLY_CONFIRM_ +
+        '". Run compareRecords (dry run) first; nothing was written.' });
+  }
+  ensureSchemaV3_();
+  var built = buildRecordsReconcile_();
+  if (built.error) {
+    return jsonResp({ success: false, code: built.error.code, message: built.error.message });
+  }
+  var summary = built.summary, changes = built.changes;
+  var currentRevision = getWorkbookRevision();
+  if (!changes.length) {
+    // Idempotent: a second run after a successful apply lands here.
+    summary.action = 'applyRecordsDates';
+    summary.changed = 0;
+    summary.revision = currentRevision;
+    summary.snapshotHash = workbookContentHash_();
+    summary.message = '沒有需要修正的日期（0 筆）；未寫入任何資料。';
+    return jsonResp(summary);
+  }
+  var actor = payload.actorName ? String(payload.actorName)
+    : (payload.actorId ? String(payload.actorId) : 'records-reconcile');
+  var newRevision = currentRevision + 1;
+  var opId = payload.batchId ? String(payload.batchId)
+    : (payload.operationId ? String(payload.operationId)
+       : 'records-reconcile-' + newRevision);
+  var nowIso = new Date().toISOString();
+  var sheet = built.movSheet, values = built.movValues, col = built.movCol;
+  var dataRows = values.length - 1;
+
+  // Batch-write whole columns, preserving every untouched cell exactly as
+  // read; only changed rows get the Records date / Version bump / stamps.
+  function writeColumn_(header, mutate) {
+    var idx = col[header];
+    if (idx < 0 || dataRows <= 0) return;
+    var out = [];
+    for (var r = 1; r < values.length; r++) {
+      var v = values[r][idx];
+      out.push([mutate(r + 1, v === undefined ? '' : v)]);
+    }
+    sheet.getRange(2, idx + 1, dataRows, 1).setValues(out);
+  }
+  var changeByRow = {};
+  changes.forEach(function(c) { changeByRow[c.sheetRow] = c; });
+  // Force text format on the corrected date cells first so Sheets does
+  // not reinterpret dd.MM.yyyy as a Date in some locale.
+  var dateLetter = reconcileColLetter_(col['Effective Date']);
+  var notations = changes.map(function(c) { return dateLetter + c.sheetRow; });
+  if (typeof sheet.getRangeList === 'function') {
+    sheet.getRangeList(notations).setNumberFormat('@');
+  } else {
+    notations.forEach(function(a1) { sheet.getRange(a1).setNumberFormat('@'); });
+  }
+  writeColumn_('Effective Date', function(sheetRow, v) {
+    var c = changeByRow[sheetRow];
+    return c ? reconcileDateText_(c.recordsDateIso) : v;
+  });
+  writeColumn_('Version', function(sheetRow, v) {
+    if (!changeByRow[sheetRow]) return v;
+    var n = parseInt(v, 10);
+    return (isNaN(n) || n < 1 ? 1 : n) + 1;
+  });
+  writeColumn_('UpdatedBy', function(sheetRow, v) {
+    return changeByRow[sheetRow] ? actor : v;
+  });
+  writeColumn_('LastOpId', function(sheetRow, v) {
+    return changeByRow[sheetRow] ? opId : v;
+  });
+  writeColumn_('Updated At', function(sheetRow, v) {
+    return changeByRow[sheetRow] ? nowIso : v;
+  });
+
+  markReadablesDirty_();
+  setWorkbookRevision_(newRevision);
+  appendSyncOp_({
+    revisionAfter: newRevision, opId: opId, batchId: opId,
+    entityType: 'workbook', entityId: '', kind: 'snapshot',
+    baseVersion: currentRevision, newVersion: newRevision,
+    actorId: actor, clientTs: payload.clientTs ? String(payload.clientTs) : '',
+    patch: { action: 'applyRecordsDates', changed: changes.length,
+             deltaDistribution: summary.deltaDistribution,
+             ambiguousKeys: summary.ambiguousKeys }
+  });
+  appendAuditLog('applyRecordsDates', 'workbook', '',
+    'Records date reconciliation: corrected ' + changes.length +
+      ' Movements effective dates from legacy Records tab',
+    JSON.stringify({ changed: changes.length,
+      deltaDistribution: summary.deltaDistribution,
+      matchedSameDate: summary.matchedSameDate,
+      ambiguousKeys: summary.ambiguousKeys,
+      recordsOnly: summary.recordsOnly, movementsOnly: summary.movementsOnly,
+      titleDiffs: summary.titleDiffs, actor: actor, opId: opId }).substring(0, 5000));
+
+  summary.action = 'applyRecordsDates';
+  summary.changed = changes.length;
+  summary.revision = newRevision;
+  summary.snapshotHash = workbookContentHash_();
+  summary.message = '已修正 ' + changes.length + ' 筆 Movements 生效日期（以 Records 為準）。';
+  return jsonResp(summary);
+}
+
+/** Structural validation for the Records reconciliation actions (pre-lock). */
+function validateRecordsReconcileStructure_(payload) {
+  if (payload.confirm !== undefined && payload.confirm !== null &&
+      typeof payload.confirm !== 'string') {
+    return 'confirm must be a string';
+  }
+  if (payload.batchId !== undefined && payload.batchId !== null &&
+      (typeof payload.batchId !== 'string' || payload.batchId.length > 200)) {
+    return 'batchId must be a string (max 200 chars)';
+  }
+  return '';
+}
+
 function doGet(e) {
   try {
     // ---- diagnostic ping (no auth, no spreadsheet required) ----
@@ -3592,7 +4009,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.9-date-fix',
+        version: '3.11-validation-dismissals',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
@@ -3707,7 +4124,10 @@ function doPost(e) {
     : (payload.action === 'imageUpload' || payload.action === 'imageDelete' ||
        payload.action === 'migratePhotos')
       ? validatePhotoActionStructure_(payload)
-      : validatePayloadStructure_(payload);
+      : (payload.action === 'compareRecords' ||
+         payload.action === 'applyRecordsDates')
+        ? validateRecordsReconcileStructure_(payload)
+        : validatePayloadStructure_(payload);
   if (structureErr) return errorResp(structureErr);
 
   var lock = LockService.getScriptLock();
@@ -3740,6 +4160,8 @@ function doPostUnderLock(payload) {
     return jsonResp(_migratePhotosUnderLock_(payload.limit,
       _photoActorLabel_(payload), _photoBatchId_(payload)));
   }
+  if (postAction === 'compareRecords') return compareRecordsUnderLock_();
+  if (postAction === 'applyRecordsDates') return applyRecordsDatesUnderLock_(payload);
   var isRestore = (postAction === 'restoreSnapshot');
   var isV2Save = (postAction === 'syncWorkbook' || postAction === 'overwrite');
 
