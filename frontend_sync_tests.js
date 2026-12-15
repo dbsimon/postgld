@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3d-20261215'"), 'cache-bust step3c perf');
-  assert.ok(index.includes('login-bootstrap.js?v=3d-20261215'));
+  assert.ok(bootstrap.includes("'3e-20261215'"), 'cache-bust step3c perf');
+  assert.ok(index.includes('login-bootstrap.js?v=3e-20261215'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -831,4 +831,107 @@ test('validation: Miss vs Ms same person (C02 same-day, C03 holder)', () => {
   const r2 = ctx.validateAllRecords([c, d]);
   assert.ok(!r2.results.flatMap((r) => r.issues).some((i) => i.ruleId === 'C03'),
     'same person is not a multi-holder conflict');
+});
+
+test('title split/extract/compose cases', () => {
+  assert.deepStrictEqual(sync.splitTitleName('Miss CHAN Wai-man'), { title: 'Miss', name: 'CHAN Wai-man' });
+  assert.deepStrictEqual(sync.splitTitleName('Ms. CHAN Wai-man'), { title: 'Ms', name: 'CHAN Wai-man' });
+  assert.deepStrictEqual(sync.splitTitleName('CHAN Wai-man, (Miss)'), { title: 'Miss', name: 'CHAN Wai-man' });
+  assert.deepStrictEqual(sync.splitTitleName('CHAN Wai-man'), { title: '', name: 'CHAN Wai-man' });
+  assert.strictEqual(sync.extractTitle('Missy CHAN'), '', 'title must be its own token');
+  assert.strictEqual(sync.extractTitle('Miss'), '');
+  assert.strictEqual(sync.normaliseTitle('ms.'), 'Ms');
+  assert.strictEqual(sync.normaliseTitle('(Dr)'), 'Dr');
+  assert.strictEqual(sync.composeDisplayName('Miss', 'CHAN Wai-man'), 'Miss CHAN Wai-man');
+  assert.strictEqual(sync.composeDisplayName('', 'CHAN Wai-man'), 'CHAN Wai-man');
+  assert.strictEqual(sync.composeDisplayName('Ms', 'Miss CHAN Wai-man'), 'Ms CHAN Wai-man',
+    'explicit title wins over embedded variant');
+});
+
+test('title: explicit title is content, derived title never false-diffs', () => {
+  const snapT = (meta) => ({ records: [], colleaguesMeta: meta });
+  const base = snapT( { 'Miss CHAN Wai-man': { personId: 'p1', nickname: 'Ah Man' } });
+  const local = snapT({ 'CHAN Wai-man': { personId: 'p1', nickname: 'Ah Man' } });
+  assert.strictEqual(sync.diffSnapshots(local, base).metadataTotal, 0,
+    'derived Miss vs bare local is not a change');
+  const titled = snapT({ 'CHAN Wai-man': { personId: 'p1', nickname: 'Ah Man', title: 'Ms' } });
+  assert.ok(sync.diffSnapshots(titled, base).metadataTotal >= 1, 'explicit title change is content');
+  assert.notStrictEqual(sync.fingerprintSnapshot(base), sync.fingerprintSnapshot(titled));
+});
+
+test('buildOps: title patch flows when supported, suppressed on old GAS', () => {
+  const snapT = (meta) => ({ records: [], colleaguesMeta: meta });
+  const base = snapT( { 'CHAN Wai-man': { personId: 'p1', nickname: '', title: 'Miss' } });
+  const local = snapT({ 'CHAN Wai-man': { personId: 'p1', nickname: '', title: 'Ms' } });
+  const built = sync.buildOps(base, local, {});
+  assert.strictEqual(built.ops.length, 1, JSON.stringify(built.ops));
+  assert.strictEqual(built.ops[0].patch.Title, 'Ms');
+  assert.strictEqual(built.ops[0].entityId, 'p1', 'identity unchanged by title');
+  // Old GAS: base has no Title column, local explicit title must not be
+  // sent (unknown field would reject the whole batch).
+  const oldBase = snapT({ 'CHAN Wai-man': { personId: 'p1', nickname: '' } });
+  const suppressed = sync.buildOps(oldBase, local, {});
+  assert.strictEqual(suppressed.ops.length, 0, JSON.stringify(suppressed.ops));
+  const forced = sync.buildOps(oldBase, local, { titleFieldSupported: true });
+  assert.strictEqual(forced.ops.length, 1);
+  assert.strictEqual(forced.ops[0].patch.Title, 'Ms');
+  // New colleague carries title on create only when supported.
+  const created = sync.buildOps(snapT({}), local, { titleFieldSupported: true });
+  assert.strictEqual(created.ops[0].patch.Title, 'Ms');
+  assert.strictEqual(created.ops[0].patch.Name, 'CHAN Wai-man');
+  const createdOld = sync.buildOps(snapT({}), local, {});
+  assert.strictEqual(createdOld.ops[0].patch.Title, undefined);
+});
+
+test('applyChangeOps folds Title patch into colleaguesMeta', () => {
+  const snapT = (meta) => ({ records: [], colleaguesMeta: meta });
+  const base = snapT( { 'CHAN Wai-man': { personId: 'p1', nickname: '', title: 'Miss' } });
+  const next = sync.applyChangeOps(base, [
+    { entityType: 'person', entityId: 'p1', kind: 'upsert', newVersion: 2, patch: { Title: 'ms' } }
+  ]);
+  assert.strictEqual(next.snapshot.colleaguesMeta['CHAN Wai-man'].title, 'Ms');
+});
+
+test('AI extraction parser splits title/name (mock response, source contract)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes('Title (稱謂) and Name are SEPARATE fields'), 'prompt asks for separate fields');
+  assert.ok(app.includes('title: item.title'), 'parser carries title field');
+  assert.ok(app.includes('const aiSplit = splitPersonName(newRec.name'), 'parser defensively splits combined name');
+  // Mock AI rows through the same split the parser uses:
+  const rows = [
+    { title: 'Miss', name: 'CHAN Wai-man' },
+    { title: '', name: 'Ms CHAN Wai-man' },
+    { title: '', name: 'CHU Tik-lun' }
+  ];
+  const parsed = rows.map((r) => {
+    const split = sync.splitTitleName(r.name);
+    return { title: sync.normaliseTitle(r.title) || split.title || 'Mr', name: split.name };
+  });
+  assert.deepStrictEqual(parsed, [
+    { title: 'Miss', name: 'CHAN Wai-man' },
+    { title: 'Ms', name: 'CHAN Wai-man' },
+    { title: 'Mr', name: 'CHU Tik-lun' }
+  ]);
+});
+
+test('data-model: latest movement title wins, explicit force wins', () => {
+  const ctx = {
+    console, Date, Math, JSON, String, Number, Array, Object, Set, Map,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    personNicknames: {}, personNotes: {}, personImages: {},
+    roleNotes: {}, postOverrides: {}, adminOverrides: {}
+  };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'remark-parser.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'data-model.js'), 'utf8'), ctx);
+  const rows = [
+    { name: 'Miss CHAN Wai-man', from_post: 'ASO', from_dept: 'HAD', to_post: 'SO', to_dept: 'LR', date: '01.02.2021', remark: '', posting_notice: '5/2021' },
+    { name: 'Ms CHAN Wai-man', from_post: 'SO', from_dept: 'LR', to_post: 'SSO', to_dept: 'HAD', date: '01.03.2025', remark: '', posting_notice: '8/2025' }
+  ];
+  vm.runInContext('seedCanonicalFromFlat(' + JSON.stringify(rows) + ')', ctx);
+  const people = vm.runInContext('Object.values(PersonStore)', ctx);
+  assert.strictEqual(people.length, 1);
+  assert.strictEqual(people[0].title, 'Ms', 'latest movement title wins');
+  assert.strictEqual(vm.runInContext("composeDisplayName(Object.values(PersonStore)[0].title, 'CHAN Wai-man')", ctx),
+    'Ms CHAN Wai-man');
 });
