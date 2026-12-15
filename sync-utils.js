@@ -436,6 +436,11 @@
       // Canonical snapshot name is the bare name: a notice saying 'Ms X'
       // vs 'Miss X' is the same colleague and must not diff/conflict.
       name: stripTitlePrefix(r.name),
+      // Title travels with the movement so the Sheet Name cell can carry
+      // 'Mr KONG Tsun-yip' like legacy rows (manual input previously
+      // stored bare Name + Colleagues Title only, so the title looked
+      // unregistered in Movements). Identity stays bare-name.
+      title: normaliseTitle(r.title) || extractTitle(r.name),
       from_post: str(r.from_post),
       from_dept: str(r.from_dept),
       // A departure has no destination: legacy fake post/dept values
@@ -621,6 +626,25 @@
   // options.imagePresenceOnly: collapse photos to presence without hashing
   // bodies (content fingerprint/diff only need presence; hashing every
   // base64 body per check was a measurable freeze with many photos).
+  function normaliseDismissals(map) {
+    var out = {};
+    Object.keys(map || {}).sort().forEach(function(key) {
+      var v = map[key];
+      if (!v) return;
+      var entry = (typeof v === 'object') ? v : {};
+      var parts = String(key).split('|');
+      var movementId = str(entry.movementId || parts[0] || '');
+      var ruleId = str(entry.ruleId || parts[1] || '');
+      var fingerprint = str(entry.fingerprint || parts.slice(2).join('|') || '');
+      if (!movementId || !ruleId || !fingerprint) return;
+      out[movementId + '|' + ruleId + '|' + fingerprint] = {
+        movementId: movementId, ruleId: ruleId, fingerprint: fingerprint,
+        version: parseInt(entry.version, 10) || 0
+      };
+    });
+    return out;
+  }
+
   function normaliseSnapshot(snapshot, options) {
     var s = snapshot || {};
     var presenceOnly = !!(options && options.imagePresenceOnly);
@@ -645,6 +669,8 @@
       supersessionLinks: cleanMetaMap(s.supersessionLinks),
       movementSupersessionLinks: cleanMetaMap(s.movementSupersessionLinks),
       adminOverrides: cleanMap(s.adminOverrides),
+      validationDismissals: normaliseDismissals(s.validationDismissals),
+      validationDismissalsSupported: s.validationDismissalsSupported === true,
       actingTagOverrides: cleanMap(s.actingTagOverrides),
       colleaguesMeta: cleanMetaMap(personMaps.colleaguesMeta),
       postsMeta: cleanMetaMap(s.postsMeta),
@@ -666,7 +692,7 @@
   // local body marker and the server imghash marker for the same photo
   // cannot string-match, and a genuinely replaced photo is caught by the
   // per-op conflict path on delta save, not by this banner.
-  var CONTENT_STRIP_RECORD = ['version', 'validationStatus',
+  var CONTENT_STRIP_RECORD = ['version', 'title', 'validationStatus',
     'validationIssues', 'noticeStatus', 'noticeSupersededBy',
     'departureSupported'];
   var CONTENT_STRIP_META = {
@@ -712,6 +738,10 @@
       snap.images[name] = snap.images[name] ? 'photo' : '';
     });
     snap.images = cleanMap(snap.images);
+    delete snap.validationDismissalsSupported;
+    Object.keys(snap.validationDismissals || {}).forEach(function(k) {
+      delete snap.validationDismissals[k].version;
+    });
     return snap;
   }
 
@@ -722,7 +752,7 @@
   var METADATA_CATEGORIES = [
     'nicknames', 'notes', 'images', 'roleNotes', 'overrides',
     'supersessionLinks', 'movementSupersessionLinks',
-    'adminOverrides', 'actingTagOverrides',
+    'adminOverrides', 'actingTagOverrides', 'validationDismissals',
     'colleaguesMeta', 'postsMeta', 'noticesMeta'
   ];
 
@@ -849,6 +879,23 @@
   function movementPatch(baseRec, localRec, departureSupported) {
     var patch = {}, baseValues = {}, localValues = {};
     MOVEMENT_FIELDS.forEach(function(pair) {
+      if (pair[0] === 'name') {
+        // Sheet Name carries title + bare name ('Mr KONG Tsun-yip'),
+        // consistent with legacy rows; identity remains bare-name.
+        var bName = baseRec ? composeDisplayName(baseRec.title, baseRec.name) : '';
+        var lName = localRec ? composeDisplayName(localRec.title, localRec.name) : '';
+        // Miss->Ms on an existing row is identity noise (Colleagues Title
+        // carries latest title); only patch Name when the bare name
+        // changed, the row is new, or the Sheet Name has no title yet
+        // and local knows one (manual-input registration).
+        var namePatchNeeded = !baseRec ||
+          stripTitlePrefix(baseRec.name) !== stripTitlePrefix(localRec.name) ||
+          (!baseRec.title && !!localRec.title);
+        if (namePatchNeeded && bName !== lName) {
+          patch.Name = lName; baseValues.Name = bName; localValues.Name = lName;
+        }
+        return;
+      }
       // Old GAS has no MovementType/DepartureReason columns and would
       // reject the whole batch: suppress until support is proven (base
       // snapshot carried the column, or caller flag). The departure
@@ -953,6 +1000,14 @@
         edges['movement|' + mid + '|' + link.supersededByMovementId] =
           { kind: 'movement', fromId: mid, toId: String(link.supersededByMovementId) };
       }
+    });
+    Object.keys(snap.validationDismissals || {}).forEach(function(key) {
+      var d = snap.validationDismissals[key] || {};
+      if (!d.movementId || !d.ruleId || !d.fingerprint) return;
+      var toId = d.ruleId + ':' + d.fingerprint;
+      edges['validation-dismissal|' + d.movementId + '|' + toId] =
+        { kind: 'validation-dismissal', fromId: d.movementId, toId: toId,
+          version: parseInt(d.version, 10) || 0 };
     });
     return edges;
   }
@@ -1332,12 +1387,18 @@
     var edgeKeys = {};
     Object.keys(baseEdges).forEach(function(k) { edgeKeys[k] = 1; });
     Object.keys(localEdges).forEach(function(k) { edgeKeys[k] = 1; });
+    var dismissalsSupported = options.dismissalsSupported === true ||
+      base.validationDismissalsSupported === true;
     Object.keys(edgeKeys).sort().forEach(function(key) {
       var b = baseEdges[key], l = localEdges[key];
       if (b && l) return;
       var edge = l || b;
+      // Old GAS does not return dismissals in canonical metadata; sending
+      // them would store rows the next sync cannot read back (and a
+      // restore could tombstone them). Keep them local until GAS 3.11.
+      if (edge.kind === 'validation-dismissal' && !dismissalsSupported) return;
       push({ entityType: 'link', entityId: key, kind: l ? 'upsert' : 'delete',
-             baseVersion: 0,
+             baseVersion: b ? (parseInt(b.version, 10) || 0) : 0,
              patch: l ? { Kind: edge.kind, FromId: edge.fromId, ToId: edge.toId } : {},
              label: key, baseValues: b ? { ToId: b.toId } : {},
              localValues: l ? { ToId: l.toId } : {} });
@@ -1398,6 +1459,15 @@
       // wrong for other edges, so rebuild: drop edge, re-add from source.
       var parts = String(op.entityId).split('|');
       var kind = parts[0], fromId = parts[1], toId = parts[2];
+      if (kind === 'validation-dismissal') {
+        var dKey = fromId + '|' + String(toId).replace(':', '|');
+        if (source.validationDismissals[dKey]) {
+          target.validationDismissals[dKey] = source.validationDismissals[dKey];
+        } else {
+          delete target.validationDismissals[dKey];
+        }
+        return normaliseSnapshot(target);
+      }
       function setEdge(snap, present) {
         if (kind === 'notice') {
           var entry = snap.supersessionLinks[fromId] || {};
@@ -1542,6 +1612,15 @@
         if (op.kind !== 'delete') {
           var parts = String(edgeKey).split('|');
           if (parts[0] === 'notice') src.supersessionLinks[parts[1]] = { supersededByNoticeId: parts[2] };
+          else if (parts[0] === 'validation-dismissal') {
+            var dParts = String(parts[2] || '').split(':');
+            src.validationDismissals[parts[1] + '|' + (dParts[0] || '') + '|' + dParts.slice(1).join(':')] = {
+              movementId: parts[1], ruleId: dParts[0] || '',
+              fingerprint: dParts.slice(1).join(':'),
+              version: parseInt(op.newVersion, 10) || 0
+            };
+            src.validationDismissalsSupported = true;
+          }
           else src.movementSupersessionLinks[parts[1]] = { supersededByMovementId: parts[2] };
         }
         snap = snapshotWithEntityFrom(snap, src, op);
