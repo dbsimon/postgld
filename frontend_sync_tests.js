@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3j-20261215'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3j-20261215'));
+  assert.ok(bootstrap.includes("'3k-20261215'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3k-20261215'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1369,4 +1369,62 @@ test('date-fix: _remoteDate converts UTC instants to Hong Kong date (source + be
   assert.ok(app.includes('sys_base_snapshot_hash'), 'drift hash stored');
   assert.ok(app.includes('_hashDrift'), 'revision shortcut gated on hash');
   assert.ok(app.includes('_manualSheetDrift'), 'same-revision retention gated on hash');
+});
+
+test('force-resync: pre-hash baseline cannot shortcut sync (still-shifted recovery)', () => {
+  // Hash-state truth table.
+  assert.strictEqual(sync.syncHashState('', 'abc'), 'unknown', 'pre-3j baseline, no stored hash');
+  assert.strictEqual(sync.syncHashState(null, 'abc'), 'unknown');
+  assert.strictEqual(sync.syncHashState('old-format-hash', 'new-content-hash'), 'drift',
+    'old GAS hash format vs 3.9 content hash');
+  assert.strictEqual(sync.syncHashState('abc', ''), 'unavailable', 'old GAS without hash');
+  assert.strictEqual(sync.syncHashState('abc', 'abc'), 'match');
+
+  // Decision mirror of app.js gates: shortcut/retention only on match.
+  const decide = (stored, remote, localDirty, sameSnapshot, forceFull) => {
+    const state = sync.syncHashState(stored, remote);
+    if (!forceFull && state === 'match') return 'revision-shortcut';
+    // full canonical downloaded:
+    if (!localDirty || sameSnapshot) return 'adopt-cloud';
+    if (state === 'match' && !forceFull) return 'retain-local';
+    return 'conflict-panel';
+  };
+  // Puk case: same revision, shifted local dates, clean vs baseline
+  // (fingerprint was baselined on shifted data) -> full sync adopts Sheet.
+  assert.strictEqual(decide('', 'sheet-hash', false, false, false), 'adopt-cloud');
+  // Shifted local counts as dirty -> panel with counts, edits retained,
+  // never silent same-revision retention.
+  assert.strictEqual(decide('', 'sheet-hash', true, false, false), 'conflict-panel');
+  // Old-format stored hash after GAS 3.9 deploy -> drift -> panel/adopt.
+  assert.strictEqual(decide('old-format', 'new-hash', true, false, false), 'conflict-panel');
+  assert.strictEqual(decide('old-format', 'new-hash', false, false, false), 'adopt-cloud');
+  // Verified match keeps fast paths for genuine unsaved edits.
+  assert.strictEqual(decide('h', 'h', true, false, false), 'revision-shortcut');
+  // Manual 立即同步 (forceFull) always verifies: dirty -> panel even on match.
+  assert.strictEqual(decide('h', 'h', true, false, true), 'conflict-panel');
+  assert.strictEqual(decide('h', 'h', false, false, true), 'adopt-cloud');
+
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  assert.ok(app.includes("autoSyncFromGdrive(link, { forceFull: true })"),
+    'manual sync forces full verification');
+  assert.ok(app.includes('!_forceFullSync && _tabRevisionKnown'),
+    'force sync skips revision pre-check');
+  assert.ok(app.includes("syncHashState(_storedHash,"),
+    'revision shortcut gated on hash match, unknown forces full sync');
+  assert.ok(app.includes("syncHashState(_storedHash2, data.snapshotHash) !== 'match'"),
+    'same-revision retention gated on hash match');
+  assert.ok(app.includes("choice === 'keep'"), 'keep-local resolution preserves edits');
+  assert.ok(html.includes("resolveSyncConflict('keep')"), 'keep-local button in panel');
+});
+
+test('force-resync: one-time 3k recovery sync regardless of hash state', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes("localStorage.getItem('sys_recovery_sync_3k')"),
+    'upgrade forces one full canonical verification');
+  assert.ok(app.includes('|| _recoverySync'), 'recovery joins forceFull gate');
+  // Flag set only after canonical processed (adopt + panel), not on fetch
+  // failure, so recovery retries until it actually verifies.
+  assert.strictEqual(app.split("localStorage.setItem('sys_recovery_sync_3k', '1')").length - 1, 2,
+    'flag set on adopt and panel paths only');
 });
