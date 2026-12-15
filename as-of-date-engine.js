@@ -357,7 +357,10 @@ function getOccupancySnapshot(asOfDate) {
     }
 
     var fromPair = getPostPair(movement, 'from');
-    var toPair = getPostPair(movement, 'to');
+    // Departure movements vacate the from-post and appoint nobody:
+    // never a destination holder, never futureIncoming.
+    var toPair = movement.movementType === 'Departure'
+      ? null : getPostPair(movement, 'to');
 
     var fromKey = fromPair ? fromPair.key : '';
     var toKey = toPair ? toPair.key : '';
@@ -537,7 +540,8 @@ function getOccupancySnapshot(asOfDate) {
 
     var pairs = [
       getPostPair(knownMovement, 'from'),
-      getPostPair(knownMovement, 'to')
+      knownMovement.movementType === 'Departure'
+        ? null : getPostPair(knownMovement, 'to')
     ];
 
     for (var p = 0; p < pairs.length; p++) {
