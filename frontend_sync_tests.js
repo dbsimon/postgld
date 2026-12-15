@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3k-20261215'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3k-20261215'));
+  assert.ok(bootstrap.includes("'3n-20261215'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3n-20261215'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1425,6 +1425,172 @@ test('force-resync: one-time 3k recovery sync regardless of hash state', () => {
   assert.ok(app.includes('|| _recoverySync'), 'recovery joins forceFull gate');
   // Flag set only after canonical processed (adopt + panel), not on fetch
   // failure, so recovery retries until it actually verifies.
-  assert.strictEqual(app.split("localStorage.setItem('sys_recovery_sync_3k', '1')").length - 1, 2,
-    'flag set on adopt and panel paths only');
+  assert.strictEqual(app.split("localStorage.setItem('sys_recovery_sync_3k', '1')").length - 1, 3,
+    'flag set on adopt, panel and force-download paths only');
+});
+
+
+test('3l diagnostics + force download cloud wiring', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
+  assert.ok(boot.includes("'3n-20261215'") && idx.includes('login-bootstrap.js?v=3n-20261215'));
+  assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
+  assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
+  assert.ok(app.includes('async function forceDownloadCloud()'));
+  assert.ok(app.includes("url.searchParams.set('mode', 'canonical')"));
+  assert.ok(app.includes('_recordSyncDiag(\'force-download\', \'adopted\''));
+  assert.ok(app.includes("'conflict-panel'") && app.includes("'no-download'"));
+  assert.ok(app.includes('sys_recovery_sync_3k'));
+});
+
+test('3m records-reconcile settings wiring: dry-run gates apply, force sync after', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  assert.ok(idx.includes('id="compareRecordsBtn"') && idx.includes('比對 Records 日期'));
+  assert.ok(idx.includes('id="applyRecordsDatesBtn"') && idx.includes('disabled'),
+    'apply starts disabled until dry-run');
+  assert.ok(idx.includes('id="recordsReconcileStatus"'));
+  assert.ok(app.includes('async function compareRecordsDates()'));
+  assert.ok(app.includes("action: 'compareRecords'"));
+  assert.ok(app.includes('async function applyRecordsDates()'));
+  assert.ok(app.includes("confirm: 'APPLY_RECORDS_DATES'"));
+  assert.ok(app.includes('_recordsCompareResult.matchedDifferingDate'),
+    'apply gated on dry-run result');
+  assert.ok(app.includes('將修正 ') && app.includes('含糊配對'),
+    'confirm dialog states count and ambiguous exclusion');
+  assert.ok(app.includes('autoSyncFromGdrive(url, { forceFull: true })'),
+    'force sync after apply');
+  assert.ok(app.includes('deltaDistribution'), 'delta distribution rendered');
+});
+
+test('dismissal: keyed by movementId+rule+fingerprint, survives reorder, material change reappears', () => {
+  const ctx = loadValidationEngine();
+  const prior = { _movementId: 'p1', name: 'Miss AAA May', from_post: 'New appointee', from_dept: '',
+    to_post: 'ASO(E1)', to_dept: 'GLD', date: '01.01.2024', remark: '', posting_notice: '1/2024' };
+  const succ = { _movementId: 's1', name: 'Mr BBB Ken', from_post: 'New appointee', from_dept: '',
+    to_post: 'ASO(E1)', to_dept: 'GLD', date: '02.01.2025', remark: '', posting_notice: '14/2024' };
+  const first = ctx.validateAllRecords([prior, succ]);
+  const issue = first.results[1].issues.find((i) => i.ruleId === 'C07');
+  assert.ok(issue && issue.dismissalKey.startsWith('s1|C07|'), JSON.stringify(first.results[1]));
+  assert.strictEqual(first.results[1].severity, 'error');
+  const dismissals = { [issue.dismissalKey]: { movementId: 's1', ruleId: 'C07',
+    fingerprint: issue.dismissalKey.split('|')[2] } };
+  // Reordered array (sync adopt) — index-keyed override would miss/mispoint.
+  const reordered = ctx.validateAllRecords([succ, prior], { dismissals });
+  assert.strictEqual(reordered.results[0].severity, 'ok', 'dismissed after reorder');
+  assert.ok(reordered.results[0].issues.find((i) => i.ruleId === 'C07').dismissed);
+  assert.strictEqual(reordered.errorsBlocking, 0);
+  // Material change: different prior holder -> different fingerprint -> reappears.
+  const prior2 = Object.assign({}, prior, { _movementId: 'p2', name: 'Miss CCC Ann' });
+  const changed = ctx.validateAllRecords([prior2, succ], { dismissals });
+  assert.strictEqual(changed.results[1].severity, 'error', 'new counterpart reappears');
+});
+
+test('C07: immediate prior only; departure ends tenure; successor before departure is genuine', () => {
+  const ctx = loadValidationEngine();
+  const mk = (id, name, from, to, date, pn, extra) => Object.assign({
+    _movementId: id, name, from_post: from, from_dept: from ? 'GLD' : '',
+    to_post: to, to_dept: to ? 'GLD' : '', date, remark: '', posting_notice: pn }, extra || {});
+  // A (no departure recorded) -> B -> B departs -> C: C must not error on A.
+  const rows = [
+    mk('a', 'AAA May', '', 'ASO(E1)', '01.01.2020', '1/2020'),
+    mk('b', 'BBB Ken', '', 'ASO(E1)', '01.01.2022', '1/2022'),
+    mk('bd', 'BBB Ken', 'ASO(E1)', '', '01.06.2024', '2/2024',
+      { movementType: 'Departure', departureReason: 'Transfer-out' }),
+    mk('c', 'CCC Ann', '', 'ASO(E1)', '01.01.2025', '1/2025')
+  ];
+  const r = ctx.validateAllRecords(rows);
+  assert.ok(!r.results[3].issues.some((i) => i.ruleId === 'C07'),
+    'immediate prior departed: ' + JSON.stringify(r.results[3].issues));
+  // Successor starts BEFORE prior departure date: genuine overlap.
+  const rows2 = [
+    mk('a', 'AAA May', '', 'ASO(E1)', '01.01.2024', '1/2024'),
+    mk('ad', 'AAA May', 'ASO(E1)', '', '04.03.2026', '1/2026',
+      { movementType: 'Departure', departureReason: 'Transfer-out' }),
+    mk('c', 'CCC Ann', '', 'ASO(E1)', '02.01.2025', '14/2024')
+  ];
+  const r2 = ctx.validateAllRecords(rows2);
+  assert.ok(r2.results[2].issues.some((i) => i.ruleId === 'C07'),
+    'successor before departure still errors');
+  // Same-day successor after departure: clean.
+  const rows3 = [
+    mk('a', 'AAA May', '', 'ASO(E1)', '01.01.2024', '1/2024'),
+    mk('ad', 'AAA May', 'ASO(E1)', '', '02.01.2025', '1/2025',
+      { movementType: 'Departure', departureReason: 'Resignation' }),
+    mk('c', 'CCC Ann', '', 'ASO(E1)', '02.01.2025', '14/2024')
+  ];
+  const r3 = ctx.validateAllRecords(rows3);
+  assert.ok(!r3.results[2].issues.some((i) => i.ruleId === 'C07'), 'same-day successor clean');
+});
+
+test('dismissal delta: link op when supported, suppressed on old GAS, un-ignore deletes, feed folds', () => {
+  const key = 's1|C07|abc123';
+  const entry = { movementId: 's1', ruleId: 'C07', fingerprint: 'abc123', version: 0 };
+  const base = { records: [rec()], validationDismissalsSupported: true };
+  const local = { records: [rec()], validationDismissalsSupported: true,
+    validationDismissals: { [key]: entry } };
+  const built = sync.buildOps(base, local, { idGen: () => 'op-d' });
+  const linkOps = built.ops.filter((o) => o.entityType === 'link');
+  assert.strictEqual(linkOps.length, 1, JSON.stringify(built.ops));
+  assert.strictEqual(linkOps[0].entityId, 'validation-dismissal|s1|C07:abc123');
+  assert.deepStrictEqual(linkOps[0].patch,
+    { Kind: 'validation-dismissal', FromId: 's1', ToId: 'C07:abc123' });
+  // Old GAS: no dismissal ops (kept local until 3.11 deploy).
+  const oldBuilt = sync.buildOps({ records: [rec()] },
+    { records: [rec()], validationDismissals: { [key]: entry } },
+    { idGen: () => 'op-d' });
+  assert.ok(!oldBuilt.ops.some((o) => o.entityType === 'link'), 'suppressed on old GAS');
+  // Un-ignore: delete op with base version.
+  const base2 = { records: [rec()], validationDismissalsSupported: true,
+    validationDismissals: { [key]: Object.assign({}, entry, { version: 2 }) } };
+  const local2 = { records: [rec()], validationDismissalsSupported: true };
+  const del = sync.buildOps(base2, local2, { idGen: () => 'op-d' })
+    .ops.filter((o) => o.entityType === 'link');
+  assert.strictEqual(del.length, 1);
+  assert.strictEqual(del[0].kind, 'delete');
+  assert.strictEqual(del[0].baseVersion, 2);
+  // Change feed folds dismissal upsert + delete.
+  const folded = sync.applyChangeOps(base, [
+    { entityType: 'link', entityId: 'validation-dismissal|s1|C07:abc123',
+      kind: 'upsert', newVersion: 1, patch: {} }]);
+  assert.ok(folded.snapshot.validationDismissals[key], 'feed upsert folded');
+  const folded2 = sync.applyChangeOps(folded.snapshot, [
+    { entityType: 'link', entityId: 'validation-dismissal|s1|C07:abc123',
+      kind: 'delete', newVersion: 2, patch: {} }]);
+  assert.ok(!folded2.snapshot.validationDismissals[key], 'feed delete folded');
+});
+
+test('manual title: Movements Name registers title+bare name; variant change does not churn', () => {
+  // New manual record: create op Name carries title.
+  const created = sync.buildOps({ records: [] },
+    { records: [rec({ _movementId: 'new1', name: 'KONG Tsun-yip', title: 'Mr' })] },
+    { idGen: () => 'op-t' });
+  const createOp = created.ops.find((o) => o.entityType === 'movement');
+  assert.strictEqual(createOp.patch.Name, 'Mr KONG Tsun-yip');
+  // Existing bare-Name row + known title: Name patch registers it.
+  const base = { records: [rec({ _movementId: 'm9', name: 'KONG Tsun-yip', version: 1 })] };
+  const local = { records: [rec({ _movementId: 'm9', name: 'KONG Tsun-yip', title: 'Mr', version: 1 })] };
+  const built = sync.buildOps(base, local, { idGen: () => 'op-t' });
+  const movOp = built.ops.find((o) => o.entityType === 'movement');
+  assert.ok(movOp && movOp.patch.Name === 'Mr KONG Tsun-yip', JSON.stringify(built.ops));
+  // Miss -> Ms on existing titled row: no movement Name churn.
+  const base2 = { records: [rec({ _movementId: 'm9', name: 'Miss CHAN Wai-man', version: 1 })] };
+  const local2 = { records: [rec({ _movementId: 'm9', name: 'CHAN Wai-man', title: 'Ms', version: 1 })] };
+  const built2 = sync.buildOps(base2, local2, { idGen: () => 'op-t' });
+  assert.ok(!built2.ops.some((o) => o.entityType === 'movement'),
+    'variant title change is not a movement op: ' + JSON.stringify(built2.ops));
+});
+
+test('app wiring: keyed dismissals, legacy index migration, per-issue ignore (source)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes('sys_validation_dismissals_pro'));
+  assert.ok(app.includes('dismissals: _validationDismissals'));
+  assert.ok(app.includes('_mergeRemoteDismissals'));
+  assert.ok(app.includes('legacy index-keyed overrides -> keyed dismissals'));
+  assert.ok(app.includes('_issueQuickIgnore(\\\'') || app.includes('_issueQuickIgnore('));
+  assert.ok(!/_adminOverrides\[String\(r\.index\)\] = true/.test(app),
+    'no new index-keyed overrides');
+  assert.ok(app.includes("title: _normaliseTitle(r.title) || _personTitle(r.name)"),
+    'snapshot record carries title for Name registration');
 });
