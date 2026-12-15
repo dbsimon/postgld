@@ -1031,7 +1031,7 @@ function computeOccupancy(mov, posts, today) {
     // represents a redeployment and is replayed as a substantive move below.
     if (rt === 'no-pay-leave' && (toKey === '||' || toKey === fromKey)) continue;
     if (fromKey !== '||' && isPast) {
-      if (state[fromKey] && state[fromKey].holder === (m.name || '')) {
+      if (state[fromKey] && samePersonName_(state[fromKey].holder, m.name || '')) {
         state[fromKey] = { status: 'Vacant', holder: '', since: '', pn: '', holderType: '', onAttachment: '', futureIncoming: '' };
       }
     }
@@ -1041,7 +1041,7 @@ function computeOccupancy(mov, posts, today) {
 
     if (isFuture) {
       if (!state[toKey]) state[toKey] = { status: 'Occupied', holder: '', since: '', pn: '', holderType: '', onAttachment: '', futureIncoming: '' };
-      state[toKey].futureIncoming = m.name || '';
+      state[toKey].futureIncoming = stripTitlePrefix_(m.name);
       continue;
     }
 
@@ -1051,15 +1051,15 @@ function computeOccupancy(mov, posts, today) {
     var isAtt  = rt === 'attachment';
 
     if (isCease || isOut) {
-      if (state[toKey] && state[toKey].holder === (m.name || '')) {
+      if (state[toKey] && samePersonName_(state[toKey].holder, m.name || '')) {
         state[toKey] = { status: 'Vacant', holder: '', since: '', pn: '', holderType: '', onAttachment: '', futureIncoming: (state[toKey] || {}).futureIncoming || '' };
       }
     } else if (isAct) {
-      state[toKey] = { status: 'Acting', holder: m.name || '', since: m.effDate || '', pn: m.pn || '', holderType: 'Acting', onAttachment: '', futureIncoming: (state[toKey] || {}).futureIncoming || '' };
+      state[toKey] = { status: 'Acting', holder: stripTitlePrefix_(m.name), since: m.effDate || '', pn: m.pn || '', holderType: 'Acting', onAttachment: '', futureIncoming: (state[toKey] || {}).futureIncoming || '' };
     } else if (isAtt) {
-      state[toKey] = { status: 'Occupied', holder: m.name || '', since: m.effDate || '', pn: m.pn || '', holderType: 'Substantive', onAttachment: 'Yes', futureIncoming: (state[toKey] || {}).futureIncoming || '' };
+      state[toKey] = { status: 'Occupied', holder: stripTitlePrefix_(m.name), since: m.effDate || '', pn: m.pn || '', holderType: 'Substantive', onAttachment: 'Yes', futureIncoming: (state[toKey] || {}).futureIncoming || '' };
     } else {
-      state[toKey] = { status: 'Occupied', holder: m.name || '', since: m.effDate || '', pn: m.pn || '', holderType: 'Substantive', onAttachment: '', futureIncoming: (state[toKey] || {}).futureIncoming || '' };
+      state[toKey] = { status: 'Occupied', holder: stripTitlePrefix_(m.name), since: m.effDate || '', pn: m.pn || '', holderType: 'Substantive', onAttachment: '', futureIncoming: (state[toKey] || {}).futureIncoming || '' };
     }
   }
   return state;
@@ -1068,7 +1068,7 @@ function computeOccupancy(mov, posts, today) {
 function lookupNickname(col, name) {
   if (!name) return '';
   for (var i = 0; i < col.length; i++) {
-    if ((col[i].name || '') === name) return col[i].nickname || '';
+    if (samePersonName_(col[i].name, name) && col[i].nickname) return col[i].nickname;
   }
   return '';
 }
@@ -1076,7 +1076,7 @@ function lookupNickname(col, name) {
 function lookupPersonNote(col, name) {
   if (!name) return '';
   for (var i = 0; i < col.length; i++) {
-    if ((col[i].name || '') === name) return col[i].notes || '';
+    if (samePersonName_(col[i].name, name) && col[i].notes) return col[i].notes;
   }
   return '';
 }
@@ -1137,6 +1137,36 @@ function hashIdLocal(str) {
   return ('000000' + h.toString(36)).slice(-6);
 }
 
+// ---- colleague identity (title-insensitive) -------------------------------
+// 'Miss CHAN Wai-man' and 'Ms CHAN Wai-man' are one colleague. Mirrors
+// stripTitlePrefix/personIdentityKey in sync-utils.js + data-model.js.
+var TITLE_RE_ = /^(?:miss|ms|mrs|mr|dr|madam)\.?\s+/i;
+var TITLE_PAREN_RE_ = /^\(\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)\s*/i;
+var TITLE_SUFFIX_RE_ = /^(.+?)[,\s]+\(?\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)?$/i;
+function stripTitlePrefix_(name) {
+  var n = String(name == null ? '' : name).replace(/\s+/g, ' ').trim();
+  if (!n) return '';
+  var paren = n.replace(TITLE_PAREN_RE_, '').trim();
+  if (paren && paren !== n && /[A-Za-z\u00C0-\u024F\u4E00-\u9FFF]/.test(paren)) n = paren;
+  var suffix = n.match(TITLE_SUFFIX_RE_);
+  if (suffix) {
+    var head = suffix[1].replace(/[,\s]+$/, '').trim();
+    if (head && /[A-Za-z\u00C0-\u024F\u4E00-\u9FFF]/.test(head) &&
+        !/^(?:miss|ms|mrs|mr|dr|madam)\.?$/i.test(head)) n = head;
+  }
+  var stripped = n.replace(TITLE_RE_, '').trim();
+  if (stripped && stripped !== n && /[A-Za-z\u00C0-\u024F\u4E00-\u9FFF]/.test(stripped)) return stripped;
+  return n;
+}
+function personIdentityKey_(name) {
+  return stripTitlePrefix_(name).toLowerCase()
+    .replace(/[^a-z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+}
+function samePersonName_(a, b) {
+  var ka = personIdentityKey_(a), kb = personIdentityKey_(b);
+  return !!ka && ka === kb;
+}
+
 // ---- row normalisation ----------------------------------------------------
 
 
@@ -1179,7 +1209,7 @@ function writeMovementsFromPayload(rows) {
     var remark   = rowVal(row, map['備註 (Remark)'])    || rowVal(row, map['Remark'])     || '';
     if (!name) continue;
 
-    var personId   = hashIdLocal(name.toLowerCase().replace(/\s+/g, ''));
+    var personId   = hashIdLocal(personIdentityKey_(name));
     var fromPostId = hashIdLocal(fromPost.toLowerCase());
     var fromDeptId = hashIdLocal(fromDept.toLowerCase());
     var toPostId   = hashIdLocal(toPost.toLowerCase());
@@ -1209,22 +1239,35 @@ function writeColleaguesFromPayload(rows) {
   var seen = {};
   for (var r = 1; r < rows.length; r++) {
     var row = rows[r];
-    var name = rowVal(row, map['姓名 (Name)']) || rowVal(row, map['Name']) || '';
-    if (!name || seen[name]) continue;
-    seen[name] = true;
+    var rawName = rowVal(row, map['姓名 (Name)']) || rowVal(row, map['Name']) || '';
+    var name = stripTitlePrefix_(rawName);
+    var identity = personIdentityKey_(name);
+    if (!name || !identity) continue;
     var nick  = rowVal(row, map['暱稱 (Nickname)'])   || rowVal(row, map['Nickname'])   || '';
     var notes = rowVal(row, map['人物備註'])          || rowVal(row, map['Person Remark']) || '';
     var chunks = [];
     for (var ck = 0; ck < hdr.length; ck++) {
       if ((hdr[ck] || '').indexOf('人物相片資料_') === 0) chunks.push(row[ck] || '');
     }
-    out.push([
-      hashIdLocal(name.toLowerCase().replace(/\s+/g, '')),
+    if (seen[identity]) {
+      // Title variant of a seen colleague: fill blanks, never duplicate.
+      var existing = seen[identity];
+      if (!existing[2] && nick) existing[2] = nick;
+      if (!existing[4] && notes) existing[4] = notes;
+      if (!existing.slice(7, 15).join('') && chunks.join('')) {
+        for (var ci = 0; ci < 8; ci++) existing[7 + ci] = chunks[ci] || '';
+      }
+      continue;
+    }
+    var outRow = [
+      hashIdLocal(identity),
       name, nick, 'Unknown', notes, '', '',
       chunks[0]||'', chunks[1]||'', chunks[2]||'', chunks[3]||'',
       chunks[4]||'', chunks[5]||'', chunks[6]||'', chunks[7]||'',
       new Date().toISOString(), new Date().toISOString()
-    ]);
+    ];
+    seen[identity] = outRow;
+    out.push(outRow);
   }
   writeSheetWithHeaders('Colleagues', SCHEMAS.Colleagues, out);
 }
@@ -2339,6 +2382,24 @@ function applyOpsUnderLock_(payload) {
       return;
     }
 
+    // Colleague identity safeguard: a person create whose Name is a title
+    // variant ('Ms CHAN…') of an existing alive Colleagues row ('Miss
+    // CHAN…', different Person ID) must not duplicate the colleague.
+    // Conflict with the existing row so the client adopts its ID.
+    if (!row && op.entityType === 'person' && op.kind === 'upsert' &&
+        op.patch && op.patch.Name) {
+      for (var pi2 = 0; pi2 < table.rows.length; pi2++) {
+        var prow = table.rows[pi2];
+        if (!prow[0] || String(prow[0]) === String(op.entityId)) continue;
+        if (idx.DeletedAt !== undefined && prow[idx.DeletedAt]) continue;
+        if (samePersonName_(prow[idx.Name], op.patch.Name)) {
+          row = prow;
+          serverVersion = parseInt(prow[idx.Version], 10) || 0;
+          conflict('identity-exists');
+          return;
+        }
+      }
+    }
     if (!row && baseVersion !== 0) { conflict('unknown-entity'); return; }
     if (row && baseVersion === 0 && op.kind === 'upsert' && !serverDeleted) {
       conflict('already-exists'); return;
@@ -3171,7 +3232,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.3-step3',
+        version: '3.4-name-identity',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
