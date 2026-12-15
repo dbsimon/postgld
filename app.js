@@ -2291,6 +2291,14 @@ function _clearSyncConflict() {
 function resolveSyncConflict(choice) {
     var pending = _pendingSyncConflict;
     if (!pending) return;
+    if (choice === 'keep') {
+        // Explicit user choice: retain local edits untouched, close panel.
+        // Nothing is uploaded or overwritten; delta save remains available.
+        _clearSyncConflict();
+        setSyncStatus('draft');
+        setGdriveStatus('已保留本機改動，未上載、未覆蓋雲端。確認無誤後按「儲存」以 delta 上載。', 'text-amber-600');
+        return;
+    }
     if (choice === 'cloud') {
         if (!pending.data) {
             showToast('尚未取得雲端資料，請先按「立即同步」再選擇。', 'warning', 6000);
@@ -3188,7 +3196,9 @@ async function fetchFromGdrive() {
     const link = document.getElementById('gdriveLink').value.trim();
     if (!link) { showToast('請先輸入並儲存 Google Drive 分享連結。', 'warning'); return; }
     localStorage.setItem('sys_gdrive_link', link);
-    await autoSyncFromGdrive(link);
+    // Manual 「立即同步」 always verifies against a full canonical
+    // download — never the revision early-return.
+    await autoSyncFromGdrive(link, { forceFull: true });
 }
 
 function _remoteColumn(headers, names) {
@@ -3364,7 +3374,15 @@ function _finalizeReadSync(remoteCount) {
     });
 }
 
-async function autoSyncFromGdrive(rawLink) {
+async function autoSyncFromGdrive(rawLink, opts) {
+    // One-time recovery verification on upgrade to 3k: even a stored hash
+    // that matches proves nothing if it was baselined over stale shifted
+    // local data (e.g. via changes feed / save before this fix). Force one
+    // full canonical sync; flag is set only after canonical data has been
+    // processed (adopt or conflict panel), so a failed fetch retries.
+    var _recoverySync = false;
+    try { _recoverySync = !localStorage.getItem('sys_recovery_sync_3k'); } catch (e) {}
+    var _forceFullSync = !!(opts && opts.forceFull) || _recoverySync;
     var parsed = convertGdriveLink(rawLink);
     if (!parsed) {
         setGdriveStatus('⚠ 連結格式不正確，請貼上 Apps Script Web App URL。', 'text-amber-600');
@@ -3383,7 +3401,7 @@ async function autoSyncFromGdrive(rawLink) {
     try {
         // Step 2b load path: revision pre-check, then changes feed when the
         // local copy is clean. Any doubt falls through to canonical sync.
-        if (_tabRevisionKnown && _baseSnapshot &&
+        if (!_forceFullSync && _tabRevisionKnown && _baseSnapshot &&
             Number(_baseSnapshotRevision) === Number(_tabBaseRevision) &&
             typeof PostgldSync !== 'undefined') {
             try {
@@ -3392,10 +3410,15 @@ async function autoSyncFromGdrive(rawLink) {
                 var revJson = await fetchAppsScript(revUrl.toString(), { allowErrorJson: true });
                 var _storedHash = '';
                 try { _storedHash = localStorage.getItem('sys_base_snapshot_hash') || ''; } catch (e) {}
-                var _hashDrift = !!(revJson && revJson.snapshotHash && _storedHash &&
-                    String(revJson.snapshotHash) !== _storedHash);
+                // Only a verified hash MATCH may shortcut. Unknown (pre-hash
+                // baseline), drift (manual Sheet edit / old-format hash) or
+                // unavailable (old GAS) all force the full canonical sync
+                // below — a matching revision alone proves nothing.
+                var _hashState = PostgldSync.syncHashState(_storedHash,
+                    revJson && revJson.snapshotHash);
+                var _hashDrift = _hashState !== 'match';
                 if (_hashDrift) {
-                    addLog('Sheet content changed without a revision bump (manual edit?); full sync.', 'info');
+                    addLog('Baseline hash ' + _hashState + '; full sync to verify against Sheet.', 'info');
                 }
                 if (revJson && revJson.success && !_hashDrift && Number(revJson.revision) === Number(_tabBaseRevision)) {
                     clearTimeout(timeoutId);
@@ -3410,7 +3433,7 @@ async function autoSyncFromGdrive(rawLink) {
                     }
                     return;
                 }
-                if (revJson && revJson.success && !_hasLocalSyncChanges() &&
+                if (revJson && revJson.success && !_hashDrift && !_hasLocalSyncChanges() &&
                     !_pendingOpConflicts.length) {
                     var chUrl = new URL(parsed.url);
                     chUrl.searchParams.set('mode', 'changes');
@@ -3459,9 +3482,15 @@ async function autoSyncFromGdrive(rawLink) {
         // conflict. Keep local data; delta save will upload it.
         var _storedHash2 = '';
         try { _storedHash2 = localStorage.getItem('sys_base_snapshot_hash') || ''; } catch (e) {}
-        var _manualSheetDrift = !!(data.snapshotHash && _storedHash2 &&
-            String(data.snapshotHash) !== _storedHash2);
-        if (localDirty && !sameSnapshot && !_manualSheetDrift && _tabRevisionKnown && _baseSnapshot &&
+        // Unknown/drift/unavailable hash: local differences may be stale
+        // shifted data, not genuine edits — never silently retain them
+        // behind a same-revision shortcut; fall through to the conflict
+        // panel (counts shown, edits preserved until the user chooses).
+        // A manual force sync likewise always surfaces the panel.
+        var _manualSheetDrift = (typeof PostgldSync !== 'undefined')
+            ? PostgldSync.syncHashState(_storedHash2, data.snapshotHash) !== 'match'
+            : true;
+        if (localDirty && !sameSnapshot && !_manualSheetDrift && !_forceFullSync && _tabRevisionKnown && _baseSnapshot &&
             Number(data.revision) === Number(_tabBaseRevision) &&
             Number(_baseSnapshotRevision) === Number(_tabBaseRevision)) {
             clearTimeout(timeoutId);
@@ -3480,6 +3509,7 @@ async function autoSyncFromGdrive(rawLink) {
         if (localDirty && !sameSnapshot) {
             _showSyncConflict(data, data.revision,
                 '本機有未上載或不同的資料；雲端版本 #' + data.revision + '（' + data.records.length + ' 筆），本機 ' + records.length + ' 筆（本分頁基於版本 #' + _tabBaseRevision + '）。請選擇採用雲端版本，或以本機版本還原雲端（管理員還原，需輸入 RESTORE；不會逐筆合併）。');
+            try { localStorage.setItem('sys_recovery_sync_3k', '1'); } catch (e) {}
             setGdriveStatus('⚠ 發現本機／雲端差異；請在衝突提示中選擇採用雲端或以本機版本還原。', 'text-amber-600');
             _remoteSyncInProgress = false;
             if (!_startupSyncComplete) _startupSyncComplete = true;
@@ -3487,6 +3517,7 @@ async function autoSyncFromGdrive(rawLink) {
         }
         applyRemoteDataToLocal(data);
         _clearSyncConflict();
+        try { localStorage.setItem('sys_recovery_sync_3k', '1'); } catch (e) {}
         _rememberSyncBaseline(data.revision, _remoteSyncSnapshot(data), null, data.snapshotHash);
         _finalizeReadSync(data.records.length);
     } catch (err) {
