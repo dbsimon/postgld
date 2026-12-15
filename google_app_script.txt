@@ -435,6 +435,7 @@ function addWorkbookMetadata(result) {
   result.revision = getWorkbookRevision();
   result.supersessionLinks = readPersistedJsonConfig('SUPERSESSION_LINKS');
   result.movementSupersessionLinks = readPersistedJsonConfig('MOVEMENT_SUPERSESSION_LINKS');
+  result.snapshotHash = workbookContentHash_();
   return result;
 }
 
@@ -1660,10 +1661,11 @@ function buildCanonicalResponse(ss, includeReadables) {
         rawRows = [rawRows[0]].concat(rawRows.slice(1).filter(function(r) { return !r[delIdx]; }));
       }
     }
-    result[masterNames[i]] = rawRows;
+    result[masterNames[i]] = serialiseDateCells_(masterNames[i], headers, rawRows);
   }
   result._schemaVersion = REQUIRED_SCHEMA_VERSION;
   result._migrationMode = getMigrationMode();
+  result.snapshotHash = workbookContentHash_();
 
   if (includeReadables) {
     var readableNames = ['Current View', 'Future Movements', 'Notice Review', 'Department Summary', 'Exceptions'];
@@ -2208,6 +2210,71 @@ function sheetDataRowCount_(name) {
   return sheet ? Math.max(sheet.getLastRow() - 1, 0) : 0;
 }
 
+
+// ---- date-cell serialisation + workbook content hash (3.9-date-fix) ------
+// A Sheet Date cell JSON-serialises as a UTC instant: 2026-04-01 00:00 HKT
+// becomes 2026-03-31T16:00:00Z, and a client taking the YYYY-MM-DD prefix
+// displays 31.03.2026 — one day early, ratcheting further on every
+// sync/save cycle that writes the shifted date back. Date-only cells must
+// travel as local dd.MM.yyyy text, never as instants.
+var DATE_ONLY_COLUMNS_ = { Movements: ['Effective Date'], Posts: ['Current Since'] };
+function serialiseDateCells_(sheetName, headers, rows) {
+  var cols = (DATE_ONLY_COLUMNS_[sheetName] || []).map(function(h) {
+    return headers.indexOf(h);
+  }).filter(function(i) { return i >= 0; });
+  if (!cols.length) return rows;
+  return rows.map(function(row, ri) {
+    if (ri === 0 || !Array.isArray(row)) return row;
+    var copy = row.slice();
+    cols.forEach(function(c) {
+      if (copy[c] instanceof Date && !isNaN(copy[c])) copy[c] = formatDateLocal(copy[c]);
+    });
+    return copy;
+  });
+}
+function serialiseServerEntityDates_(entityType, entity) {
+  if (!entity) return entity;
+  var fields = entityType === 'movement' ? ['Effective Date']
+    : entityType === 'post' ? ['Current Since'] : [];
+  fields.forEach(function(f) {
+    if (entity[f] instanceof Date && !isNaN(entity[f])) {
+      entity[f] = formatDateLocal(entity[f]);
+    }
+  });
+  return entity;
+}
+// Content hash over the actual master-sheet cells (photo chunks excluded:
+// they are identified by ImageHash). Unlike the revision counter, this
+// changes when someone edits the Sheet by hand, so clients can detect
+// manual edits that never bumped the revision.
+function workbookContentHash_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var parts = [];
+  ENTITY_SHEETS.concat(['Links']).forEach(function(name) {
+    var sheet = ss.getSheetByName(name);
+    parts.push(name);
+    if (!sheet || sheet.getLastRow() <= 1) return;
+    var headers = name === 'Links' ? SCHEMAS.Links.headers : fullHeaders_(name);
+    var width = Math.max(sheet.getLastColumn(), headers.length);
+    var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
+    data.forEach(function(row) {
+      var cells = [];
+      for (var c = 0; c < headers.length; c++) {
+        if (name === 'Colleagues' && c >= 7 && c < 15) continue; // photo chunks
+        var v = row[c];
+        if (v instanceof Date && !isNaN(v)) {
+          v = (DATE_ONLY_COLUMNS_[name] || []).indexOf(headers[c]) >= 0
+            ? formatDateLocal(v)
+            : Utilities.formatDate(v, Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
+        }
+        cells.push(v === null || v === undefined ? '' : String(v));
+      }
+      parts.push(cells.join('\u0001'));
+    });
+  });
+  return hashContent_(parts.join('\u0002'));
+}
+
 function buildRevisionResponse_() {
   var counts = {
     movements: sheetDataRowCount_('Movements'),
@@ -2217,16 +2284,11 @@ function buildRevisionResponse_() {
     links: sheetDataRowCount_('Links')
   };
   var revision = getWorkbookRevision();
-  // Cheap drift hint from revision + counts + last-written sheet hashes.
-  // Manual Sheet edits between saves are NOT detected by this hash.
-  var hashBasis = [revision, counts.movements, counts.notices, counts.colleagues,
-                   counts.posts, counts.links].join('|');
-  ENTITY_SHEETS.forEach(function(name) {
-    hashBasis += '|' + (getProp_(SHEET_HASH_PREFIX + name) || '');
-  });
+  // Content hash over actual cells: manual Sheet edits (which never bump
+  // the revision) change it, so clients fall through to a full sync.
   return {
     success: true, schemaVersion: SERVER_SCHEMA_VERSION,
-    revision: revision, counts: counts, snapshotHash: hashContent_(hashBasis)
+    revision: revision, counts: counts, snapshotHash: workbookContentHash_()
   };
 }
 
@@ -2257,7 +2319,7 @@ function buildSnapshotResponse_(ss) {
         rows.push(row);
       }
     }
-    result[name] = rows;
+    result[name] = serialiseDateCells_(name, headers, rows);
   });
   var linksSheet = ss.getSheetByName('Links');
   result.Links = linksSheet && linksSheet.getLastRow() > 0
@@ -2265,6 +2327,7 @@ function buildSnapshotResponse_(ss) {
     : [SCHEMAS.Links.headers];
   result.supersessionLinks = readPersistedJsonConfig('SUPERSESSION_LINKS');
   result.movementSupersessionLinks = readPersistedJsonConfig('MOVEMENT_SUPERSESSION_LINKS');
+  result.snapshotHash = workbookContentHash_();
   return result;
 }
 
@@ -2283,7 +2346,8 @@ function buildChangesResponse_(sinceRaw) {
   }
   var currentRevision = getWorkbookRevision();
   var base = { success: true, schemaVersion: SERVER_SCHEMA_VERSION,
-               revision: currentRevision, since: since, ops: [] };
+               revision: currentRevision, since: since, ops: [],
+               snapshotHash: workbookContentHash_() };
   if (since === currentRevision) return base;
   if (since > currentRevision) {
     return { success: false, code: 'RESYNC_REQUIRED', revision: currentRevision,
@@ -2630,6 +2694,7 @@ function applyOpsUnderLock_(payload) {
           if (/^Image Data \d+$/.test(h)) { serverEntity[h] = ''; return; }
           serverEntity[h] = row[i];
         });
+        serialiseServerEntityDates_(op.entityType, serverEntity);
         serverEntity.version = serverVersion;
         serverEntity.updatedBy = row[idx.UpdatedBy] || '';
         serverEntity.deletedAt = row[idx.DeletedAt] || '';
@@ -2879,7 +2944,8 @@ function applyOpsUnderLock_(payload) {
   var result = {
     success: true, schemaVersion: SERVER_SCHEMA_VERSION, batchId: batchId,
     revision: newRevision, applied: applied, conflicts: conflicts,
-    acceptedEventIds: acceptedEventIds, readablesDirty: realApplied > 0
+    acceptedEventIds: acceptedEventIds, readablesDirty: realApplied > 0,
+    snapshotHash: workbookContentHash_()
   };
   recordProcessedBatch_(batchId, result);
   return jsonResp(result);
@@ -3526,7 +3592,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.8-departure',
+        version: '3.9-date-fix',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
