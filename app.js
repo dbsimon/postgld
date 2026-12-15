@@ -2227,10 +2227,18 @@ function _hasLocalSyncChanges(precomputedLocalFp) {
     return baseline !== (precomputedLocalFp || _syncFingerprint());
 }
 
-function _rememberSyncBaseline(revision, snapshot, fingerprintSnapshot) {
+function _rememberSyncBaseline(revision, snapshot, fingerprintSnapshot, snapshotHash) {
     if (revision !== undefined && revision !== null && !isNaN(Number(revision))) {
         _setTabBaseRevision(revision);
     }
+    // Workbook content hash at this baseline: a later revision check with
+    // the same revision but a different hash means the Sheet was edited
+    // by hand (manual edits never bump the revision) — force a full sync
+    // instead of trusting the revision shortcut. Unknown hash clears it.
+    try {
+        if (snapshotHash) localStorage.setItem('sys_base_snapshot_hash', String(snapshotHash));
+        else localStorage.removeItem('sys_base_snapshot_hash');
+    } catch (e) {}
     try {
         localStorage.setItem('sys_sync_fingerprint', fingerprintSnapshot && typeof PostgldSync !== 'undefined'
             ? PostgldSync.fingerprintSnapshot(fingerprintSnapshot) : _syncFingerprint());
@@ -2293,7 +2301,7 @@ function resolveSyncConflict(choice) {
             return;
         }
         applyRemoteDataToLocal(pending.data);
-        _rememberSyncBaseline(pending.revision, _remoteSyncSnapshot(pending.data));
+        _rememberSyncBaseline(pending.revision, _remoteSyncSnapshot(pending.data), null, pending.data.snapshotHash);
         _clearSyncConflict();
         _clearPendingOperation();
         _finalizeReadSync(records.length);
@@ -2744,7 +2752,7 @@ async function resolveOpConflict(index, choice) {
         var appliedOp = (result.applied || [])[0];
         if (appliedOp) _setEntityVersionInSnapshot(newBase, op, appliedOp.newVersion);
         _pendingOpConflicts.splice(index, 1);
-        _rememberSyncBaseline(result.revision, newBase, newBase);
+        _rememberSyncBaseline(result.revision, newBase, newBase, result.snapshotHash);
         _broadcastSaved(_tabBaseRevision);
         _renderOpConflicts();
         if (!_pendingOpConflicts.length) setSyncStatus('synced', records.length);
@@ -2935,7 +2943,7 @@ async function _tryDeltaSave(url, manualSave, options) {
             }
             return !identical;
         });
-    _rememberSyncBaseline(result.revision, newBase, newBase);
+    _rememberSyncBaseline(result.revision, newBase, newBase, result.snapshotHash);
     _refreshRemoteMetaFromSnapshot(newBase);
     _broadcastSaved(_tabBaseRevision);
     _renderOpConflicts();
@@ -3196,12 +3204,29 @@ function _remoteTrue(value) { return value === true || String(value).toUpperCase
 function _remoteDate(value) {
     if (value instanceof Date) return formatEffectiveDate(value);
     var text = String(value || '').trim();
+    // A Sheet Date cell from older GAS arrives as a UTC instant
+    // (2026-03-31T16:00:00Z for 1 Apr HKT): taking the YYYY-MM-DD prefix
+    // shows one day early. Convert instants to the Hong Kong date;
+    // date-only values pass through unchanged.
+    var instant = text.match(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+    if (instant) {
+        var parsed = new Date(text);
+        if (!isNaN(parsed)) {
+            try {
+                var hk = new Intl.DateTimeFormat('en-CA', {
+                    timeZone: 'Asia/Hong_Kong',
+                    year: 'numeric', month: '2-digit', day: '2-digit'
+                }).format(parsed);
+                return formatEffectiveDate(hk);
+            } catch (e) { /* fall through to prefix */ }
+        }
+    }
     var iso = text.match(/^(\d{4}-\d{2}-\d{2})/);
     return iso ? formatEffectiveDate(iso[1]) : text;
 }
 
 function readRemoteData(json) {
-    var result = { records: [], colleagueData: {}, postData: {}, nicknames: {}, notes: {}, images: {}, roleNotes: {}, overrides: {}, supersessionLinks: {}, movementSupersessionLinks: {}, colleaguesMeta: {}, postsMeta: {}, noticesMeta: {}, revision: Number(json && (json.revision !== undefined ? json.revision : json._revision) || 0) };
+    var result = { records: [], colleagueData: {}, postData: {}, nicknames: {}, notes: {}, images: {}, roleNotes: {}, overrides: {}, supersessionLinks: {}, movementSupersessionLinks: {}, colleaguesMeta: {}, postsMeta: {}, noticesMeta: {}, revision: Number(json && (json.revision !== undefined ? json.revision : json._revision) || 0), snapshotHash: String((json && json.snapshotHash) || '') };
     if (!json || typeof json !== 'object') return result;
     var noticeMetaById = {};
     var noticesSheet = Array.isArray(json.Notices) ? json.Notices : null;
@@ -3365,7 +3390,14 @@ async function autoSyncFromGdrive(rawLink) {
                 var revUrl = new URL(parsed.url);
                 revUrl.searchParams.set('mode', 'revision');
                 var revJson = await fetchAppsScript(revUrl.toString(), { allowErrorJson: true });
-                if (revJson && revJson.success && Number(revJson.revision) === Number(_tabBaseRevision)) {
+                var _storedHash = '';
+                try { _storedHash = localStorage.getItem('sys_base_snapshot_hash') || ''; } catch (e) {}
+                var _hashDrift = !!(revJson && revJson.snapshotHash && _storedHash &&
+                    String(revJson.snapshotHash) !== _storedHash);
+                if (_hashDrift) {
+                    addLog('Sheet content changed without a revision bump (manual edit?); full sync.', 'info');
+                }
+                if (revJson && revJson.success && !_hashDrift && Number(revJson.revision) === Number(_tabBaseRevision)) {
                     clearTimeout(timeoutId);
                     _remoteSyncInProgress = false;
                     if (!_startupSyncComplete) _startupSyncComplete = true;
@@ -3393,7 +3425,7 @@ async function autoSyncFromGdrive(rawLink) {
                             clearTimeout(timeoutId);
                             _applySnapshotToLocal(appliedFeed.snapshot);
                             _clearSyncConflict();
-                            _rememberSyncBaseline(chJson.revision, appliedFeed.snapshot, appliedFeed.snapshot);
+                            _rememberSyncBaseline(chJson.revision, appliedFeed.snapshot, appliedFeed.snapshot, chJson.snapshotHash);
                             _finalizeReadSync(records.length);
                             // Refetch photos that are on screen right now.
                             document.querySelectorAll('[data-person-id][data-photo-pending]')
@@ -3425,7 +3457,11 @@ async function autoSyncFromGdrive(rawLink) {
         // Same revision as this tab's base snapshot: the cloud has not
         // moved, so any content difference is unsaved local edits, not a
         // conflict. Keep local data; delta save will upload it.
-        if (localDirty && !sameSnapshot && _tabRevisionKnown && _baseSnapshot &&
+        var _storedHash2 = '';
+        try { _storedHash2 = localStorage.getItem('sys_base_snapshot_hash') || ''; } catch (e) {}
+        var _manualSheetDrift = !!(data.snapshotHash && _storedHash2 &&
+            String(data.snapshotHash) !== _storedHash2);
+        if (localDirty && !sameSnapshot && !_manualSheetDrift && _tabRevisionKnown && _baseSnapshot &&
             Number(data.revision) === Number(_tabBaseRevision) &&
             Number(_baseSnapshotRevision) === Number(_tabBaseRevision)) {
             clearTimeout(timeoutId);
@@ -3451,7 +3487,7 @@ async function autoSyncFromGdrive(rawLink) {
         }
         applyRemoteDataToLocal(data);
         _clearSyncConflict();
-        _rememberSyncBaseline(data.revision, _remoteSyncSnapshot(data));
+        _rememberSyncBaseline(data.revision, _remoteSyncSnapshot(data), null, data.snapshotHash);
         _finalizeReadSync(data.records.length);
     } catch (err) {
         clearTimeout(timeoutId);
