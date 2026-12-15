@@ -51,6 +51,52 @@
 
   var ACTING_TYPES = { 'acting': 1, 'continue-acting': 1 };
 
+  // ---- colleague identity (title-insensitive) -----------------------------
+  // Posting notices prefix the same colleague inconsistently (Miss / Ms /
+  // Mrs / Mr / Dr, with or without a period). Identity is the bare name:
+  // titles never distinguish people. The persisted Colleagues Person ID is
+  // NOT re-derived from the name here — existing rows keep their ID (see
+  // buildOps: base/server ID wins); identity resolution only decides which
+  // existing colleague a name variant belongs to.
+  var TITLE_RE = /^(?:miss|ms|mrs|mr|dr|madam)\.?\s+/i;
+  var TITLE_PAREN_RE = /^\(\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)\s*/i;
+  var TITLE_SUFFIX_RE = /^(.+?)[,\s]+\(?\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)?\s*$/i;
+
+  // Bare display name: strip a leading/trailing title token only when a
+  // real name follows/precedes it. 'Miss' alone, 'Mistry', 'Drake' etc.
+  // are untouched (title must be a separate token).
+  function stripTitlePrefix(name) {
+    var n = str(name).trim().replace(/\s+/g, ' ');
+    if (!n) return '';
+    var m = n.match(TITLE_SUFFIX_RE);
+    // Suffix form 'CHAN Wai-man, Miss' / 'CHAN Wai-man (Ms)': only when the
+    // part before the title still looks like a name (has a letter and is
+    // not itself just a title).
+    if (m && /[A-Za-z\u00C0-\u024F\u4E00-\u9FFF]/.test(m[1]) &&
+        !/^(?:miss|ms|mrs|mr|dr|madam)\.?$/i.test(m[1].trim())) {
+      n = m[1].trim().replace(/,$/, '').trim();
+    }
+    n = n.replace(TITLE_PAREN_RE, '').trim();
+    var stripped = n.replace(TITLE_RE, '').trim();
+    // Never strip down to nothing / a lone initial-less fragment.
+    if (stripped && /[A-Za-z\u00C0-\u024F\u4E00-\u9FFF]/.test(stripped)) n = stripped;
+    return n;
+  }
+
+  function barePersonName(name) { return stripTitlePrefix(name); }
+
+  // Case/space/punctuation-insensitive identity key of the bare name:
+  // 'Miss CHAN Wai-man' = 'Ms. Chan Wai man' = 'CHAN Wai-man'.
+  function personIdentityKey(name) {
+    return stripTitlePrefix(name).toLowerCase()
+      .replace(/[^a-z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+  }
+
+  function samePersonName(a, b) {
+    var ka = personIdentityKey(a), kb = personIdentityKey(b);
+    return !!ka && ka === kb;
+  }
+
   function normaliseDate(v) {
     var s = str(v).trim();
     var m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -83,7 +129,9 @@
     var validationIssues = normaliseIssues(r.validationIssues);
     return {
       id: str(r._movementId || r.movementId || r.id || ''),
-      name: str(r.name),
+      // Canonical snapshot name is the bare name: a notice saying 'Ms X'
+      // vs 'Miss X' is the same colleague and must not diff/conflict.
+      name: stripTitlePrefix(r.name),
       from_post: str(r.from_post),
       from_dept: str(r.from_dept),
       to_post: str(r.to_post),
@@ -142,6 +190,84 @@
     });
   }
 
+  // Merge person-keyed maps (nicknames/notes/images/colleaguesMeta) whose
+  // keys are title variants of one colleague ('Miss CHAN…' + 'Ms CHAN…'
+  // rows already in the Sheet) into one entry keyed by the bare name.
+  // Nothing is deleted server-side: this is the client's canonical view.
+  // Canonical-row precedence (whose Person ID / version ops target):
+  // a row carrying Drive photo identity (ImageHash/ImageFileId) wins,
+  // then higher ImageVersion, then higher Version, then the bare-name
+  // row, then key order. Nickname/notes/photo come from that row first,
+  // falling back to any non-empty variant value, so a photo or nickname
+  // stored under either title survives the merge.
+  function canonicalPersonMaps(s, imageTransform) {
+    var cats = ['nicknames', 'notes', 'images', 'colleaguesMeta'];
+    var groups = {};  // identityKey -> {keys:[], display:''}
+    cats.forEach(function(cat) {
+      Object.keys(s[cat] || {}).forEach(function(key) {
+        var idk = personIdentityKey(key);
+        if (!idk) return;
+        if (!groups[idk]) groups[idk] = { keys: [] };
+        if (groups[idk].keys.indexOf(key) === -1) groups[idk].keys.push(key);
+      });
+    });
+    var out = { nicknames: {}, notes: {}, images: {}, colleaguesMeta: {} };
+    Object.keys(groups).forEach(function(idk) {
+      var keys = groups[idk].keys.slice().sort();
+      var bareKeys = keys.filter(function(k) { return stripTitlePrefix(k) === k.trim(); });
+      var display = bareKeys.length ? bareKeys[0].trim() : stripTitlePrefix(keys[0]);
+      var metaOf = function(k) { return (s.colleaguesMeta || {})[k] || {}; };
+      var ranked = keys.slice().sort(function(a, b) {
+        var ma = metaOf(a), mb = metaOf(b);
+        var score = function(m) {
+          return ((m.imageHash || m.imageFileId) ? 4 : 0) +
+            ((parseInt(m.imageVersion, 10) || 0) > 0 ? 2 : 0) +
+            ((parseInt(m.version, 10) || 0) > 0 ? 1 : 0);
+        };
+        if (score(mb) !== score(ma)) return score(mb) - score(ma);
+        var iv = (parseInt(mb.imageVersion, 10) || 0) - (parseInt(ma.imageVersion, 10) || 0);
+        if (iv) return iv;
+        var vv = (parseInt(mb.version, 10) || 0) - (parseInt(ma.version, 10) || 0);
+        if (vv) return vv;
+        var ba = bareKeys.indexOf(a) >= 0 ? 0 : 1;
+        var bb = bareKeys.indexOf(b) >= 0 ? 0 : 1;
+        if (ba !== bb) return ba - bb;
+        return a < b ? -1 : 1;
+      });
+      // colleaguesMeta: winner's identity/version, fill blanks from others.
+      var meta = {};
+      ranked.forEach(function(k) {
+        var m = metaOf(k);
+        Object.keys(m).forEach(function(f) {
+          if (meta[f] === undefined || meta[f] === '' || meta[f] === null) meta[f] = m[f];
+        });
+      });
+      // Version tokens belong to the canonical (winner) row only.
+      var winnerMeta = metaOf(ranked[0]);
+      if (winnerMeta.version !== undefined) meta.version = winnerMeta.version;
+      if (winnerMeta.imageVersion !== undefined) meta.imageVersion = winnerMeta.imageVersion;
+      if (Object.keys(meta).length) out.colleaguesMeta[display] = meta;
+      ['nicknames', 'notes'].forEach(function(cat) {
+        for (var i = 0; i < ranked.length; i++) {
+          var v = (s[cat] || {})[ranked[i]];
+          if (v !== undefined && v !== '' && v !== null) { out[cat][display] = v; break; }
+        }
+      });
+      var image = '';
+      for (var j = 0; j < ranked.length; j++) {
+        var iv2 = (s.images || {})[ranked[j]];
+        if (iv2) { image = iv2; break; }
+      }
+      if (!image) {
+        // No winner image: prefer a Drive marker over a legacy body.
+        var vals = keys.map(function(k) { return (s.images || {})[k]; }).filter(Boolean);
+        image = vals.filter(function(v) { return /^imghash:/.test(str(v)); })[0] || vals[0] || '';
+      }
+      if (image) out.images[display] = imageTransform ? imageTransform(image) : image;
+    });
+    return out;
+  }
+
   // Canonical snapshot shape used for fingerprint, base storage and diff.
   // options.imagePresenceOnly: collapse photos to presence without hashing
   // bodies (content fingerprint/diff only need presence; hashing every
@@ -157,20 +283,21 @@
     });
     decorated.sort(function (a, b) { return a.k < b.k ? -1 : (a.k > b.k ? 1 : 0); });
     records = decorated.map(function (d) { return d.r; });
+    var personMaps = canonicalPersonMaps(s, function (v) {
+      return presenceOnly ? (v ? 'photo' : '') : imageMarker(v);
+    });
     return {
       records: records,
-      nicknames: cleanMap(s.nicknames),
-      notes: cleanMap(s.notes),
-      images: cleanMap(s.images, function (v) {
-        return presenceOnly ? (v ? 'photo' : '') : imageMarker(v);
-      }),
+      nicknames: cleanMap(personMaps.nicknames),
+      notes: cleanMap(personMaps.notes),
+      images: cleanMap(personMaps.images),
       roleNotes: cleanMap(s.roleNotes),
       overrides: cleanMap(s.overrides),
       supersessionLinks: cleanMetaMap(s.supersessionLinks),
       movementSupersessionLinks: cleanMetaMap(s.movementSupersessionLinks),
       adminOverrides: cleanMap(s.adminOverrides),
       actingTagOverrides: cleanMap(s.actingTagOverrides),
-      colleaguesMeta: cleanMetaMap(s.colleaguesMeta),
+      colleaguesMeta: cleanMetaMap(personMaps.colleaguesMeta),
       postsMeta: cleanMetaMap(s.postsMeta),
       noticesMeta: cleanMetaMap(s.noticesMeta)
     };
@@ -194,7 +321,10 @@
     'validationIssues', 'noticeStatus', 'noticeSupersededBy'];
   var CONTENT_STRIP_META = {
     colleaguesMeta: ['version', 'imageVersion', 'imageFileId',
-                     'imageThumbFileId', 'imageHash'],
+                     'imageThumbFileId', 'imageHash',
+                     // Derived from the title prefix (Miss vs Ms): identity
+                     // noise, never a content difference.
+                     'inferredRank'],
     postsMeta: ['version', 'holder', 'since'],
     noticesMeta: ['version']
   };
@@ -483,6 +613,14 @@
                baseValues: {}, localValues: created.localValues });
       } else {
         var diff = movementPatch(b, l);
+        // Person ID re-derived from a title variant (Miss-row ID vs bare
+        // hash) is identity resolution, not a reassignment: never patch
+        // it when the bare name is the same person.
+        if (samePersonName(b.name, l.name)) {
+          delete diff.patch['Person ID'];
+          delete diff.baseValues['Person ID'];
+          delete diff.localValues['Person ID'];
+        }
         if (Object.keys(diff.patch).length) {
           push({ entityType: 'movement', entityId: id, kind: 'upsert',
                  baseVersion: b.version || 0, patch: diff.patch, label: label,
@@ -506,7 +644,10 @@
     Object.keys(names).sort().forEach(function(name) {
       var b = personView(base, name), l = personView(local, name);
       if (!b && !l) return;
-      var entityId = (l && l.personId) || (b && b.personId) || '';
+      // Existing server row identity wins: a locally re-derived ID (bare
+      // name hash) must never create a duplicate Colleagues row for a
+      // colleague who already exists under a title variant.
+      var entityId = (b && b.personId) || (l && l.personId) || '';
       if (!entityId) {
         if (stableStringify(b) !== stableStringify(l)) unsupported.push('person without ID: ' + name);
         return;
@@ -517,9 +658,11 @@
                baseValues: { Name: name }, localValues: {} });
         return;
       }
+      // Inferred Rank is derived from the title prefix: never patch it
+      // (Miss -> Unknown/Ms churn would be a spurious op every save).
       var diff = metaPatch(
         [['nickname', 'Nickname'], ['notes', 'Notes'], ['contactUrl', 'Contact URL'],
-         ['inferredRank', 'Inferred Rank'], ['imageFilename', 'Image Filename']],
+         ['imageFilename', 'Image Filename']],
         b, l);
       if (!b) { diff.patch.Name = name; diff.localValues.Name = name; }
       var photoChanged = (b ? b.imageMarker : '') !== l.imageMarker;
@@ -530,6 +673,16 @@
       }
       if (photoChanged) {
         var body = options.imageBodies ? options.imageBodies[name] : undefined;
+        if (body === undefined && options.imageBodies) {
+          // Caller may key bodies by a title variant of the bare name.
+          var bodyKeys = Object.keys(options.imageBodies);
+          for (var bk = 0; bk < bodyKeys.length; bk++) {
+            if (samePersonName(bodyKeys[bk], name)) {
+              body = options.imageBodies[bodyKeys[bk]];
+              break;
+            }
+          }
+        }
         if (body === undefined && l.imageMarker) {
           unsupported.push('photo body unavailable: ' + name);
         } else {
@@ -764,7 +917,7 @@
         rec.version = parseInt(op.newVersion, 10) || rec.version;
         if (idx < 0) snap.records.push(rec);
       } else if (op.entityType === 'person') {
-        var name = patch.Name;
+        var name = patch.Name ? stripTitlePrefix(patch.Name) : patch.Name;
         Object.keys(snap.colleaguesMeta).forEach(function(n) {
           if (str(snap.colleaguesMeta[n].personId) === op.entityId) name = n;
         });
@@ -1003,6 +1156,11 @@
   }
 
   var api = {
+    stripTitlePrefix: stripTitlePrefix,
+    barePersonName: barePersonName,
+    personIdentityKey: personIdentityKey,
+    samePersonName: samePersonName,
+    canonicalPersonMaps: canonicalPersonMaps,
     hashText: hashText,
     imageMarker: imageMarker,
     stableStringify: stableStringify,
