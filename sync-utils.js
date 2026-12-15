@@ -125,6 +125,275 @@
       .replace(/[^a-z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
   }
 
+  // ---- departure movements -------------------------------------------------
+  // Retirement / Resignation / Transfer-out is a movement TYPE, not a
+  // destination post. Legacy rows encoded it as to_post/to_dept =
+  // 'Resignation' etc.; recognise those everywhere (validation, display,
+  // snapshot) so conflicts clear before the GAS migration converts them.
+  var DEPARTURE_REASONS = ['Retirement', 'Resignation', 'Transfer-out'];
+  function departureReasonFromValue(v) {
+    var k = str(v).toLowerCase().replace(/[^a-z\u4e00-\u9fff]+/g, '');
+    if (k === 'retirement' || k === 'retire' || k === 'retired' || k === '退休') return 'Retirement';
+    if (k === 'resignation' || k === 'resign' || k === 'resigned' || k === '辭職' || k === '辞职') return 'Resignation';
+    if (k === 'transferout' || k === 'transferredout' || k === '調出' || k === '调出') return 'Transfer-out';
+    return '';
+  }
+  function normaliseDepartureReason(v) { return departureReasonFromValue(v); }
+  // Resolve {movementType, departureReason} from any record shape,
+  // including legacy fake-post rows. Explicit type/reason wins; a legacy
+  // to_post/to_dept reason value implies Departure.
+  function departureInfo(r) {
+    r = r || {};
+    var reason = normaliseDepartureReason(r.departureReason || r.DepartureReason || '');
+    var type = str(r.movementType || r.MovementType || '').trim().toLowerCase();
+    if (!reason) {
+      reason = departureReasonFromValue(r.to_post) ||
+               departureReasonFromValue(r.to_dept) || '';
+      if (reason) type = 'departure';
+    }
+    if (type === 'departure') return { movementType: 'Departure', departureReason: reason };
+    return { movementType: 'Posting', departureReason: '' };
+  }
+  function isDepartureRecord(r) { return departureInfo(r).movementType === 'Departure'; }
+
+  // ---- remark-only departures ---------------------------------------------
+  // In GLD posting notices a resigning/retiring colleague often has NO line
+  // of their own: they appear only in the successor's Remarks, e.g.
+  // "vice Ms X who resigned", "to replace Mr Y on his retirement". The
+  // deterministic parser below synthesises the missing Departure record.
+  // It is deliberately conservative: a courtesy title must name the
+  // predecessor, an explicit resign/retire/transfer-out status must be
+  // tied to that name, and a bare "vice Ms X" (acting arrangement / swap,
+  // as in PN 9/2026) never creates a departure.
+  var REMARK_TITLE = '(Miss|Ms|Mrs|Mr|Dr|Madam)\\.?';
+  // HK name forms: "WONG Ka-yan", "WONG Ka-yan, Karen", "Chan Wai-man",
+  // "CHAN T. M.". Given-name tokens are capitalised words / initials; the
+  // status words that follow are lowercase, so the match stops before them.
+  var REMARK_NAME = "([A-Z][A-Za-z'\\u2019-]*(?:\\s+(?:[A-Z][a-z]+(?:-[a-z]+)?|[A-Z]\\.)){1,3}" +
+    "(?:,\\s*[A-Z][a-z]+)?)";
+  var REMARK_STATUS =
+    '(resignation|resign(?:s|ed|ing)?|retirement|retir(?:e|es|ed|ing)|' +
+    'transfer[- ]out|transfer(?:s|red|ring)?\\s+out|posted\\s+out|' +
+    '(?:tendered|submitted)\\s+(?:her|his|their)\\s+resignation)';
+  var REMARK_NAME_STOP = { on: 1, upon: 1, following: 1, after: 1, who: 1,
+    consequent: 1, due: 1, whose: 1, vice: 1, replace: 1, replacing: 1,
+    her: 1, his: 1, their: 1, has: 1, have: 1, had: 1, will: 1, is: 1,
+    was: 1, to: 1, be: 1, resignation: 1, retirement: 1, resigned: 1,
+    retired: 1, resigning: 1, retiring: 1, transferred: 1, transfer: 1 };
+
+  function departureReasonFromStatusText(s) {
+    var t = str(s).toLowerCase();
+    if (/transfer|posted\s+out/.test(t)) return 'Transfer-out';
+    if (/resign/.test(t)) return 'Resignation';
+    if (/retir/.test(t)) return 'Retirement';
+    return '';
+  }
+
+  function cleanRemarkName(raw) {
+    var parts = str(raw).trim().replace(/\s+/g, ' ').split(' ');
+    // The mention regex is case-insensitive (for the keywords), so its
+    // name group can over-consume connector words ("CHAN Tai-man on
+    // his" before "retirement"). A real name is surname + given name(s);
+    // truncate at the first connector/status word from the third token.
+    for (var i = 2; i < parts.length; i++) {
+      if (REMARK_NAME_STOP[parts[i].toLowerCase().replace(/,$/, '')]) {
+        parts = parts.slice(0, i);
+        break;
+      }
+    }
+    return parts.join(' ').replace(/,$/, '').trim();
+  }
+
+  var MONTHS = { january: 1, february: 2, march: 3, april: 4, may: 5,
+    june: 6, july: 7, august: 8, september: 9, october: 10, november: 11,
+    december: 12, jan: 1, feb: 2, mar: 3, apr: 4, jun: 6, jul: 7, aug: 8,
+    sep: 9, sept: 9, oct: 10, nov: 11, dec: 12 };
+  function formatDmy(d, m, y) {
+    d = parseInt(d, 10); m = parseInt(m, 10); y = parseInt(y, 10);
+    if (!(d >= 1 && d <= 31 && m >= 1 && m <= 12 && y >= 1900 && y <= 2100)) return '';
+    var dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCDate() !== d || dt.getUTCMonth() !== m - 1) return '';
+    return ('0' + d).slice(-2) + '.' + ('0' + m).slice(-2) + '.' + y;
+  }
+  // Date explicitly tied to the departure ("retired on 1.4.2027",
+  // "with effect from 1 April 2027", "(resigned 31.3.2027)"). Only the
+  // clause around the status is searched, so the successor's own line
+  // date elsewhere in the remark is never borrowed as a stated date.
+  function extractRemarkDepartureDate(afterStatus, wholeClause) {
+    var texts = [str(afterStatus).slice(0, 90), str(wholeClause)];
+    for (var i = 0; i < texts.length; i++) {
+      var t = texts[i];
+      var m = t.match(/(?:\bon\b|\bfrom\b|with\s+effect\s+from|effective(?:\s+from)?|w\.e\.f\.?|\(|,)\s*(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4})/i) ||
+              (i === 0 ? t.match(/^\s*(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4})/) : null);
+      if (m) { var dmy = formatDmy(m[1], m[2], m[3]); if (dmy) return dmy; }
+      m = t.match(/(?:\bon\b|\bfrom\b|with\s+effect\s+from|effective(?:\s+from)?|w\.e\.f\.?|\(|,)\s*(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)\s+(\d{4})/i);
+      if (m && MONTHS[m[2].toLowerCase()]) {
+        var dmy2 = formatDmy(m[1], MONTHS[m[2].toLowerCase()], m[3]);
+        if (dmy2) return dmy2;
+      }
+      m = t.match(/(?:\bon\b|\bfrom\b|with\s+effect\s+from|effective(?:\s+from)?|w\.e\.f\.?|\(|,)\s*([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})/i);
+      if (m && MONTHS[m[1].toLowerCase()]) {
+        var dmy3 = formatDmy(m[2], MONTHS[m[1].toLowerCase()], m[3]);
+        if (dmy3) return dmy3;
+      }
+      // Whole-clause pass: only an explicit effective/from date counts
+      // (it may precede the status verb).
+      if (i === 0) continue;
+    }
+    return '';
+  }
+
+  // All explicit remark-only departure mentions in a remark:
+  // [{title, name, reason, date, dateStated}] — date '' when not stated.
+  function parseRemarkDepartureMentions(remark) {
+    var text = str(remark).trim().replace(/\s+/g, ' ');
+    if (!text) return [];
+    var mentions = [];
+    var seen = {};
+    function addMention(title, rawName, statusText, matchIndex, matchEnd) {
+      var name = cleanRemarkName(rawName);
+      var reason = departureReasonFromStatusText(statusText);
+      if (!name || !reason || !personIdentityKey(name)) return;
+      // Clause = up to the next semicolon (dates contain full stops, so
+      // '.' is not a safe clause boundary here).
+      var clauseEnd = text.indexOf(';', matchIndex);
+      if (clauseEnd === -1) clauseEnd = Math.min(text.length, matchIndex + 220);
+      var clause = text.slice(matchIndex, clauseEnd);
+      var after = text.slice(matchEnd, clauseEnd);
+      // "retirement leave" / a withdrawn resignation is not a departure.
+      if (/^\s+leave\b/i.test(after)) return;
+      if (/\b(withdrawn|cancelled|canceled|rescinded)\b/i.test(after.slice(0, 60))) return;
+      var key = personIdentityKey(name) + '|' + reason;
+      if (seen[key]) return;
+      seen[key] = 1;
+      var date = extractRemarkDepartureDate(after, clause);
+      mentions.push({
+        title: normaliseTitle(title),
+        name: stripTitlePrefix(name),
+        reason: reason,
+        date: date,
+        dateStated: !!date
+      });
+    }
+    var patterns = [
+      // "vice/replacing/in place of/succeeding Ms X who resigned",
+      // "vice Mr Y (retired on 1.4.2027)", "to replace Ms Z on her
+      // retirement", "vice Ms X, transferred out", "vice Ms X whose
+      // resignation takes effect on ...", "vice Ms X's retirement".
+      new RegExp('\\b(?:vice|replacing|replace|in\\s+place\\s+of|succeeding|succeed)\\s+' +
+        REMARK_TITLE + '\\s+' + REMARK_NAME +
+        "(?:['\\u2019]s\\s+|\\s*,?\\s*(?:who\\s+|that\\s+|\\(\\s*|whose\\s+|" +
+        '(?:on|upon|following|after|consequent\\s+upon|due\\s+to)\\s+(?:her|his|their)\\s+)?' +
+        '(?:has\\s+|have\\s+|had\\s+|will\\s+|is\\s+to\\s+|is\\s+|was\\s+|to\\s+|be\\s+)?)' +
+        REMARK_STATUS + '\\b', 'gi'),
+      // "consequent upon / following / on the resignation of Ms X"
+      new RegExp('\\b(?:the\\s+)?(resignation|retirement|transfer[- ]out)\\s+of\\s+' +
+        REMARK_TITLE + '\\s+' + REMARK_NAME, 'gi')
+    ];
+    patterns.forEach(function(re, pi) {
+      var m;
+      while ((m = re.exec(text)) !== null) {
+        if (pi === 0) addMention(m[1], m[2], m[3], m.index, m.index + m[0].length);
+        else addMention(m[2], m[3], m[1], m.index, m.index + m[0].length);
+        if (m[0].length === 0) re.lastIndex++;
+      }
+    });
+    return mentions;
+  }
+
+  function postKeyOf(post, dept) {
+    return (str(post) + '|' + str(dept)).toLowerCase().replace(/[^a-z0-9]+/g, '');
+  }
+  function dateDiffDays(a, b) {
+    var ia = normaliseDate(a), ib = normaliseDate(b);
+    var ta = Date.parse(ia + 'T00:00:00Z'), tb = Date.parse(ib + 'T00:00:00Z');
+    if (isNaN(ta) || isNaN(tb)) return Infinity;
+    return Math.abs(ta - tb) / 86400000;
+  }
+  // Is this candidate departure already recorded? Same colleague + reason
+  // and (same PN, or close date at the same/blank post, or same post
+  // within a year with no intervening posting — i.e. no rejoin between).
+  function isDuplicateDepartureRecord(candidate, records) {
+    var candKey = personIdentityKey(candidate.name);
+    var candPn = str(candidate.posting_notice).trim().toUpperCase().replace(/\s+/g, '');
+    var candPost = postKeyOf(candidate.from_post, candidate.from_dept);
+    var list = records || [];
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i] || {};
+      if (!isDepartureRecord(r)) continue;
+      if (personIdentityKey(r.name) !== candKey) continue;
+      if (departureInfo(r).departureReason !== candidate.departureReason) continue;
+      var pn = str(r.posting_notice).trim().toUpperCase().replace(/\s+/g, '');
+      if (candPn && pn && candPn === pn) return true;
+      var diff = dateDiffDays(candidate.date, r.date);
+      var rPost = postKeyOf(r.from_post, r.from_dept);
+      var samePost = !!candPost && candPost === rPost;
+      if (diff <= 62 && (samePost || !candPost || !rPost)) return true;
+      if (samePost && diff <= 366) {
+        var lo = normaliseDate(candidate.date) < normaliseDate(r.date)
+          ? normaliseDate(candidate.date) : normaliseDate(r.date);
+        var hi = lo === normaliseDate(candidate.date)
+          ? normaliseDate(r.date) : normaliseDate(candidate.date);
+        var rejoined = list.some(function(x) {
+          return x && !isDepartureRecord(x) &&
+            personIdentityKey(x.name) === candKey &&
+            normaliseDate(x.date) > lo && normaliseDate(x.date) < hi;
+        });
+        if (!rejoined) return true;
+      }
+    }
+    return false;
+  }
+
+  // Augment extracted AI rows with synthesised Departure records for
+  // predecessors named only in a successor's remark. The successor row is
+  // returned unchanged. No synthesis when the predecessor already has a
+  // line in this batch (their own movement/departure is captured there —
+  // this is what keeps acting swaps safe) or when an equivalent departure
+  // already exists in existingRecords (re-extracting the same notice).
+  function synthesizeRemarkDepartures(rows, existingRecords) {
+    var input = (rows || []).slice();
+    var batchIdentities = {};
+    input.forEach(function(r) {
+      var k = personIdentityKey(r && r.name);
+      if (k) batchIdentities[k] = 1;
+    });
+    var known = (existingRecords || []).slice();
+    var out = [];
+    input.forEach(function(row) {
+      out.push(row);
+      if (!row || isDepartureRecord(row)) return;
+      if (!str(row.to_post).trim()) return; // successor must fill a post
+      parseRemarkDepartureMentions(row.remark).forEach(function(men) {
+        if (batchIdentities[personIdentityKey(men.name)]) return;
+        var pn = str(row.posting_notice).trim();
+        var date = men.date || str(row.date).trim();
+        var candidate = {
+          title: men.title,
+          name: men.name,
+          from_post: str(row.to_post).trim(),
+          from_dept: str(row.to_dept).trim(),
+          to_post: '',
+          to_dept: '',
+          movementType: 'Departure',
+          departureReason: men.reason,
+          date: date,
+          posting_notice: pn,
+          remark: 'Extracted from remarks of PN ' + (pn || '(unknown)') +
+            (men.dateStated
+              ? ': "' + str(row.remark).trim() + '"'
+              : '; departure date not stated, assumed successor effective date. ' +
+                'Original remark: "' + str(row.remark).trim() + '"')
+        };
+        if (isDuplicateDepartureRecord(candidate, known) ||
+            isDuplicateDepartureRecord(candidate, out)) return;
+        out.push(candidate);
+        known.push(candidate);
+      });
+    });
+    return out;
+  }
+
   function samePersonName(a, b) {
     var ka = personIdentityKey(a), kb = personIdentityKey(b);
     return !!ka && ka === kb;
@@ -158,6 +427,8 @@
 
   function normaliseRecord(r) {
     r = r || {};
+    var dep = departureInfo(r);
+    var isDep = dep.movementType === 'Departure';
     var remarkType = str(r.remarkType || r.parsedRemarkType || r.remark_type || '');
     var validationIssues = normaliseIssues(r.validationIssues);
     return {
@@ -167,8 +438,16 @@
       name: stripTitlePrefix(r.name),
       from_post: str(r.from_post),
       from_dept: str(r.from_dept),
-      to_post: str(r.to_post),
-      to_dept: str(r.to_dept),
+      // A departure has no destination: legacy fake post/dept values
+      // ('Resignation' as To Post) canonicalise away here.
+      to_post: isDep ? '' : str(r.to_post),
+      to_dept: isDep ? '' : str(r.to_dept),
+      movementType: dep.movementType,
+      departureReason: dep.departureReason,
+      // Presence of the property in the source means the server snapshot
+      // carried the MovementType column (new GAS); absent = old GAS, do
+      // not patch MovementType/DepartureReason (batch would be rejected).
+      departureSupported: r.movementType !== undefined || r.MovementType !== undefined,
       date: normaliseDate(r.dateISO || r.date),
       remark: str(r.remark),
       posting_notice: str(r.posting_notice),
@@ -185,8 +464,8 @@
       personId: str(r.personId || ''),
       fromPostId: str(r.fromPostId || ''),
       fromDeptId: str(r.fromDeptId || ''),
-      toPostId: str(r.toPostId || ''),
-      toDeptId: str(r.toDeptId || ''),
+      toPostId: isDep ? '' : str(r.toPostId || ''),
+      toDeptId: isDep ? '' : str(r.toDeptId || ''),
       noticeId: str(r.noticeId || ''),
       version: parseInt(r.version, 10) || 0
     };
@@ -209,8 +488,8 @@
   // (screenshot 2026-12-15). Title is likewise display-only: name is
   // already bare here.
   var MOVEMENT_CORE_FIELDS = ['name', 'from_post', 'from_dept', 'to_post',
-    'to_dept', 'date', 'posting_notice', 'remark',
-    'supersededFlag', 'cancelledFlag'];
+    'to_dept', 'movementType', 'departureReason', 'date', 'posting_notice',
+    'remark', 'supersededFlag', 'cancelledFlag'];
   function movementCore(record) {
     var n = normaliseRecord(record);
     var core = {};
@@ -388,7 +667,8 @@
   // cannot string-match, and a genuinely replaced photo is caught by the
   // per-op conflict path on delta save, not by this banner.
   var CONTENT_STRIP_RECORD = ['version', 'validationStatus',
-    'validationIssues', 'noticeStatus', 'noticeSupersededBy'];
+    'validationIssues', 'noticeStatus', 'noticeSupersededBy',
+    'departureSupported'];
   var CONTENT_STRIP_META = {
     colleaguesMeta: ['version', 'imageVersion', 'imageFileId',
                      'imageThumbFileId', 'imageHash',
@@ -562,12 +842,20 @@
     ['fromPostId', 'From Post ID'], ['fromDeptId', 'From Dept ID'],
     ['toPostId', 'To Post ID'], ['toDeptId', 'To Dept ID'],
     ['noticeId', 'Notice ID'], ['sourceType', 'Source Type'],
+    ['movementType', 'MovementType'], ['departureReason', 'DepartureReason'],
     ['reviewStatus', 'Review Status'], ['validationStatus', 'Validation Status'],
     ['validationIssues', 'Validation Issues']
   ];
-  function movementPatch(baseRec, localRec) {
+  function movementPatch(baseRec, localRec, departureSupported) {
     var patch = {}, baseValues = {}, localValues = {};
     MOVEMENT_FIELDS.forEach(function(pair) {
+      // Old GAS has no MovementType/DepartureReason columns and would
+      // reject the whole batch: suppress until support is proven (base
+      // snapshot carried the column, or caller flag). The departure
+      // still saves its cleared To Post/Dept; type/reason sync after
+      // the GAS deploy + re-sync, like Title before it.
+      if (!departureSupported &&
+          (pair[1] === 'MovementType' || pair[1] === 'DepartureReason')) return;
       var b = baseRec ? baseRec[pair[0]] : '';
       var l = localRec ? localRec[pair[0]] : '';
       if (!baseRec || String(b) !== String(l)) {
@@ -709,6 +997,8 @@
       records.forEach(function(r) { if (r.id) map[r.id] = r; });
       return map;
     }
+    var departureSupported = options.departureFieldSupported === true ||
+      base.records.some(function(r) { return r.departureSupported; });
     var baseMov = byId(base.records), localMov = byId(local.records);
     function movLabel(r) {
       return r.name + (r.date ? ' ' + r.date : '') +
@@ -784,7 +1074,7 @@
       }
     });
     editedWithId.forEach(function(e) {
-      var diff = movementPatch(e.base, e.local);
+      var diff = movementPatch(e.base, e.local, departureSupported);
       if (samePersonName(e.base.name, e.local.name)) {
         delete diff.patch['Person ID'];
         delete diff.baseValues['Person ID'];
@@ -824,7 +1114,7 @@
       var occ = seenCore[coreKey] || 0;
       seenCore[coreKey] = occ + 1;
       var entityId = 'mov-' + hashText(coreKey + '|' + occ);
-      var created = movementPatch(null, l);
+      var created = movementPatch(null, l, departureSupported);
       push({ entityType: 'movement', entityId: entityId, kind: 'upsert',
              baseVersion: 0, patch: created.patch, label: movLabel(l),
              baseValues: {}, localValues: created.localValues });
@@ -845,12 +1135,12 @@
                baseVersion: b.version || 0, patch: {}, label: label,
                baseValues: { Name: b.name }, localValues: {} });
       } else if (!b && l) {
-        var created = movementPatch(null, l);
+        var created = movementPatch(null, l, departureSupported);
         push({ entityType: 'movement', entityId: id, kind: 'upsert',
                baseVersion: 0, patch: created.patch, label: label,
                baseValues: {}, localValues: created.localValues });
       } else {
-        var diff = movementPatch(b, l);
+        var diff = movementPatch(b, l, departureSupported);
         // Person ID re-derived from a title variant (Miss-row ID vs bare
         // hash) is identity resolution, not a reassignment: never patch
         // it when the bare name is the same person.
@@ -1161,6 +1451,15 @@
             if (patch[pair[0]] !== undefined) rec[pair[1]] = bool(patch[pair[0]]);
           });
         rec.version = parseInt(op.newVersion, 10) || rec.version;
+        // A patch turning the movement into a departure (or a legacy
+        // fake-post value arriving via the feed) clears the destination.
+        var depAfter = departureInfo(rec);
+        rec.movementType = depAfter.movementType;
+        rec.departureReason = depAfter.departureReason;
+        if (depAfter.movementType === 'Departure') {
+          rec.to_post = ''; rec.to_dept = ''; rec.toPostId = ''; rec.toDeptId = '';
+        }
+        if (patch.MovementType !== undefined) rec.departureSupported = true;
         if (idx < 0) snap.records.push(rec);
       } else if (op.entityType === 'person') {
         var name = patch.Name ? stripTitlePrefix(patch.Name) : patch.Name;
@@ -1382,6 +1681,54 @@
     };
   }
 
+  // ---- workbook-busy retry -------------------------------------------------
+  // GAS serialises writes with a script lock; a save that cannot get it
+  // within waitLock(30000) returns LOCK_TIMEOUT ('Workbook is busy').
+  // The holder is usually the 5-minute readable-sheet trigger, another
+  // device/tab saving, or a photo batch — all transient. Retrying the
+  // SAME payload (same batchId/operationId) is safe: GAS dedupes a
+  // batch that already landed, so a retry can never double-apply or
+  // double-bump the revision.
+  var BUSY_RETRY_DELAYS_MS = [2000, 5000, 10000];
+
+  function isWorkbookBusyResult(result) {
+    if (!result || result.success !== false) return false;
+    var text = str(result.code) + ' ' + str(result.message || result.error);
+    return /LOCK_TIMEOUT|Workbook is busy/i.test(text);
+  }
+
+  function busyExhaustedMessage(actionLabel) {
+    return '工作表忙碌（可能有其他裝置正在儲存，或背景觸發器正在更新工作表），' +
+      '已自動重試 ' + BUSY_RETRY_DELAYS_MS.length + ' 次仍未能' +
+      (actionLabel || '完成') + '。資料未被寫入，改動仍保留在本機，' +
+      '請稍等一會再按一次；如持續失敗，請檢查 Apps Script 執行記錄有否長時間執行。';
+  }
+
+  // attempt(i) must return a Promise of the parsed GAS result. Busy
+  // results are retried after each delay in options.delays (default
+  // BUSY_RETRY_DELAYS_MS); options.onRetry(retryNumber, delayMs) fires
+  // before each wait so the UI can show 等候中. Non-busy results and
+  // thrown errors pass straight through. Resolves with the final result
+  // (still busy when retries are exhausted — caller decides wording).
+  function retryOnBusy(attempt, options) {
+    options = options || {};
+    var delays = options.delays || BUSY_RETRY_DELAYS_MS;
+    var sleep = options.sleep || function(ms) {
+      return new Promise(function(resolve) { setTimeout(resolve, ms); });
+    };
+    function run(i) {
+      return Promise.resolve().then(function() { return attempt(i); })
+        .then(function(result) {
+          if (isWorkbookBusyResult(result) && i < delays.length) {
+            if (options.onRetry) options.onRetry(i + 1, delays[i]);
+            return sleep(delays[i]).then(function() { return run(i + 1); });
+          }
+          return result;
+        });
+    }
+    return run(0);
+  }
+
   // Clear user-facing wording for save failures that used to trigger the
   // silent v2 snapshot fallback. Returns '' when not one of those cases.
   function saveFailureMessage(result) {
@@ -1416,6 +1763,14 @@
     imageMarker: imageMarker,
     stableStringify: stableStringify,
     normaliseRecord: normaliseRecord,
+    DEPARTURE_REASONS: DEPARTURE_REASONS,
+    departureReasonFromValue: departureReasonFromValue,
+    normaliseDepartureReason: normaliseDepartureReason,
+    departureInfo: departureInfo,
+    isDepartureRecord: isDepartureRecord,
+    parseRemarkDepartureMentions: parseRemarkDepartureMentions,
+    isDuplicateDepartureRecord: isDuplicateDepartureRecord,
+    synthesizeRemarkDepartures: synthesizeRemarkDepartures,
     normaliseSnapshot: normaliseSnapshot,
     fingerprintSnapshot: fingerprintSnapshot,
     contentSnapshot: contentSnapshot,
@@ -1440,6 +1795,10 @@
     massDeleteBlocked: massDeleteBlocked,
     planRestore: planRestore,
     saveFailureMessage: saveFailureMessage,
+    BUSY_RETRY_DELAYS_MS: BUSY_RETRY_DELAYS_MS,
+    isWorkbookBusyResult: isWorkbookBusyResult,
+    busyExhaustedMessage: busyExhaustedMessage,
+    retryOnBusy: retryOnBusy,
     METADATA_CATEGORIES: METADATA_CATEGORIES
   };
 
