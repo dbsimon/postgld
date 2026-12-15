@@ -1749,6 +1749,23 @@
     return '';
   }
 
+
+  // Baseline content-hash state for sync shortcuts. 'match' is the ONLY
+  // state that may trust the revision early-return / changes feed /
+  // same-revision local retention. A pre-hash baseline (stored empty,
+  // e.g. created before the date-fix release) is 'unknown' and must force
+  // one full canonical sync — otherwise stale local data (shifted dates,
+  // old titles) survives forever behind a matching revision number.
+  // Stored old-format hash vs new GAS content hash = 'drift' (full sync).
+  // Remote hash missing (very old GAS) = 'unavailable' (full sync).
+  function syncHashState(storedHash, remoteHash) {
+    var stored = String(storedHash || '');
+    var remote = String(remoteHash || '');
+    if (!stored) return 'unknown';
+    if (!remote) return 'unavailable';
+    return stored === remote ? 'match' : 'drift';
+  }
+
   var api = {
     stripTitlePrefix: stripTitlePrefix,
     barePersonName: barePersonName,
@@ -1799,6 +1816,7 @@
     isWorkbookBusyResult: isWorkbookBusyResult,
     busyExhaustedMessage: busyExhaustedMessage,
     retryOnBusy: retryOnBusy,
+    syncHashState: syncHashState,
     METADATA_CATEGORIES: METADATA_CATEGORIES
   };
 
