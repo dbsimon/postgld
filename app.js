@@ -198,6 +198,63 @@ function _displayName(name) {
     var title = _personTitle(name);
     return title && bare ? title + ' ' + bare : bare;
 }
+// Departure movements (退休/辭職/調出): a type, not a destination post.
+// Legacy rows carry the reason as to_post/to_dept; recognise them so
+// lists/validation/occupancy treat them as departures immediately.
+function _departureInfo(r) {
+    if (typeof departureInfo === 'function') return departureInfo(r || {});
+    if (typeof PostgldSync !== 'undefined' && PostgldSync.departureInfo) {
+        return PostgldSync.departureInfo(r || {});
+    }
+    return { movementType: 'Posting', departureReason: '' };
+}
+function _isDeparture(r) { return _departureInfo(r).movementType === 'Departure'; }
+function _departureLabel(r) {
+    var reason = _departureInfo(r).departureReason;
+    var labels = { 'Retirement': '退休 Retirement', 'Resignation': '辭職 Resignation',
+                   'Transfer-out': '調出 Transfer-out' };
+    return labels[reason] || '離職 Departure';
+}
+function _departureBadge(r) {
+    if (!_isDeparture(r)) return '';
+    return ' <span class="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[10px] font-bold border border-amber-200 align-middle">' +
+        escapeHtml(_departureLabel(r)) + '</span>';
+}
+// Departed iff latest active movement is a departure; a later posting
+// reactivates. Returns {reason,date} or null.
+function _personDepartureStatus(name) {
+    var latest = null;
+    (records || []).forEach(function(r) {
+        if (!_samePerson(r.name, name)) return;
+        if (r.supersededFlag || r.cancelledFlag) return;
+        var dk = _cachedDateKey(r.date) || String(r.dateISO || r.date || '');
+        if (!latest || dk >= latest.dk) latest = { r: r, dk: dk };
+    });
+    if (!latest || !_isDeparture(latest.r)) return null;
+    return { reason: _departureInfo(latest.r).departureReason, date: latest.r.date || '' };
+}
+function _departureFieldSupported() {
+    var recs = (_baseSnapshot && _baseSnapshot.records) || [];
+    for (var i = 0; i < recs.length; i++) {
+        if (recs[i] && recs[i].departureSupported) return true;
+    }
+    var meta = (_lastRemoteMeta && _lastRemoteMeta.recordsById) || {};
+    var ids = Object.keys(meta);
+    for (var j = 0; j < ids.length; j++) {
+        if (meta[ids[j]] && meta[ids[j]].movementType !== undefined) return true;
+    }
+    return false;
+}
+// Canonicalise a flat record's departure fields in place (legacy
+// fake-post rows become Departure + reason, destination cleared).
+function _normaliseDepartureRecord(r) {
+    if (!r) return r;
+    var dep = _departureInfo(r);
+    r.movementType = dep.movementType;
+    r.departureReason = dep.departureReason;
+    if (dep.movementType === 'Departure') { r.to_post = ''; r.to_dept = ''; }
+    return r;
+}
 // Latest non-empty title wins on movement save / AI / import; an explicit
 // edit (allowClear) may also clear it.
 function _setPersonTitle(name, title, allowClear) {
@@ -277,6 +334,8 @@ function _localSyncSnapshot() {
         return {
             _movementId: id, name: r.name, from_post: r.from_post, from_dept: r.from_dept,
             to_post: r.to_post, to_dept: r.to_dept, date: r.date, dateISO: r.dateISO,
+            movementType: _departureInfo(r).movementType,
+            departureReason: _departureInfo(r).departureReason,
             remark: r.remark, posting_notice: r.posting_notice,
             supersededFlag: r.supersededFlag !== undefined ? r.supersededFlag : (m && m.supersededFlag),
             cancelledFlag: r.cancelledFlag !== undefined ? r.cancelledFlag : (m && m.cancelledFlag),
@@ -980,11 +1039,40 @@ function _isUnknownActionResult(result) {
     return /UNKNOWN_ACTION|不支援的操作|unknown action/i.test(text);
 }
 
+// POST to GAS with automatic retry when the workbook lock is busy
+// (LOCK_TIMEOUT). The identical payload object is resent, so batchId /
+// operationId stay the same and GAS dedupes a batch that already
+// landed — a retry can never double-apply. Throws a clear message
+// only after the retries are exhausted.
+function _postAppsScriptJson(url, payloadObj, actionLabel) {
+    var body = JSON.stringify(payloadObj);
+    function attempt() {
+        return fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' },
+            body: body, redirect: 'follow',
+            signal: AbortSignal.timeout(120000) })
+            .then(function(resp) { return resp.json().catch(function() { return {}; }); });
+    }
+    if (typeof PostgldSync === 'undefined' || !PostgldSync.retryOnBusy) {
+        return attempt();
+    }
+    return PostgldSync.retryOnBusy(attempt, {
+        onRetry: function(retryNumber, delayMs) {
+            setGdriveStatus('⏳ 工作表忙碌，等候中…（第 ' + retryNumber +
+                ' 次自動重試，約 ' + Math.round(delayMs / 1000) +
+                ' 秒後）改動保留在本機，請勿關閉分頁。', 'text-amber-600');
+            addLog('Workbook busy; auto-retry ' + retryNumber + ' in ' +
+                delayMs + 'ms (' + (actionLabel || 'POST') + ')', 'info');
+        }
+    }).then(function(result) {
+        if (PostgldSync.isWorkbookBusyResult(result)) {
+            throw new Error(PostgldSync.busyExhaustedMessage(actionLabel || '儲存'));
+        }
+        return result;
+    });
+}
+
 function _postPhotoAction(url, payload) {
-    return fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' },
-        body: JSON.stringify(payload), redirect: 'follow',
-        signal: AbortSignal.timeout(120000) })
-        .then(function(resp) { return resp.json().catch(function() { return {}; }); });
+    return _postAppsScriptJson(url, payload, '上載相片');
 }
 
 // Upload one photo straight to Drive via GAS. Returns
@@ -1314,6 +1402,7 @@ function _recordSearchText(r) {
     var bare = _bareName(r.name);
     var text = [r.name, bare, 'miss ' + bare, 'ms ' + bare, 'mrs ' + bare,
         'mr ' + bare, 'dr ' + bare, r.from_post, r.from_dept, r.to_post, r.to_dept,
+        _isDeparture(r) ? ('departure ' + _departureLabel(r) + ' ' + _departureInfo(r).departureReason) : '',
         _personMapGet(personNicknames, r.name), _personMapGet(personNotes, r.name)]
         .map(function(v) { return (v || '').toLowerCase(); }).join('\0');
     _searchTextCache.set(r, text);
@@ -2043,37 +2132,51 @@ async function fetchAppsScript(url, opts) {
         throw new Error('無效的 Apps Script URL');
     }
     fetchUrl.searchParams.append('pwd', localStorage.getItem('sys_api_pwd') || '');
-    var r;
-    try {
-        r = await fetch(fetchUrl.toString(), { redirect: 'follow', signal: AbortSignal.timeout(120000) });
-    } catch (e) {
-        if (e.name === 'TimeoutError' || e.name === 'AbortError') {
-            throw new Error('連線逾時。請檢查 Apps Script 是否已部署。');
+    async function attemptFetch() {
+        var r;
+        try {
+            r = await fetch(fetchUrl.toString(), { redirect: 'follow', signal: AbortSignal.timeout(120000) });
+        } catch (e) {
+            if (e.name === 'TimeoutError' || e.name === 'AbortError') {
+                throw new Error('連線逾時。請檢查 Apps Script 是否已部署。');
+            }
+            throw new Error('連線失敗: ' + (e.message || '網路錯誤'));
         }
-        throw new Error('連線失敗: ' + (e.message || '網路錯誤'));
+        if (!r.ok) {
+            if (r.status === 401 || r.status === 403) throw new Error('密碼錯誤或無權限 (HTTP ' + r.status + ')');
+            if (r.status === 404) throw new Error('Apps Script URL 不存在 (HTTP 404)');
+            throw new Error('伺服器錯誤 (HTTP ' + r.status + ')');
+        }
+        var rawText;
+        try {
+            rawText = await r.text();
+        } catch (e) {
+            throw new Error('無法讀取回應內容');
+        }
+        if (!rawText || rawText.trim() === '') {
+            throw new Error('Apps Script 回傳空內容');
+        }
+        try {
+            return JSON.parse(rawText);
+        } catch (e) {
+            throw new Error('回應格式錯誤 (非 JSON): ' + rawText.substring(0, 60));
+        }
     }
-    if (!r.ok) {
-        if (r.status === 401 || r.status === 403) throw new Error('密碼錯誤或無權限 (HTTP ' + r.status + ')');
-        if (r.status === 404) throw new Error('Apps Script URL 不存在 (HTTP 404)');
-        throw new Error('伺服器錯誤 (HTTP ' + r.status + ')');
-    }
-
-    var rawText;
-    try {
-        rawText = await r.text();
-    } catch (e) {
-        throw new Error('無法讀取回應內容');
-    }
-
-    if (!rawText || rawText.trim() === '') {
-        throw new Error('Apps Script 回傳空內容');
-    }
-
-    var json;
-    try {
-        json = JSON.parse(rawText);
-    } catch (e) {
-        throw new Error('回應格式錯誤 (非 JSON): ' + rawText.substring(0, 60));
+    // Sync reads retry automatically while the workbook lock is busy
+    // (e.g. first-request migration or the readable-sheet trigger).
+    var json = (typeof PostgldSync !== 'undefined' && PostgldSync.retryOnBusy)
+        ? await PostgldSync.retryOnBusy(attemptFetch, {
+            onRetry: function(retryNumber, delayMs) {
+                setGdriveStatus('⏳ 工作表忙碌，等候中…（第 ' + retryNumber +
+                    ' 次自動重試同步，約 ' + Math.round(delayMs / 1000) +
+                    ' 秒後）請勿關閉分頁。', 'text-amber-600');
+                addLog('Workbook busy on sync GET; auto-retry ' + retryNumber +
+                    ' in ' + delayMs + 'ms', 'info');
+            }
+        })
+        : await attemptFetch();
+    if (typeof PostgldSync !== 'undefined' && PostgldSync.isWorkbookBusyResult(json)) {
+        throw new Error(PostgldSync.busyExhaustedMessage('同步'));
     }
 
     if (json && json.success === false && !(opts && opts.allowErrorJson)) {
@@ -2545,6 +2648,7 @@ function _cloudSnapshotForConflict(entry) {
             fromPostId: server['From Post ID'], fromDeptId: server['From Dept ID'],
             toPostId: server['To Post ID'], toDeptId: server['To Dept ID'],
             noticeId: server['Notice ID'],
+            movementType: server.MovementType, departureReason: server.DepartureReason,
             supersededFlag: server.Superseded, cancelledFlag: server.Cancelled,
             actingFlag: server['Acting Flag'], version: entry.conflict.serverVersion
         }));
@@ -2618,13 +2722,12 @@ async function resolveOpConflict(index, choice) {
     delete rebased.label; delete rebased.baseValues; delete rebased.localValues;
     var actor = _actorIdentity();
     try {
-        var resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' },
-            body: JSON.stringify({ pwd: localStorage.getItem('sys_api_pwd') || '',
-                schemaVersion: 3, action: 'applyOps', batchId: _newOperationId(),
-                actorId: actor.actorId, actorName: actor.actorName,
-                baseRevision: _tabBaseRevision, ops: [rebased], auditEvents: [] }),
-            redirect: 'follow', signal: AbortSignal.timeout(120000) });
-        var result = await resp.json().catch(function() { return {}; });
+        var result = await _postAppsScriptJson(url, {
+            pwd: localStorage.getItem('sys_api_pwd') || '',
+            schemaVersion: 3, action: 'applyOps', batchId: _newOperationId(),
+            actorId: actor.actorId, actorName: actor.actorName,
+            baseRevision: _tabBaseRevision, ops: [rebased], auditEvents: []
+        }, '儲存');
         if (!result.success || (result.conflicts && result.conflicts.length)) {
             showToast('保留本機失敗：雲端版本又再改變，請重新同步後再選。', 'error', 7000);
             return;
@@ -2668,6 +2771,7 @@ async function _tryDeltaSave(url, manualSave, options) {
     var built = PostgldSync.buildOps(_baseSnapshot, localSnap, {
         imageBodies: personImages,
         titleFieldSupported: _titleFieldSupported(),
+        departureFieldSupported: _departureFieldSupported(),
         idGen: function() { return _newOperationId(); }
     });
     // Stamp deterministic IDs assigned to legacy id-less local creations
@@ -2736,10 +2840,7 @@ async function _tryDeltaSave(url, manualSave, options) {
         baseRevision: _tabBaseRevision, ops: wireOps, auditEvents: auditEvents
     };
     if (options && options.allowMassDelete) payloadObj.allowMassDelete = true;
-    var resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' },
-        body: JSON.stringify(payloadObj), redirect: 'follow',
-        signal: AbortSignal.timeout(120000) });
-    var result = await resp.json().catch(function() { return {}; });
+    var result = await _postAppsScriptJson(url, payloadObj, '儲存');
     if (result.success === false) {
         var msg = String(result.message || result.error || '');
         var clearMsg = (typeof PostgldSync !== 'undefined')
@@ -2941,10 +3042,7 @@ async function _restoreLocalSnapshotToCloud(options) {
             movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object') ? _movementSupersessionLinks : {}
         };
         if (options.allowMassDelete) payloadObj.allowMassDelete = true;
-        const resp = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain' },
-            body: JSON.stringify(payloadObj), redirect: 'follow',
-            signal: AbortSignal.timeout(120000) });
-        const result = await resp.json().catch(() => ({}));
+        const result = await _postAppsScriptJson(url, payloadObj, '還原');
         if (result.success === false) {
             var clearMsg = (typeof PostgldSync !== 'undefined')
                 ? PostgldSync.saveFailureMessage(result) : '';
@@ -3136,7 +3234,8 @@ function readRemoteData(json) {
             toPostId:_remoteColumn(mh,['To Post ID']), toDeptId:_remoteColumn(mh,['To Dept ID']),
             noticeId:_remoteColumn(mh,['Notice ID']), sourceType:_remoteColumn(mh,['Source Type']),
             reviewStatus:_remoteColumn(mh,['Review Status']), validationStatus:_remoteColumn(mh,['Validation Status']), version:_remoteColumn(mh,['Version']),
-            validationIssues:_remoteColumn(mh,['Validation Issues']), acting:_remoteColumn(mh,['Acting Flag'])
+            validationIssues:_remoteColumn(mh,['Validation Issues']), acting:_remoteColumn(mh,['Acting Flag']),
+            movementType:_remoteColumn(mh,['MovementType','Movement Type']), departureReason:_remoteColumn(mh,['DepartureReason','Departure Reason'])
         };
         for (var mr=1; mr<movementSheet.length; mr++) {
             var row=movementSheet[mr]; if(!Array.isArray(row)) continue;
@@ -3150,6 +3249,9 @@ function readRemoteData(json) {
                 personId:String(_remoteValue(row,mi.personId)||''), fromPostId:String(_remoteValue(row,mi.fromPostId)||''),
                 fromDeptId:String(_remoteValue(row,mi.fromDeptId)||''), toPostId:String(_remoteValue(row,mi.toPostId)||''),
                 toDeptId:String(_remoteValue(row,mi.toDeptId)||''), noticeId:_nid, version:parseInt(_remoteValue(row,mi.version),10)||0 };
+            if (mi.movementType >= 0) rec.movementType = String(_remoteValue(row,mi.movementType)||'');
+            if (mi.departureReason >= 0) rec.departureReason = String(_remoteValue(row,mi.departureReason)||'');
+            _normaliseDepartureRecord(rec);
             if (rec.name) result.records.push(rec);
         }
     } else {
@@ -3628,11 +3730,34 @@ function formatPersonName(nameStr) {
     return splitPersonName(nameStr).name;
 }
 
+// Show/hide departure fields: Departure hides To Post/Dept (no
+// destination) and shows the reason selector; Posting does the reverse.
+function _syncDepartureForm(prefix) {
+    var typeEl = document.getElementById(prefix + 'MovementType');
+    var isDep = typeEl && typeEl.value === 'Departure';
+    var reasonWrap = document.getElementById(prefix + 'DepartureReasonWrap');
+    var toPostWrap = document.getElementById(prefix + 'ToPostWrap');
+    var toDeptWrap = document.getElementById(prefix + 'ToDeptWrap');
+    if (reasonWrap) reasonWrap.classList.toggle('hidden', !isDep);
+    if (toPostWrap) toPostWrap.classList.toggle('hidden', !!isDep);
+    if (toDeptWrap) toDeptWrap.classList.toggle('hidden', !!isDep);
+}
+function _readDepartureForm(prefix) {
+    var type = document.getElementById(prefix + 'MovementType')?.value || 'Posting';
+    var reason = document.getElementById(prefix + 'DepartureReason')?.value || '';
+    return type === 'Departure'
+        ? { movementType: 'Departure', departureReason: reason || 'Resignation' }
+        : { movementType: 'Posting', departureReason: '' };
+}
+
 function clearManualForm() {
     ['manualTitle','manualName','manualFromPost','manualFromDept','manualToPost','manualToDept','manualDate','manualPN','manualRemark'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.value = '';
     });
+    var mt = document.getElementById('manualMovementType');
+    if (mt) mt.value = 'Posting';
+    _syncDepartureForm('manual');
 }
 
 function addManualRecord() {
@@ -3649,9 +3774,14 @@ function addManualRecord() {
         posting_notice: (document.getElementById('manualPN')?.value || '').trim(),
         remark: (document.getElementById('manualRemark')?.value || '').trim()
     };
+    Object.assign(rec, _readDepartureForm('manual'));
+    _normaliseDepartureRecord(rec);
 
-    if (!rec.name || !rec.to_post || !rec.to_dept || !rec.date) {
-        showToast('請最少填寫姓名、現職、現部門及生效日期。', 'warning');
+    if (!rec.name || !rec.date ||
+        (rec.movementType !== 'Departure' && (!rec.to_post || !rec.to_dept))) {
+        showToast(rec.movementType === 'Departure'
+            ? '請最少填寫姓名及生效日期（離職紀錄建議填原職）。'
+            : '請最少填寫姓名、現職、現部門及生效日期。', 'warning');
         return;
     }
 
@@ -3697,7 +3827,7 @@ function addManualRecord() {
 
 function _diffFields(oldRec, newRec) {
     var fields = [];
-    var keys = ['name', 'from_post', 'from_dept', 'to_post', 'to_dept', 'date', 'posting_notice', 'remark'];
+    var keys = ['name', 'from_post', 'from_dept', 'to_post', 'to_dept', 'movementType', 'departureReason', 'date', 'posting_notice', 'remark'];
     for (var i = 0; i < keys.length; i++) {
         if ((oldRec[keys[i]] || '') !== (newRec[keys[i]] || '')) fields.push(keys[i]);
     }
@@ -3965,6 +4095,33 @@ function markCeaseActing() {
     showToast('已移除 ' + personName + ' 的署任標籤。', 'success', 4000);
 }
 
+// AI import upsert match. Departures match by colleague + reason + PN
+// (re-extracting a notice updates the departure instead of duplicating
+// it, even if the AI varies the date/from-post slightly); postings match
+// by colleague + PN + date + destination post, so two lines for the same
+// person in one notice (acting + substantive) stay separate and a
+// departure never overwrites a posting line or vice versa.
+function _findAiImportIndex(normalized) {
+    var dep = _departureInfo(normalized);
+    var pn = (normalized.posting_notice || '').trim();
+    return records.findIndex(function(r) {
+        if (!_samePerson(r.name, normalized.name)) return false;
+        var rDep = _departureInfo(r);
+        if (dep.movementType === 'Departure' || rDep.movementType === 'Departure') {
+            if (dep.movementType !== 'Departure' || rDep.movementType !== 'Departure') return false;
+            if (dep.departureReason !== rDep.departureReason) return false;
+            if (pn && (r.posting_notice || '').trim() === pn) return true;
+            return (r.date || '').trim() === (normalized.date || '').trim() &&
+                (r.from_post || '').trim().toLowerCase() ===
+                    (normalized.from_post || '').trim().toLowerCase();
+        }
+        return (r.posting_notice || '').trim() === pn &&
+            (r.date || '').trim() === (normalized.date || '').trim() &&
+            (r.to_post || '').trim().toLowerCase() ===
+                (normalized.to_post || '').trim().toLowerCase();
+    });
+}
+
 async function processPDF() {
     if (!isAdmin()) return;
     const apiKey = document.getElementById('apiKey').value.trim();
@@ -4008,6 +4165,7 @@ async function processPDF() {
             }
 
             let fileAffected = 0;
+            const normalizedRows = [];
             result.forEach(newRec => {
                 // Title (稱謂) and bare name are separate fields. The AI
                 // is asked to split them; defensively split again here if
@@ -4024,19 +4182,44 @@ async function processPDF() {
                     to_dept: (newRec.to_dept || '').trim(),
                     date: (newRec.date || '').trim(),
                     remark: (newRec.remark || '').trim(),
-                    posting_notice: (newRec.posting_notice || '').trim()
+                    posting_notice: (newRec.posting_notice || '').trim(),
+                    movementType: (newRec.movementType || newRec.movement_type || '').trim(),
+                    departureReason: (newRec.departureReason || newRec.departure_reason || '').trim()
                 };
+                // Defensive: AI may still put Resignation/Retirement in
+                // to_post/to_dept, or state it only in the remark with no
+                // destination. Canonicalise to a departure movement.
+                if (!_isDeparture(normalized) && !normalized.to_post && !normalized.to_dept) {
+                    var remarkReason = /retir/i.test(normalized.remark) ? 'Retirement'
+                        : /resign/i.test(normalized.remark) ? 'Resignation'
+                        : /transfer\s*out/i.test(normalized.remark) ? 'Transfer-out' : '';
+                    if (remarkReason) {
+                        normalized.movementType = 'Departure';
+                        normalized.departureReason = remarkReason;
+                    }
+                }
+                _normaliseDepartureRecord(normalized);
+                if (normalized.name) normalizedRows.push(normalized);
+            });
+
+            // Remark-only departures: a resigning/retiring predecessor
+            // often has no line of their own and appears only in the
+            // successor's Remarks ("vice Ms X who resigned"). The AI is
+            // asked to emit a separate Departure record; synthesise it
+            // deterministically here in case it missed it. Deduped
+            // against this batch and existing records, so re-extracting
+            // the same notice never duplicates the departure.
+            const rowsToImport = (typeof PostgldSync !== 'undefined' &&
+                    PostgldSync.synthesizeRemarkDepartures)
+                ? PostgldSync.synthesizeRemarkDepartures(normalizedRows, records)
+                : normalizedRows;
+
+            rowsToImport.forEach(normalized => {
                 if (normalized.name && normalized.title) {
                     _setPersonTitle(normalized.name, normalized.title);
                 }
 
-                if (!normalized.name) return;
-
-                const idx = records.findIndex(r =>
-                    _samePerson(r.name, normalized.name) &&
-                    (r.posting_notice || '').trim() === normalized.posting_notice &&
-                    (r.date || '').trim() === normalized.date
-                );
+                const idx = _findAiImportIndex(normalized);
 
                 if (idx > -1) {
                     if (typeof ensureRecordMeta === 'function') {
@@ -4097,7 +4280,9 @@ Rules:
 3. Title (稱謂) and Name are SEPARATE fields: put the courtesy title (Miss, Ms, Mrs, Mr, Dr, Madam) in "title" WITHOUT brackets or period, and the bare name WITHOUT any title in "name" (e.g. title="Miss", name="CHAN Wai-man"). Titles may appear as (Miss), Ms., or after the name; extract them into "title" wherever they appear. If "Name & Rank" are combined, ignore the Rank part. If there is NO title indicated for a person, assume title="Mr" (e.g. title="Mr", name="CHU Tik-lun").
 4. In older formats (e.g. 2018), "From" and "To" might be structured differently. E.g. "From: ASO(P&I)SD ", so from_post="ASO(P&I)SD", from_dept="".
 5. If someone is a "New appointee" in the From column, set from_post="New appointee" and from_dept="".
-Return ONLY a raw JSON array. Fields: title, name, from_post, from_dept, to_post, to_dept, date, remark, posting_notice. No markdown, no markdown blocks.`;
+6. Departures: if a person retires, resigns or transfers out (no destination post), set movementType="Departure" and departureReason to exactly one of "Retirement", "Resignation", "Transfer-out", with to_post="" and to_dept="". NEVER put Resignation/Retirement in to_post or to_dept. All other moves: movementType="Posting", departureReason="".
+7. Remark-only departures: in these notices every movement is a table line (Name & Rank | From | To | Date | Remarks), BUT a colleague who resigned/retired/transferred out usually has NO line of their own — their name and status appear only in the Remarks of the successor replacing them (e.g. successor remark "vice Ms X who resigned", "to replace Mr Y on his retirement", "vice Ms Z (transferred out on 15.5.2027)"). For each such predecessor, ALSO emit a separate Departure record: title and bare name split as in rule 3, movementType="Departure", departureReason matching the status word, from_post/from_dept = the successor's to_post/to_dept (the post being vacated), to_post="" and to_dept="", posting_notice = the same notice number, date = the departure date stated in the remark if present, otherwise the successor line's date. Set that record's remark to "Extracted from remarks of PN <notice no>." when the date is stated, or "Extracted from remarks of PN <notice no>; departure date not stated, assumed successor effective date." when it is not. Keep the successor's own Posting record and its remark unchanged. Do NOT emit a departure for a bare "vice Ms X" / acting / cease-acting remark with no explicit resigned/retired/transferred-out status, for leave, or when the predecessor already has their own line in the notice.
+Return ONLY a raw JSON array. Fields: title, name, from_post, from_dept, to_post, to_dept, movementType, departureReason, date, remark, posting_notice. No markdown, no markdown blocks.`;
 
     const response = await fetch('https://api.deepseek.com/v1/chat/completions', {
         method: 'POST',
@@ -4148,7 +4333,9 @@ Return ONLY a raw JSON array. Fields: title, name, from_post, from_dept, to_post
         to_dept: item.to_dept || item.toDept || '',
         date: item.date || '',
         remark: item.remark || '',
-        posting_notice: item.posting_notice || item.postingNotice || item.pn_no || item.pnNo || ''
+        posting_notice: item.posting_notice || item.postingNotice || item.pn_no || item.pnNo || '',
+        movementType: item.movementType || item.movement_type || '',
+        departureReason: item.departureReason || item.departure_reason || ''
     }));
 }
 
@@ -4429,13 +4616,15 @@ function renderDatabaseTable() {
             }
         }
         return '<tr class="hover:bg-slate-50 transition-colors' + ns + '">' +
-            '<td class="px-6 py-4 font-bold text-blue-600 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')">' + escapeHtml(_displayName(r.name)) + '</td>' +
+            '<td class="px-6 py-4 font-bold text-blue-600 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')">' + escapeHtml(_displayName(r.name)) + _departureBadge(r) + '</td>' +
             '<td class="px-6 py-4 cursor-pointer hover:text-blue-500" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.from_post) + '\', \'' + escapeJsHtml(r.from_dept) + '\')">' +
                 '<div class="font-medium">' + escapeHtml(r.from_post) + '</div><div class="text-[10px] text-slate-400 font-bold hover:underline" onclick="event.stopPropagation(); viewHistory(\'dept\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_dept) + '</div>' +
             '</td>' +
-            '<td class="px-6 py-4 cursor-pointer hover:text-blue-500" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.to_post) + '\', \'' + escapeJsHtml(r.to_dept) + '\')">' +
+            (_isDeparture(r)
+                ? '<td class="px-6 py-4"><div class="font-medium text-amber-700">' + escapeHtml(_departureLabel(r)) + '</div><div class="text-[10px] text-slate-400 font-bold">離職 Departure</div></td>'
+                : '<td class="px-6 py-4 cursor-pointer hover:text-blue-500" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.to_post) + '\', \'' + escapeJsHtml(r.to_dept) + '\')">' +
                 '<div class="font-medium text-blue-800">' + escapeHtml(r.to_post) + '</div><div class="text-[10px] text-blue-400 font-bold hover:underline" onclick="event.stopPropagation(); viewHistory(\'dept\', \'' + escapeJsHtml(r.to_dept) + '\')">' + escapeHtml(r.to_dept) + '</div>' +
-            '</td>' +
+            '</td>') +
             '<td class="px-6 py-4 text-slate-500 font-mono text-xs">' + escapeHtml(r.date) + '</td>' +
             '<td class="px-6 py-4 text-xs font-bold text-blue-500 cursor-pointer hover:underline" onclick="viewHistory(\'pn\', \'' + escapeJsHtml(r.posting_notice) + '\')">' + escapeHtml(r.posting_notice) + ' ' + _renderNoticeStatusBadge(r.posting_notice, r) + '</td>' +
             '<td class="px-6 py-4 admin-only">' + renderValidationBadge(v.severity, v.overridden) + (v.issues && v.issues.length > 0 ? '<div class="text-[10px] text-slate-600 mt-1 leading-relaxed space-y-0.5" title="' + escapeJsHtml(v.issues.map(function(iss) { return iss.message; }).join('\n')) + '">' + v.issues.map(function(iss) { return '<div>' + escapeHtml(iss.message) + '</div>'; }).join('') + '</div>' : '') + '</td>' +
@@ -4475,12 +4664,14 @@ function renderDatabaseTable() {
             var idx2 = recIndexMap.has(r2) ? recIndexMap.get(r2) : -1;
             return '<div class="p-4 space-y-3 bg-white border-b border-slate-50">' +
                 '<div class="flex justify-between items-start">' +
-                    '<div class="font-bold text-blue-600 text-base cursor-pointer" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r2.name) + '\')">' + escapeHtml(_displayName(r2.name)) + '</div>' +
+                    '<div class="font-bold text-blue-600 text-base cursor-pointer" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r2.name) + '\')">' + escapeHtml(_displayName(r2.name)) + _departureBadge(r2) + '</div>' +
                     '<div class="text-[10px] text-slate-400 font-mono">' + escapeHtml(r2.date) + '</div>' +
                 '</div>' +
                 '<div class="grid grid-cols-2 gap-2 text-sm mt-2">' +
                     '<div><div class="text-[10px] text-slate-400 mb-0.5">原職</div><div class="font-medium text-slate-700">' + escapeHtml(r2.from_post) + '</div><div class="text-[10px] font-bold text-slate-400">' + escapeHtml(r2.from_dept) + '</div></div>' +
-                    '<div><div class="text-[10px] text-blue-400 mb-0.5">現職</div><div class="font-medium text-blue-800">' + escapeHtml(r2.to_post) + '</div><div class="text-[10px] font-bold text-blue-400">' + escapeHtml(r2.to_dept) + '</div></div>' +
+                    (_isDeparture(r2)
+                        ? '<div><div class="text-[10px] text-amber-500 mb-0.5">離職</div><div class="font-medium text-amber-700">' + escapeHtml(_departureLabel(r2)) + '</div></div>'
+                        : '<div><div class="text-[10px] text-blue-400 mb-0.5">現職</div><div class="font-medium text-blue-800">' + escapeHtml(r2.to_post) + '</div><div class="text-[10px] font-bold text-blue-400">' + escapeHtml(r2.to_dept) + '</div></div>') +
                 '</div>' +
                 '<div class="flex justify-between items-center pt-3 mt-3 border-t border-slate-50">' +
                     '<div class="text-[10px] font-bold text-blue-500">' + escapeHtml(r2.posting_notice) + ' ' + _renderNoticeStatusBadge(r2.posting_notice, r2) + '</div>' +
@@ -4538,7 +4729,11 @@ function renderHistoryView() {
         }
     } else {
         var nick = _personMapGet(personNicknames, historyTarget.value);
-        focusNameEl.innerText = nick ? _displayName(historyTarget.value) + ' (' + nick + ')' : _displayName(historyTarget.value);
+        var depStatus = historyTarget.type === 'name' ? _personDepartureStatus(historyTarget.value) : null;
+        focusNameEl.innerHTML = escapeHtml(nick ? _displayName(historyTarget.value) + ' (' + nick + ')' : _displayName(historyTarget.value)) +
+            (depStatus ? ' <span class="ml-2 inline-flex items-center px-2.5 py-0.5 rounded-md bg-amber-100 text-amber-800 text-sm font-bold border border-amber-200 align-middle">' +
+                escapeHtml(_departureLabel({ movementType: 'Departure', departureReason: depStatus.reason })) +
+                (depStatus.date ? ' · ' + escapeHtml(depStatus.date) : '') + '</span>' : '');
     }
 
     var focusTypeStr = '人物歷史追蹤';
@@ -4625,10 +4820,12 @@ function renderHistoryView() {
                     '<span class="text-slate-400 mx-1">(</span><button type="button" class="text-slate-400 hover:text-blue-600 hover:underline" onclick="viewHistory(\'dept\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_dept || '-') + '</button><span class="text-slate-400 mx-1">)</span>' +
                     '<span class="mx-2 text-blue-400">→</span>' +
                 '</div>' +
-                '<div>' +
+                (_isDeparture(r)
+                    ? '<div class="font-bold text-amber-700">' + escapeHtml(_departureLabel(r)) + _departureBadge(r) + '</div>'
+                    : '<div>' +
                     '<button type="button" class="font-bold text-blue-700 hover:underline text-left" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.to_post) + '\', \'' + escapeJsHtml(r.to_dept) + '\')">' + escapeHtml(r.to_post || '-') + '</button>' +
                     '<span class="text-blue-600 mx-1">(</span><button type="button" class="text-blue-600 font-bold hover:underline" onclick="viewHistory(\'dept\', \'' + escapeJsHtml(r.to_dept) + '\')">' + escapeHtml(r.to_dept || '-') + '</button><span class="text-blue-600 mx-1">)</span>' +
-                '</div>' +
+                '</div>') +
             '</td>' +
             '<td class="px-6 py-4 text-xs font-mono">' + escapeHtml(r.date || '') + _renderDerivedStatusBadge(derivedStatuses[hi] || '') + '</td>' +
             '<td class="px-6 py-4 text-[10px] font-bold text-blue-500 cursor-pointer hover:underline" onclick="viewHistory(\'pn\', \'' + escapeJsHtml(r.posting_notice) + '\')">' + escapeHtml(r.posting_notice || '-') + ' ' + _renderNoticeStatusBadge(r.posting_notice, r) + '</td>' +
@@ -4660,7 +4857,7 @@ function _computeDerivedStatuses(filtered, targetType) {
         return d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0');
     })();
 
-    var bestPastIdx = -1, bestPastDk = '';
+    var bestPastIdx = -1, bestPastDk = '', latestDepartureDk = '';
     for (var i = 0; i < filtered.length; i++) {
         var r = filtered[i];
         var dk = _cachedDateKey(r.date) || '';
@@ -4677,12 +4874,19 @@ function _computeDerivedStatuses(filtered, targetType) {
             var cMov = _resolveCanonicalMovement(r);
             if (cMov && cMov.movementId && isMovementSupersededByLink(cMov.movementId)) continue;
         }
+        // A departure ends tenure: it is never the VALID current holder,
+        // and an earlier posting it ends is PAST.
+        if (_isDeparture(r)) {
+            if (dk > latestDepartureDk) latestDepartureDk = dk;
+            continue;
+        }
         if (dk > bestPastDk) {
             bestPastDk = dk;
             bestPastIdx = i;
         }
     }
 
+    if (latestDepartureDk && latestDepartureDk >= bestPastDk) bestPastIdx = -1;
     for (var j = 0; j < filtered.length; j++) {
         if (statusMap[j]) continue;
         if (j === bestPastIdx) {
@@ -4699,6 +4903,7 @@ function _getMemoHistoryDeptRows(deptName) {
     var latestByRole = {};
     for (var i = 0; i < records.length; i++) {
         var r = records[i];
+        if (_isDeparture(r)) continue;  // departed: not a current holder
         var d = (r.to_dept || '').trim();
         var p = (r.to_post || '').trim();
         if (d !== deptName || !p) continue;
@@ -4743,13 +4948,21 @@ async function importFromExcel(e) {
             const split = splitPersonName(item['姓名 (Name)'] || item['Name'] || item.name || '');
             const title = _normaliseTitle(item['稱謂 (Title)'] || item['Title'] || item.title || '') || split.title;
             if (split.name && title) _setPersonTitle(split.name, title);
+            var depImport = _departureInfo({
+                movementType: item['紀錄類型 (Movement Type)'] || item['MovementType'] || item.movementType || '',
+                departureReason: item['離職原因 (Departure Reason)'] || item['DepartureReason'] || item.departureReason || '',
+                to_post: item['現職 (To Post)'] || item['To Post'] || item.to_post || item.toPost || '',
+                to_dept: item['現部門 (To Dept)'] || item['To Dept'] || item.to_dept || item.toDept || ''
+            });
             return {
             title: title,
             name: split.name,
+            movementType: depImport.movementType,
+            departureReason: depImport.departureReason,
             from_post: item['原職 (From Post)'] || item['From Post'] || item.from_post || item.fromPost || '',
             from_dept: item['原部門 (From Dept)'] || item['From Dept'] || item.from_dept || item.fromDept || '',
-            to_post: item['現職 (To Post)'] || item['To Post'] || item.to_post || item.toPost || '',
-            to_dept: item['現部門 (To Dept)'] || item['To Dept'] || item.to_dept || item.toDept || '',
+            to_post: depImport.movementType === 'Departure' ? '' : (item['現職 (To Post)'] || item['To Post'] || item.to_post || item.toPost || ''),
+            to_dept: depImport.movementType === 'Departure' ? '' : (item['現部門 (To Dept)'] || item['To Dept'] || item.to_dept || item.toDept || ''),
             date: item['生效日期'] || item['Date'] || item.date || '',
             remark: item['備註 (Remark)'] || item['Remark'] || item.remark || '',
             posting_notice:
@@ -4842,11 +5055,13 @@ async function exportToExcel() {
             name: r.name || '',
             from_post: r.from_post || '',
             from_dept: r.from_dept || '',
-            to_post: r.to_post || '',
-            to_dept: r.to_dept || '',
+            to_post: _isDeparture(r) ? '' : (r.to_post || ''),
+            to_dept: _isDeparture(r) ? '' : (r.to_dept || ''),
             date: r.date || '',
             remark: r.remark || '',
-            posting_notice: r.posting_notice || r.postingNotice || r.pn_no || r.pnNo || ''
+            posting_notice: r.posting_notice || r.postingNotice || r.pn_no || r.pnNo || '',
+            movementType: _departureInfo(r).movementType,
+            departureReason: _departureInfo(r).departureReason
         }));
 
         const recordRows = normalizedRecords.map(r => ({
@@ -4857,7 +5072,9 @@ async function exportToExcel() {
             '原崗位備註': roleNotes[getRoleKey(r.from_post, r.from_dept)] || '',
             '現職 (To Post)': r.to_post,
             '現部門 (To Dept)': r.to_dept,
-            '現崗位備註': roleNotes[getRoleKey(r.to_post, r.to_dept)] || '',
+            '現崗位備註': r.movementType === 'Departure' ? '' : (roleNotes[getRoleKey(r.to_post, r.to_dept)] || ''),
+            '紀錄類型 (Movement Type)': r.movementType,
+            '離職原因 (Departure Reason)': r.departureReason,
             '生效日期': r.date,
             '備註 (Remark)': r.remark,
             'PN No.': r.posting_notice
@@ -4892,7 +5109,7 @@ async function exportToExcel() {
             const fromKey = getRoleKey(r.from_post, r.from_dept);
             const toKey = getRoleKey(r.to_post, r.to_dept);
             if (fromKey !== '||') postState.set(fromKey, { status: 'vacant', holder: '', record: r });
-            if (toKey !== '||') postState.set(toKey, { status: 'occupied', holder: r.name, record: r });
+            if (!_isDeparture(r) && toKey !== '||') postState.set(toKey, { status: 'occupied', holder: r.name, record: r });
         });
 
         const allPostKeys = new Set([...postState.keys(), ...Object.keys(roleNotes||{}), ...Object.keys(postOverrides||{})]);
@@ -4923,13 +5140,15 @@ async function exportToExcel() {
             '現職 (To Post)': '',
             '現部門 (To Dept)': '',
             '現崗位備註': '',
+            '紀錄類型 (Movement Type)': '',
+            '離職原因 (Departure Reason)': '',
             '生效日期': '',
             '備註 (Remark)': '',
             'PN No.': ''
         }]);
 
       // Convert 「生效日期」 from text into genuine Excel date cells.
-var effectiveDateColumn = 8; // Column I (after 稱謂), zero-based index 8
+var effectiveDateColumn = 10; // after 稱謂 + 紀錄類型 + 離職原因, zero-based
 var effectiveDateHeader = '生效日期';
 
 for (var i = 0; i < recordRows.length; i++) {
@@ -5025,8 +5244,14 @@ function openEditModalByName(name, pn) {
     document.getElementById('editName').value = _bareName(r.name);
     document.getElementById('editFromPost').value = r.from_post;
     document.getElementById('editFromDept').value = r.from_dept;
-    document.getElementById('editToPost').value = r.to_post;
-    document.getElementById('editToDept').value = r.to_dept;
+    var depEdit = _departureInfo(r);
+    var editTypeEl = document.getElementById('editMovementType');
+    if (editTypeEl) editTypeEl.value = depEdit.movementType;
+    var editReasonEl = document.getElementById('editDepartureReason');
+    if (editReasonEl && depEdit.departureReason) editReasonEl.value = depEdit.departureReason;
+    document.getElementById('editToPost').value = depEdit.movementType === 'Departure' ? '' : r.to_post;
+    document.getElementById('editToDept').value = depEdit.movementType === 'Departure' ? '' : r.to_dept;
+    _syncDepartureForm('edit');
     document.getElementById('editDate').value = r.date;
     document.getElementById('editPN').value = r.posting_notice;
     document.getElementById('editRemark').value = r.remark;
@@ -5050,6 +5275,8 @@ function saveEdit() {
         posting_notice: document.getElementById('editPN').value,
         remark: document.getElementById('editRemark').value
     };
+    Object.assign(newRec, _readDepartureForm('edit'));
+    _normaliseDepartureRecord(newRec);
 
     try {
         newRec.dateISO = normaliseEffectiveDate(newRec.date);
