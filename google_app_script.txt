@@ -526,7 +526,8 @@ function splitPostKey_(key) {
 
 // ---- post identity (punctuation/space-insensitive, 3.13) -----------------
 // 'ASO(A1)' in GLD and 'ASO(A)1' in GLD are one post; 'Plan D' and
-// 'PlanD' are one department. Identity = alphanumeric-only uppercase
+// 'PlanD' are one department; SO(SD) vs SO(S&D) differ (& / + kept).
+// Identity = alphanumeric+&/+ uppercase
 // of title and department, kept apart by '||' so title/department
 // boundaries cannot collide. Accented Latin and CJK letters are kept
 // so distinct Chinese titles never merge. Mirrors sync-utils.js.
@@ -534,7 +535,7 @@ function splitPostKey_(key) {
 // occupancy and readable projections use identity.
 function postIdentityPart_(value) {
   return String(value == null ? '' : value).toUpperCase()
-    .replace(/[^A-Z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+    .replace(/[^A-Z0-9&/+\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
 }
 function postIdentityKey_(key) {
   var parts = splitPostKey_(key);
@@ -4531,7 +4532,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.14-date-text',
+        version: '3.15-post-amp',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
