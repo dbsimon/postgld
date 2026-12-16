@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3u-20261216'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3u-20261216'));
+  assert.ok(bootstrap.includes("'3v-20261216'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3v-20261216'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1465,7 +1465,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3u-20261216'") && idx.includes('login-bootstrap.js?v=3u-20261216'));
+  assert.ok(boot.includes("'3v-20261216'") && idx.includes('login-bootstrap.js?v=3v-20261216'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2102,4 +2102,26 @@ test('post identity: retitle edge variant spelling is no churn; id-less variant 
   assert.ok(!built.ops.some((o) => o.entityType === 'movement' && o.kind === 'upsert'),
     'no duplicate movement create: ' + JSON.stringify(built.ops));
   assert.ok(built.unsupportedDetails.some((d) => d.kind === 'idless-movement-edit'));
+});
+
+
+test('obsolete tag: dept cards grey + pill, listings tagged, current already', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  // Helper uses the same _isPostObsolete source as the focus badge
+  // (spelling-variant / retitle-alias aware).
+  assert.ok(app.includes('function _obsoleteTagHtml(key)'));
+  assert.ok(app.includes("if (!key || key === '||' || !_isPostObsolete(key)) return '';"));
+  assert.ok(app.includes('已撤銷 (Obsolete)</span>'));
+  // Dept rows carry the flag; card greys out, holder still shown.
+  assert.ok(app.includes('clone.isObsolete = _isPostObsolete(cParts.title'));
+  assert.ok(app.includes("drObsolete ? 'bg-slate-50 border-slate-200' : 'bg-emerald-50 border-emerald-100'"));
+  assert.ok(app.includes('_obsoleteTagHtml(dr.to_post'));
+  assert.ok(app.includes('現職人員：'), 'holder info still shown on obsolete card');
+  // Database (desktop+mobile) and history route post cells tagged.
+  assert.strictEqual((app.match(/_obsoleteTagHtml\(getRoleKey\(r\.from_post/g) || []).length, 2);
+  assert.strictEqual((app.match(/_obsoleteTagHtml\(getRoleKey\(r\.to_post/g) || []).length, 2);
+  assert.ok(app.includes('_obsoleteTagHtml(getRoleKey(r2.from_post'));
+  assert.ok(app.includes('_obsoleteTagHtml(getRoleKey(r2.to_post'));
+  // Current register already flags obsolete in the name column.
+  assert.ok(app.includes('r.isDeleted') && app.includes('rc.isDeleted'));
 });
