@@ -54,13 +54,14 @@ function normalizeKey(str) {
 }
 
 // Post identity is punctuation/space-insensitive: ASO(A1) and ASO(A)1,
-// SO(SD) and SO(S&D), dept 'Plan D' and 'PlanD' are one post for
-// C01/C02/C03/C07. Identity part = alphanumeric-only uppercase (accented
+// ASO(P&IA) and ASO(P&I)A, dept 'Plan D' and 'PlanD' are one post for
+// C01/C02/C03/C07; SO(SD) vs SO(S&D) are different posts (& / + kept).
+// Identity part = alphanumeric+&/+ uppercase (accented
 // Latin / CJK letters kept). Keep in sync with sync-utils.js
 // postIdentityPart. Issue messages keep the recorded spelling.
 function postIdentityPart(value) {
   return String(value || '').toUpperCase()
-    .replace(/[^A-Z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+    .replace(/[^A-Z0-9&/+\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
 }
 
 // ---- post-retitle links ----------------------------------------------------
