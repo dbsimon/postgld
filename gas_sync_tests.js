@@ -372,7 +372,7 @@ test('GAS doPost restoreSnapshot saves canonical Movements, Notices, Colleagues,
   const movData = ss.getSheetByName('Movements').getDataRange().getValues();
   assert.strictEqual(movData.length, 2);
   assert.strictEqual(movData[1][0], 'm1');
-  assert.ok(movData[1][6] instanceof Date);
+  assert.strictEqual(movData[1][6], '01.12.2026', 'Effective Date stored as dd.MM.yyyy text (3.14), not a serial Date');
 
   // Verify Colleagues notes and image chunk 1 preserved
   const colData = ss.getSheetByName('Colleagues').getDataRange().getValues();
@@ -1000,7 +1000,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.13-post-identity');
+  assert.strictEqual(ping.version, '3.14-date-text');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1715,7 +1715,7 @@ test('ID backfill: blank/duplicate IDs in all masters get UUIDs, idempotent', ()
   assert.deepStrictEqual(mov.getDataRange().getValues().slice(1).map((r) => r[0]), ids);
   // Ping reports the new version.
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.13-post-identity');
+  assert.strictEqual(ping.version, '3.14-date-text');
 });
 
 test('busy: readable trigger skips when lock held, keeps dirty flag, tryLock(0)', () => {
@@ -1840,7 +1840,7 @@ test('departure migration: legacy fake-post rows converted, idempotent, revision
   const mig2 = sandbox.migrateToSchemaV3_();
   assert.strictEqual(mig2.departuresConverted, 0);
   assert.strictEqual(parseInt(scriptProperties.WORKBOOK_REVISION, 10), revBefore + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.13-post-identity');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.14-date-text');
 });
 
 test('departure applyOps: type/reason patch stored, destination cleared server-side', () => {
@@ -1870,10 +1870,10 @@ test('date-fix: Date cells serialise as local dd.MM.yyyy, manual edit changes ha
   const mov = ss.getSheetByName('Movements');
   mov.getRange(2, 7, 1, 1).setValue(new Date(2027, 3, 1));
   const canon = get(sandbox, { mode: 'canonical' });
-  assert.strictEqual(canon.Movements[1][6], '1.4.2027',
+  assert.strictEqual(canon.Movements[1][6], '01.04.2027',
     'canonical GET must not emit a UTC instant for a date-only cell');
   const snap = get(sandbox, { mode: 'snapshot' });
-  assert.strictEqual(snap.Movements[1][6], '1.4.2027');
+  assert.strictEqual(snap.Movements[1][6], '01.04.2027');
   assert.ok(canon.snapshotHash && snap.snapshotHash);
   assert.strictEqual(canon.snapshotHash, snap.snapshotHash);
   const revBefore = get(sandbox, { mode: 'revision' });
@@ -1885,7 +1885,169 @@ test('date-fix: Date cells serialise as local dd.MM.yyyy, manual edit changes ha
   assert.strictEqual(revAfter.revision, rev, 'manual edit does not bump revision');
   assert.notStrictEqual(revAfter.snapshotHash, revBefore.snapshotHash,
     'manual Sheet edit detected by content hash');
-  assert.strictEqual(get(sandbox, { mode: 'canonical' }).Movements[1][6], '8.4.2027');
+  assert.strictEqual(get(sandbox, { mode: 'canonical' }).Movements[1][6], '08.04.2027');
+});
+
+test('date-text 3.14: text + Date-cell round-trip x3, ISO patch stores text, restore stores text', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  let rev = seedMovements(sandbox, 2);
+  const mov = ss.getSheetByName('Movements');
+  // m0: canonical text cell (post-correction state). m1: legacy serial
+  // Date cell (applyOps ISO patch parsed by Sheets pre-3.14).
+  mov.getRange(2, 7, 1, 1).setValue('18.04.2023');
+  mov.getRange(3, 7, 1, 1).setValue(new Date(2023, 3, 18));
+  let version = { m0: 1, m1: 1 };
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const snap = get(sandbox, { mode: 'snapshot' });
+    assert.strictEqual(snap.Movements[1][6], '18.04.2023', 'text GET cycle ' + cycle);
+    assert.strictEqual(snap.Movements[2][6], '18.04.2023', 'Date-cell GET cycle ' + cycle);
+    // Unrelated edits only (name/title-style + validation): the date
+    // must not move, and the Date cell freezes to text on first touch.
+    const res = post(sandbox, {
+      pwd: 'XXXX', schemaVersion: 3, action: 'applyOps',
+      batchId: 'date-rt-' + cycle, baseRevision: rev,
+      ops: [
+        { opId: 'rt0-' + cycle, entityType: 'movement', entityId: 'm0',
+          kind: 'upsert', baseVersion: version.m0,
+          patch: { 'Validation Issues': 'note ' + cycle } },
+        { opId: 'rt1-' + cycle, entityType: 'movement', entityId: 'm1',
+          kind: 'upsert', baseVersion: version.m1,
+          patch: { Name: 'Mr BBB Ken ' + cycle } }
+      ]
+    });
+    assert.strictEqual(res.success, true, JSON.stringify(res));
+    assert.strictEqual(res.conflicts.length, 0, JSON.stringify(res.conflicts));
+    rev = res.revision;
+    res.applied.forEach((a) => { version[a.entityId] = a.newVersion; });
+    const grid = mov.getDataRange().getValues();
+    assert.strictEqual(grid[1][6], '18.04.2023', 'text cell stays text cycle ' + cycle);
+    assert.strictEqual(grid[2][6], '18.04.2023', 'Date cell frozen to same-date text cycle ' + cycle);
+    assert.strictEqual(typeof grid[2][6], 'string');
+  }
+  // Explicit date edit: ISO patch must store dd.MM.yyyy text, not a
+  // string Sheets would parse into a serial cell.
+  const edit = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'applyOps',
+    batchId: 'date-edit-1', baseRevision: rev,
+    ops: [{ opId: 'de1', entityType: 'movement', entityId: 'm0',
+      kind: 'upsert', baseVersion: version.m0,
+      patch: { 'Effective Date': '2023-04-19' } }]
+  });
+  assert.strictEqual(edit.success, true, JSON.stringify(edit));
+  rev = edit.revision;
+  assert.strictEqual(mov.getDataRange().getValues()[1][6], '19.04.2023');
+  // Same-date patch in another format is a no-op (no version bump).
+  const noop = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'applyOps',
+    batchId: 'date-noop-1', baseRevision: rev,
+    ops: [{ opId: 'dn1', entityType: 'movement', entityId: 'm0',
+      kind: 'upsert', baseVersion: 999,
+      patch: { 'Effective Date': '19.04.2023' } }]
+  });
+  assert.strictEqual(noop.success, true, JSON.stringify(noop));
+  assert.strictEqual(noop.applied[0].noop, true, 'format-only date patch is a no-op');
+  // New movement via applyOps (AI/manual import shape): ISO in, text stored.
+  const create = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'applyOps',
+    batchId: 'date-new-1', baseRevision: rev,
+    ops: [{ opId: 'dnew1', entityType: 'movement', entityId: 'm-new',
+      kind: 'upsert', baseVersion: 0,
+      patch: { Name: 'Mr NEW Guy', 'From Post': 'ASO', 'From Dept': 'GLD',
+        'To Post': 'SO', 'To Dept': 'GLD', 'Effective Date': '2023-04-18',
+        'PN No.': '1/2023' } }]
+  });
+  assert.strictEqual(create.success, true, JSON.stringify(create));
+  const grid2 = mov.getDataRange().getValues();
+  const newRow = grid2.find((r) => r[0] === 'm-new');
+  assert.strictEqual(newRow[6], '18.04.2023', 'new movement date stored as text');
+  // Restore payload carrying ISO + dmy dates stores text both ways.
+  const rows = [MOV_HEADERS.slice()];
+  const r0 = movementRow(0); r0[6] = '2023-04-18'; rows.push(r0);
+  const r1 = movementRow(1); r1[6] = '18.4.2023'; rows.push(r1);
+  const restore = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'restoreSnapshot',
+    confirm: 'RESTORE', baseRevision: create.revision,
+    sheets: { Movements: rows }
+  });
+  assert.strictEqual(restore.success, true, JSON.stringify(restore));
+  const grid3 = mov.getDataRange().getValues();
+  assert.strictEqual(grid3[1][6], '18.04.2023', 'restore ISO -> text');
+  assert.strictEqual(grid3[2][6], '18.04.2023', 'restore dmy -> padded text');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.14-date-text');
+});
+
+test('date-text 3.14: retitle link EffectiveDate stored text, read back ISO', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  const rev = seedMovements(sandbox, 1);
+  const res = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'applyOps',
+    batchId: 'link-date-1', baseRevision: rev,
+    ops: [{ opId: 'ld1', entityType: 'link',
+      entityId: 'post-retitle|ASO%7C%7CJudiciary|ASO%7C%7CJud',
+      kind: 'upsert', baseVersion: 0,
+      patch: { Kind: 'post-retitle', FromId: 'ASO||Judiciary',
+        ToId: 'ASO||Jud', EffectiveDate: '2026-09-11' } }]
+  });
+  assert.strictEqual(res.success, true, JSON.stringify(res));
+  const links = ss.getSheetByName('Links').getDataRange().getValues();
+  const linkRow = links.find((r) => r[1] === 'post-retitle');
+  assert.strictEqual(linkRow[10], '11.09.2026', 'stored as dd.MM.yyyy text');
+  const snap = get(sandbox, { mode: 'snapshot' });
+  assert.strictEqual(
+    snap.postRetitleLinks['ASO||Judiciary'].effectiveDate, '2026-09-11',
+    'frontend contract stays ISO');
+  const snapLink = snap.Links.find((r) => r[1] === 'post-retitle');
+  assert.strictEqual(snapLink[10], '11.09.2026', 'snapshot Links serialised as text');
+});
+
+test('records-reconcile 3.14: label-mismatch second pass (retitle spelling)', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  const rev = seedMovements(sandbox, 3);
+  const mov = ss.getSheetByName('Movements');
+  let grid = mov.getDataRange().getValues();
+  const hdr = grid[0];
+  const col = (h) => hdr.indexOf(h);
+  function setMov(rowIdx, fields) {
+    const row = grid[rowIdx].slice();
+    Object.keys(fields).forEach((h) => { row[col(h)] = fields[h]; });
+    mov.getRange(rowIdx + 1, 1, 1, row.length).setValues([row]);
+  }
+  // PN 1/2023 shape: Movements ASO(E1) vs Records ASO(CS), date -1.
+  setMov(1, { Name: 'Mr KWAN Ting-kin', 'From Post': 'ASO(E1)', 'From Dept': 'CSD',
+    'To Post': 'ASO(PM-2)', 'To Dept': 'GLD', 'Effective Date': '17.04.2023',
+    'PN No.': '1/2023' });
+  // Same name+PN but no same-side endpoint match and delta +1: stays manual.
+  setMov(2, { Name: 'Ms MAN Wai-yin', 'From Post': 'ASO', 'From Dept': 'C&ED',
+    'To Post': 'ASO(Adm)', 'To Dept': 'C&ED', 'Effective Date': '11.04.2021',
+    'PN No.': '2/2021' });
+  // Label mismatch but delta 0: not the ratchet, never touched.
+  setMov(3, { Name: 'Mr CHU Tik-lun', 'From Post': 'ASO', 'From Dept': 'HyD',
+    'To Post': 'ASO', 'To Dept': 'Judiciary', 'Effective Date': '23.09.2019',
+    'PN No.': '14/2019' });
+  const rec = ss.insertSheet('Records');
+  const REC_HDR = ['姓名 (Name)','原職 (From Post)','原部門 (From Dept)','原崗位備註',
+    '現職 (To Post)','現部門 (To Dept)','現崗位備註','生效日期','備註 (Remark)','PN No.'];
+  rec.getRange(1, 1, 4, 10).setValues([REC_HDR,
+    ['Mr KWAN Ting-kin','ASO(CS)','CSD','','ASO(PM-2)','GLD','','18.4.2023','','1/2023'],
+    ['Ms MAN Wai-yin','ASO(Adm)','C&ED','','SO','AMS','','12.4.2021','','2/2021'],
+    ['Mr CHU Tik-lun','ASO','HyD','','ASO','JUD','','23.9.2019','','14/2019']
+  ]);
+  const cmp = post(sandbox, { pwd: 'XXXX', schemaVersion: 3, action: 'compareRecords' });
+  assert.strictEqual(cmp.success, true, JSON.stringify(cmp));
+  assert.strictEqual(cmp.labelMismatchMatched, 1, JSON.stringify(cmp));
+  assert.strictEqual(cmp.matchedDifferingDate, 1);
+  assert.ok(cmp.differingSample.some((d) => d.matchKind === 'label-mismatch' &&
+    d.movementsDate === '17.04.2023' && d.recordsDate === '18.04.2023'));
+  const applied = post(sandbox, { pwd: 'XXXX', schemaVersion: 3,
+    action: 'applyRecordsDates', confirm: 'APPLY_RECORDS_DATES',
+    actorName: 'Simon', batchId: 'rec-label-1' });
+  assert.strictEqual(applied.success, true, JSON.stringify(applied));
+  assert.strictEqual(applied.changed, 1);
+  grid = mov.getDataRange().getValues();
+  assert.strictEqual(grid[1][col('Effective Date')], '18.04.2023', 'label-mismatch row corrected');
+  assert.strictEqual(grid[2][col('Effective Date')], '11.04.2021', 'no-endpoint-match row untouched');
+  assert.strictEqual(grid[3][col('Effective Date')], '23.09.2019', 'delta-0 row untouched');
+  assert.strictEqual(applied.revision, rev + 1);
 });
 
 test('records-reconcile: compare matching, delta distribution, ambiguous skip, idempotent apply', () => {
@@ -1982,7 +2144,7 @@ test('records-reconcile: compare matching, delta distribution, ambiguous skip, i
   assert.strictEqual(again.success, true);
   assert.strictEqual(again.changed, 0);
   assert.strictEqual(again.revision, rev + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.13-post-identity');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.14-date-text');
 });
 
 test('records-reconcile: missing Records tab and header mismatch are clear errors', () => {
@@ -2029,7 +2191,7 @@ test('validation dismissal: link op stored, canonical returns it, un-ignore/re-i
   canonical = get(sandbox, { mode: 'canonical' });
   assert.ok(canonical.validationDismissals['m0|C07|abc123'],
     'dismissal survives restore link rebuild');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.13-post-identity');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.14-date-text');
 });
 
 test('post retitle: link stored, canonical returns it, cycle rejected, unlink/resurrect, restore preserves', () => {
@@ -2066,7 +2228,7 @@ test('post retitle: link stored, canonical returns it, cycle rejected, unlink/re
   assert.deepStrictEqual(r4.conflicts, [], JSON.stringify(r4));
   canonical = get(sandbox, { mode: 'canonical' });
   assert.ok(canonical.postRetitleLinks[oldKey], 're-link resurrects');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.13-post-identity');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.14-date-text');
 });
 
 test('post identity: readable sheets merge variants; punct retitle no-op; duplicate post guard', () => {
@@ -2167,7 +2329,7 @@ test('post identity: readable sheets merge variants; punct retitle no-op; duplic
   assert.strictEqual(cycle.conflicts[0].reason, 'post-retitle-cycle');
   canonical = get(sandbox, { mode: 'canonical' });
   assert.strictEqual(canonical.postRetitleLinks[oldKey].retitledToKey, newKey);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.13-post-identity');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.14-date-text');
 });
 
 test('post identity: Current View holder fallback merges variant Posts rows', () => {
