@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Posting Manager</title>
     <link rel="preconnect" href="https://cdn.tailwindcss.com" crossorigin>
-    <link rel="stylesheet" href="styles.css?v=3t-20261216">
+    <link rel="stylesheet" href="styles.css?v=3u-20261216">
 </head>
 <body class="bg-slate-50 min-h-screen" style="overflow:hidden">
 
@@ -48,31 +48,31 @@
 
 
     <!-- Navigation Tabs -->
-    <nav class="bg-white border-b sticky top-0 z-50 touch-manipulation">
+    <nav class="app-header bg-white border-b sticky top-0 z-50 touch-manipulation">
         <div class="max-w-7xl mx-auto px-4 md:px-6">
-            <div class="flex justify-between items-center h-16">
+            <div class="header-inner flex justify-between items-center h-16">
                 <!-- Logo -->
-                <div class="flex items-center gap-2">
+                <div class="header-logo flex items-center gap-2">
                     <div class="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center text-white font-bold">P</div>
-                    <span class="text-lg md:text-xl font-bold text-slate-800 tracking-tight whitespace-nowrap">Posting Manager</span>
+                    <span class="header-logo-text text-lg md:text-xl font-bold text-slate-800 tracking-tight whitespace-nowrap">Posting Manager</span>
                 </div>
 
                 <!-- Desktop Tabs -->
-                <div class="hidden md:flex items-center gap-6 lg:gap-8 h-full ml-8">
-                    <button onclick="switchTab('upload')" id="tab-upload" class="admin-only h-full px-2 flex items-center transition-all text-slate-500 hover:text-blue-600">AI 提取與分析</button>
-                    <button onclick="switchTab('database')" id="tab-database" class="h-full px-2 flex items-center transition-all text-slate-500 hover:text-blue-600">數據庫紀錄庫</button>
-                    <button onclick="switchTab('current')" id="tab-current" class="h-full px-2 flex items-center transition-all tab-active">現任紀錄庫</button>
-                    <button onclick="switchTab('history')" id="tab-history" class="h-full px-2 flex items-center transition-all text-slate-500 hover:text-blue-600">歷史追蹤與修改</button>
+                <div class="header-tabs hidden md:flex items-center gap-6 lg:gap-8 h-full ml-8">
+                    <button onclick="switchTab('upload')" id="tab-upload" class="header-tab admin-only h-full px-2 flex items-center transition-all text-slate-500 hover:text-blue-600"><span class="tab-label-full">AI 提取與分析</span><span class="tab-label-short">AI 提取</span></button>
+                    <button onclick="switchTab('database')" id="tab-database" class="header-tab h-full px-2 flex items-center transition-all text-slate-500 hover:text-blue-600"><span class="tab-label-full">數據庫紀錄庫</span><span class="tab-label-short">數據庫</span></button>
+                    <button onclick="switchTab('current')" id="tab-current" class="header-tab h-full px-2 flex items-center transition-all tab-active"><span class="tab-label-full">現任紀錄庫</span><span class="tab-label-short">現任</span></button>
+                    <button onclick="switchTab('history')" id="tab-history" class="header-tab h-full px-2 flex items-center transition-all text-slate-500 hover:text-blue-600"><span class="tab-label-full">歷史追蹤與修改</span><span class="tab-label-short">歷史</span></button>
                 </div>
 
                 <!-- Action Buttons (Visible on Mobile & Desktop) -->
-                <div class="flex items-center gap-2 md:gap-4 ml-auto">
-                    <button id="saveToSheetsBtn" onclick="saveAllToSheets(true)" class="admin-only h-8 md:h-10 px-2 md:px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs md:text-sm flex items-center gap-1 md:gap-2 transition-all">
+                <div class="header-actions flex items-center gap-2 md:gap-4 ml-auto">
+                    <button id="saveToSheetsBtn" onclick="saveAllToSheets(true)" class="header-save admin-only h-8 md:h-10 px-2 md:px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-xs md:text-sm flex items-center gap-1 md:gap-2 transition-all">
                         <svg class="w-4 h-4 hidden sm:block" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
-                        儲存
+                        <span class="header-save-label">儲存</span>
                     </button>
 
-                    <button id="adminToggleBtn" onclick="toggleAdminMode()" class="h-8 md:h-10 w-8 md:w-10 bg-slate-100 hover:bg-slate-200 text-slate-500 font-bold rounded-lg text-xs flex items-center justify-center transition-all border border-slate-200" title="管理員模式">
+                    <button id="adminToggleBtn" onclick="toggleAdminMode()" class="header-icon-btn h-8 md:h-10 w-8 md:w-10 bg-slate-100 hover:bg-slate-200 text-slate-500 font-bold rounded-lg text-xs flex items-center justify-center transition-all border border-slate-200" title="管理員模式">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
                     </button>
 
@@ -80,13 +80,13 @@
 
                     <span id="validationSummaryBadge" class="admin-only sync-badge synced hidden ml-1" title="">驗證</span>
 
-                    <button id="undoBtn" onclick="undoLastAction()" class="admin-only h-8 md:h-10 w-8 md:w-10 bg-amber-50 hover:bg-amber-100 text-amber-600 font-bold rounded-lg text-xs flex items-center justify-center transition-all border border-amber-200 hidden" title="Undo last action (Ctrl+Z)">
+                    <button id="undoBtn" onclick="undoLastAction()" class="header-icon-btn admin-only h-8 md:h-10 w-8 md:w-10 bg-amber-50 hover:bg-amber-100 text-amber-600 font-bold rounded-lg text-xs flex items-center justify-center transition-all border border-amber-200 hidden" title="Undo last action (Ctrl+Z)">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h10a8 8 0 018 8v2M3 10l6 6m-6-6l6-6"></path></svg>
                     </button>
 
                     <div class="relative relative-z admin-only" id="menuDropdownWrap">
-                        <button onclick="toggleMenuDropdown(event)" class="h-8 md:h-10 px-2 md:px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-lg text-xs md:text-sm flex items-center gap-1 md:gap-2 transition-all">
-                            設定 <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
+                        <button onclick="toggleMenuDropdown(event)" class="header-settings h-8 md:h-10 px-2 md:px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-lg text-xs md:text-sm flex items-center gap-1 md:gap-2 transition-all">
+                            <span class="header-settings-label">設定</span> <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"></path></svg>
                         </button>
 
 <div id="menuDropdownPanel" class="absolute right-0 mt-2 w-72 bg-white rounded-xl shadow-xl border border-slate-100 hidden z-50" style="max-height: 60vh; overflow-y: auto;">
@@ -649,7 +649,7 @@
         </div>
     </div>
 
-    <script src="login-bootstrap.js?v=3t-20261216"></script>
+    <script src="login-bootstrap.js?v=3u-20261216"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
