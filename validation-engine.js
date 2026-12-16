@@ -53,6 +53,16 @@ function normalizeKey(str) {
   return (str || '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+// Post identity is punctuation/space-insensitive: ASO(A1) and ASO(A)1,
+// SO(SD) and SO(S&D), dept 'Plan D' and 'PlanD' are one post for
+// C01/C02/C03/C07. Identity part = alphanumeric-only uppercase (accented
+// Latin / CJK letters kept). Keep in sync with sync-utils.js
+// postIdentityPart. Issue messages keep the recorded spelling.
+function postIdentityPart(value) {
+  return String(value || '').toUpperCase()
+    .replace(/[^A-Z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+}
+
 // ---- post-retitle links ----------------------------------------------------
 // A retitled post keeps one identity across its old and new titles:
 //   postRetitleLinks = { "OldTitle||Dept": { retitledToKey: "NewTitle||Dept",
@@ -60,17 +70,18 @@ function normalizeKey(str) {
 // The app may set the global _postRetitleLinks; validateAllRecords also
 // accepts options.postRetitleLinks (an explicit value, even empty/null,
 // overrides the global). Canonicalisation follows the old->new chain
-// (cycle-safe) with each part normalised like normalizeKey, so the same
-// title in a different department stays distinct unless a link joins them
-// (a link may also change the department). With no links every key is
-// exactly the pre-link normalizeKey(post)||normalizeKey(dept).
+// (cycle-safe) over post-identity keys, so punctuation/space spelling
+// variants are one post with or without a link, the same title in a
+// different department stays distinct unless a link joins them (a link
+// may also change the department), and a punctuation-only link is a
+// self-edge that is dropped.
 
 function _normalisePostRoleKeyString(key) {
   var s = String(key || '');
   var sep = s.indexOf('||');
   if (sep < 0) return '';
-  var post = normalizeKey(s.slice(0, sep));
-  var dept = normalizeKey(s.slice(sep + 2));
+  var post = postIdentityPart(s.slice(0, sep));
+  var dept = postIdentityPart(s.slice(sep + 2));
   if (!post || !dept) return '';
   return post + '||' + dept;
 }
@@ -87,7 +98,7 @@ function _postRetitleAliasMap(links) {
     var target = typeof entry === 'string' ? entry : (entry && entry.retitledToKey);
     var from = _normalisePostRoleKeyString(oldKey);
     var to = _normalisePostRoleKeyString(target);
-    if (!from || !to || alias[from] !== undefined) return;
+    if (!from || !to || from === to || alias[from] !== undefined) return;
     alias[from] = to;
   });
   return alias;
@@ -115,20 +126,19 @@ function _canonicalRoleKeyFromAlias(key, alias) {
 }
 
 function _canonicalPostRoleKey(post, dept, links) {
-  var pk = normalizeKey(post || '');
-  var dk = normalizeKey(dept || '');
+  var pk = postIdentityPart(post || '');
+  var dk = postIdentityPart(dept || '');
   var key = pk + '||' + dk;
   if (!pk || !dk) return key;
   var alias = _postRetitleAliasMap(_resolvePostRetitleLinks(links));
   return _canonicalRoleKeyFromAlias(key, alias);
 }
 
-// Canonical [post, dept] parts. When canonicalisation changes nothing
-// (including the no-links case) the original normalised parts are
-// returned untouched, so titles containing '||' are never re-split.
+// Canonical [post, dept] identity parts (retitle chain applied).
+// Identity parts never contain '||', so re-splitting is safe.
 function _canonicalPostParts(post, dept, alias) {
-  var pk = normalizeKey(post || '');
-  var dk = normalizeKey(dept || '');
+  var pk = postIdentityPart(post || '');
+  var dk = postIdentityPart(dept || '');
   if (!pk || !dk) return [pk, dk];
   var canon = _canonicalRoleKeyFromAlias(pk + '||' + dk, alias);
   if (canon === pk + '||' + dk) return [pk, dk];
@@ -314,7 +324,7 @@ function buildRecordIndex(records, links) {
     // by signature
     var sig = nk + '||' + pk + '||' + dk + '||' + dateK + '||' + pn.toLowerCase() +
       '||' + depIdx.movementType + '||' + depIdx.departureReason + '||' +
-      normalizeKey(r.from_post || '');
+      postIdentityPart(r.from_post || '');
     idx.bySignature[sig] = i;
 
     // by PN
@@ -551,7 +561,7 @@ function validateAllRecords(records, options) {
       valParseDateKey(r.date || '') + '||' +
       (r.posting_notice || '').trim().toLowerCase() + '||' +
       dep0.movementType + '||' + dep0.departureReason + '||' +
-      normalizeKey(r.from_post || '');
+      postIdentityPart(r.from_post || '');
     if (activeSignatureFirst[sig0] === undefined) activeSignatureFirst[sig0] = ri;
   });
   // Departures per person (active, chronological) for D03: a second
@@ -612,7 +622,7 @@ function validateAllRecords(records, options) {
     var pn  = (rec.posting_notice || '').trim().toLowerCase();
     var sig = nk + '||' + pk + '||' + dk + '||' + dateK + '||' + pn + '||' +
       depRec.movementType + '||' + depRec.departureReason + '||' +
-      normalizeKey(rec.from_post || '');
+      postIdentityPart(rec.from_post || '');
 
     if (activeFlags[i] && activeSignatureFirst[sig] !== undefined && activeSignatureFirst[sig] !== i) {
       issues.push({ ruleId: 'C01', message: 'Duplicate movement: same person, post, date, and PN as record #' + (activeSignatureFirst[sig] + 1), severity: VALIDATION_SEVERITY.ERROR });
@@ -817,9 +827,9 @@ function validateAllRecords(records, options) {
 function validationRecordKey(rec) {
   rec = rec || {};
   return [personNormalizeKey(rec.name || ''), valParseDateKey(rec.date || rec.dateISO || ''),
-    normalizeKey(rec.posting_notice || ''), normalizeKey(rec.to_post || ''),
-    normalizeKey(rec.to_dept || ''), normalizeKey(rec.from_post || ''),
-    normalizeKey(rec.from_dept || '')].join('||');
+    normalizeKey(rec.posting_notice || ''), postIdentityPart(rec.to_post || ''),
+    postIdentityPart(rec.to_dept || ''), postIdentityPart(rec.from_post || ''),
+    postIdentityPart(rec.from_dept || '')].join('||');
 }
 
 function buildValidationLookup(recordsAtValidation, results) {
