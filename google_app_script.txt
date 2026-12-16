@@ -487,8 +487,10 @@ function readPostRetitleLinks_() {
         var eff = row[10];
         out[oldKey] = {
           retitledToKey: newKey,
-          effectiveDate: eff instanceof Date && !isNaN(eff)
-            ? sheetDateToIso(eff) : String(eff || '').trim(),
+          // Stored as dd.MM.yyyy text (3.14); the frontend contract is
+          // ISO (date-input value), so convert on read. Legacy serial
+          // cells and ISO text read the same way.
+          effectiveDate: dateOnlyIso_(eff),
           version: parseInt(row[4], 10) || 0
         };
       });
@@ -798,12 +800,20 @@ function mergeV3Tail_(name, sheet, rows) {
 
 function writeSheetWithHeaders(name, schema, rows) {
   rows = stripHeaderRowIfPresent(rows, schema.headers);
-  if (name === 'Movements' && rows && rows.length) {
+  // Date-only columns store dd.MM.yyyy text (3.14): a Date object here
+  // landed as a serial at script-timezone midnight, which the Sheet
+  // (America/Los_Angeles) displayed one day early.
+  var dateOnlyCols = (DATE_ONLY_COLUMNS_[name] || []).map(function(h) {
+    return schema.headers.indexOf(h);
+  }).filter(function(i) { return i >= 0; });
+  if (dateOnlyCols.length && rows && rows.length) {
     rows = rows.map(function(row) {
       var copy = row.slice();
-      if (copy[6] !== '' && copy[6] !== null && copy[6] !== undefined) {
-        try { copy[6] = toSheetEffectiveDate(copy[6]); } catch (e) {}
-      }
+      dateOnlyCols.forEach(function(c) {
+        if (copy[c] !== '' && copy[c] !== null && copy[c] !== undefined) {
+          copy[c] = dateOnlyText_(copy[c]);
+        }
+      });
       return copy;
     });
   }
@@ -844,9 +854,11 @@ function writeSheetWithHeaders(name, schema, rows) {
       .setValues(rows);
     // Minimal batched formats only; widths/hide/freeze/filter/colours are
     // setup()-only (Step 1a) and are not re-applied on routine saves.
-    if (name === 'Movements') {
-      sheet.getRange(2, 7, rows.length, 1).setNumberFormat('dd.MM.yyyy');
-    }
+    // Date-only cells are dd.MM.yyyy text: keep plain-text format so a
+    // later edit cannot reinterpret them as serial dates.
+    dateOnlyCols.forEach(function(c) {
+      sheet.getRange(2, c + 1, rows.length, 1).setNumberFormat('@');
+    });
     for (var t = 0; t < (schema.textCols || []).length; t++) {
       sheet.getRange(2, schema.textCols[t], rows.length, 1).setNumberFormat('@');
     }
@@ -1591,6 +1603,29 @@ function toSheetEffectiveDate(value) {
   var iso = normaliseEffectiveDate(value);
   var p = iso.split('-');
   return new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
+}
+// Canonical storage for date-only cells (3.14): dd.MM.yyyy TEXT, never a
+// Sheet Date/serial and never an ISO string. A serial cell's instant
+// depends on the spreadsheet timezone (America/Los_Angeles here) vs the
+// script timezone, and Sheets parses an ISO patch string into a serial
+// even under a plain-text number format — that mixed-type column is
+// what made every read path timezone-sensitive. Text round-trips
+// identically through GET, applyOps, restore and manual Sheet edits.
+// Returns '' for empty, the original string for unparseable values
+// (never invent or shift a date we cannot read).
+function dateOnlyText_(value) {
+  if (value === '' || value === null || value === undefined) return '';
+  try {
+    var p = normaliseEffectiveDate(value).split('-');
+    return p[2] + '.' + p[1] + '.' + p[0];
+  } catch (e) {
+    return value instanceof Date ? '' : String(value).trim();
+  }
+}
+function dateOnlyIso_(value) {
+  if (value === '' || value === null || value === undefined) return '';
+  try { return normaliseEffectiveDate(value); }
+  catch (e) { return value instanceof Date ? '' : String(value).trim(); }
 }
 function sheetDateToIso(value) {
   if (!(value instanceof Date) || isNaN(value)) return '';
@@ -2487,11 +2522,13 @@ function syncLinksFromConfigMaps_() {
          String(prev[1]) === 'post-retitle') && !prev[6]) {
       var kept = prev.slice(0, SCHEMAS.Links.headers.length);
       while (kept.length < SCHEMAS.Links.headers.length) kept.push('');
+      kept[10] = dateOnlyText_(kept[10]);
       out.push(kept);
       return;
     }
     out.push([prev[0], prev[1], prev[2], prev[3], prev[4], prev[5],
-              prev[6] || nowIso, prev[7], prev[8], prev[9], prev[10] || '']);
+              prev[6] || nowIso, prev[7], prev[8], prev[9],
+              dateOnlyText_(prev[10])]);
   });
 
   if (sheet.getLastRow() > 1) {
@@ -2523,7 +2560,8 @@ function sheetDataRowCount_(name) {
 // displays 31.03.2026 — one day early, ratcheting further on every
 // sync/save cycle that writes the shifted date back. Date-only cells must
 // travel as local dd.MM.yyyy text, never as instants.
-var DATE_ONLY_COLUMNS_ = { Movements: ['Effective Date'], Posts: ['Current Since'] };
+var DATE_ONLY_COLUMNS_ = { Movements: ['Effective Date'],
+  Posts: ['Current Since'], Links: ['EffectiveDate'] };
 function serialiseDateCells_(sheetName, headers, rows) {
   var cols = (DATE_ONLY_COLUMNS_[sheetName] || []).map(function(h) {
     return headers.indexOf(h);
@@ -2533,7 +2571,11 @@ function serialiseDateCells_(sheetName, headers, rows) {
     if (ri === 0 || !Array.isArray(row)) return row;
     var copy = row.slice();
     cols.forEach(function(c) {
-      if (copy[c] instanceof Date && !isNaN(copy[c])) copy[c] = formatDateLocal(copy[c]);
+      // Date/serial cells and ISO text both canonicalise to dd.MM.yyyy
+      // text, so clients never see an instant or a format variant.
+      if (copy[c] !== '' && copy[c] !== null && copy[c] !== undefined) {
+        copy[c] = dateOnlyText_(copy[c]);
+      }
     });
     return copy;
   });
@@ -2541,10 +2583,11 @@ function serialiseDateCells_(sheetName, headers, rows) {
 function serialiseServerEntityDates_(entityType, entity) {
   if (!entity) return entity;
   var fields = entityType === 'movement' ? ['Effective Date']
-    : entityType === 'post' ? ['Current Since'] : [];
+    : entityType === 'post' ? ['Current Since']
+    : entityType === 'link' ? ['EffectiveDate'] : [];
   fields.forEach(function(f) {
-    if (entity[f] instanceof Date && !isNaN(entity[f])) {
-      entity[f] = formatDateLocal(entity[f]);
+    if (entity[f] !== '' && entity[f] !== null && entity[f] !== undefined) {
+      entity[f] = dateOnlyText_(entity[f]);
     }
   });
   return entity;
@@ -2568,10 +2611,13 @@ function workbookContentHash_() {
       for (var c = 0; c < headers.length; c++) {
         if (name === 'Colleagues' && c >= 7 && c < 15) continue; // photo chunks
         var v = row[c];
-        if (v instanceof Date && !isNaN(v)) {
-          v = (DATE_ONLY_COLUMNS_[name] || []).indexOf(headers[c]) >= 0
-            ? formatDateLocal(v)
-            : Utilities.formatDate(v, Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
+        if ((DATE_ONLY_COLUMNS_[name] || []).indexOf(headers[c]) >= 0 &&
+            v !== '' && v !== null && v !== undefined) {
+          // Same calendar date hashes the same as text, ISO text or a
+          // serial cell: format-only differences are not drift.
+          v = dateOnlyText_(v);
+        } else if (v instanceof Date && !isNaN(v)) {
+          v = Utilities.formatDate(v, Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
         }
         cells.push(v === null || v === undefined ? '' : String(v));
       }
@@ -2628,9 +2674,10 @@ function buildSnapshotResponse_(ss) {
     result[name] = serialiseDateCells_(name, headers, rows);
   });
   var linksSheet = ss.getSheetByName('Links');
-  result.Links = linksSheet && linksSheet.getLastRow() > 0
-    ? linksSheet.getRange(1, 1, linksSheet.getLastRow(), SCHEMAS.Links.headers.length).getValues()
-    : [SCHEMAS.Links.headers];
+  result.Links = serialiseDateCells_('Links', SCHEMAS.Links.headers,
+    linksSheet && linksSheet.getLastRow() > 0
+      ? linksSheet.getRange(1, 1, linksSheet.getLastRow(), SCHEMAS.Links.headers.length).getValues()
+      : [SCHEMAS.Links.headers]);
   result.supersessionLinks = readPersistedJsonConfig('SUPERSESSION_LINKS');
   result.movementSupersessionLinks = readPersistedJsonConfig('MOVEMENT_SUPERSESSION_LINKS');
   result.validationDismissals = readValidationDismissals_();
@@ -3113,15 +3160,17 @@ function applyOpsUnderLock_(payload) {
         if (idx[field] === undefined) return false;
         var serverVal = row[idx[field]];
         var patchVal = p[field];
-        if (serverVal instanceof Date) {
-          serverVal = Utilities.formatDate(serverVal,
-            Session.getScriptTimeZone(), 'dd.MM.yyyy');
-        }
         var sv = serverVal === null || serverVal === undefined ? '' : String(serverVal);
         var pv = patchVal === null || patchVal === undefined ? '' : String(patchVal);
-        // Movement dates travel as YYYY-MM-DD, cells store dd.MM.yyyy.
-        var dm = pv.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-        if (dm) pv = dm[3] + '.' + dm[2] + '.' + dm[1];
+        // Date-only fields: compare calendar dates, not formats. Cells
+        // may hold dd.MM.yyyy text (canonical), legacy ISO text or a
+        // serial Date; patches travel as ISO. Same day = no-op, so an
+        // unrelated save can never rewrite the date in another format.
+        if (field === 'Effective Date' || field === 'Current Since' ||
+            field === 'EffectiveDate') {
+          sv = dateOnlyText_(serverVal);
+          pv = dateOnlyText_(patchVal);
+        }
         if (sv !== pv) return false;
       }
       return true;
@@ -3215,7 +3264,12 @@ function applyOpsUnderLock_(payload) {
     } else {
       Object.keys(patch).forEach(function(field) {
         if (field === 'imageData' || field === 'imageThumbData') return;
-        row[idx[field]] = patch[field] === null ? '' : patch[field];
+        // Date-only patches arrive as ISO; store dd.MM.yyyy text so
+        // Sheets cannot parse them into serial Date cells (3.14).
+        row[idx[field]] = patch[field] === null ? ''
+          : (field === 'Effective Date' || field === 'Current Since' ||
+             field === 'EffectiveDate')
+            ? dateOnlyText_(patch[field]) : patch[field];
       });
       row[idx.DeletedAt] = '';
       if (op.entityType === 'person' && patch.imageData !== undefined) {
@@ -3313,11 +3367,20 @@ function applyOpsUnderLock_(payload) {
       var table = tables[name];
       Object.keys(table.dirtyRows).forEach(function(r) {
         var rowIndex = Number(r);
+        var outRow = table.rows[rowIndex];
+        // Freeze any legacy serial/ISO date-only cell on a touched row
+        // as dd.MM.yyyy text with the same calendar date, even when the
+        // patch itself did not touch the date (3.14). Untouched rows
+        // are never rewritten.
+        (DATE_ONLY_COLUMNS_[name] || []).forEach(function(h) {
+          var c = table.headers.indexOf(h);
+          if (c >= 0 && outRow[c] !== '' && outRow[c] !== null &&
+              outRow[c] !== undefined) {
+            outRow[c] = dateOnlyText_(outRow[c]);
+          }
+        });
         table.sheet.getRange(rowIndex + 2, 1, 1, table.headers.length)
-          .setNumberFormat('@').setValues([table.rows[rowIndex]]);
-        if (name === 'Movements') {
-          table.sheet.getRange(rowIndex + 2, 7, 1, 1).setNumberFormat('dd.MM.yyyy');
-        }
+          .setNumberFormat('@').setValues([outRow]);
       });
       // Invalidate the v2 unchanged-sheet hash: content changed under it.
       deleteProp_(SHEET_HASH_PREFIX + name);
@@ -4175,6 +4238,7 @@ function buildRecordsReconcile_() {
     recordsRows: recordsRows, movementsRows: movementsRows,
     tombstonedMovementsSkipped: tombstoned,
     matched: 0, matchedSameDate: 0, matchedDifferingDate: 0,
+    labelMismatchMatched: 0,
     recordsOnly: 0, movementsOnly: 0,
     ambiguousKeys: 0, ambiguousRecordsRows: 0, ambiguousMovementsRows: 0,
     invalidDateRows: 0, titleDiffs: 0,
@@ -4194,6 +4258,7 @@ function buildRecordsReconcile_() {
       date: reconcileDateText_(entry.dateIso) });
   }
 
+  var unmatchedRecs = [], unmatchedMovs = [];
   var allKeys = {};
   Object.keys(recByKey).forEach(function(key) { allKeys[key] = true; });
   Object.keys(movByKey).forEach(function(key) { allKeys[key] = true; });
@@ -4201,12 +4266,18 @@ function buildRecordsReconcile_() {
     var recs = recByKey[key] || [], movs = movByKey[key] || [];
     if (recs.length && !movs.length) {
       summary.recordsOnly += recs.length;
-      recs.forEach(function(r) { onlySample(summary.recordsOnlySample, r); });
+      recs.forEach(function(r) {
+        unmatchedRecs.push(r);
+        onlySample(summary.recordsOnlySample, r);
+      });
       return;
     }
     if (movs.length && !recs.length) {
       summary.movementsOnly += movs.length;
-      movs.forEach(function(m) { onlySample(summary.movementsOnlySample, m); });
+      movs.forEach(function(m) {
+        unmatchedMovs.push(m);
+        onlySample(summary.movementsOnlySample, m);
+      });
       return;
     }
     if (recs.length !== 1 || movs.length !== 1) {
@@ -4252,6 +4323,72 @@ function buildRecordsReconcile_() {
     changes.push({ sheetRow: mov.sheetRow, movementId: mov.movementId,
                    recordsDateIso: rec.dateIso, movementsDateIso: mov.dateIso,
                    deltaDays: delta });
+  });
+
+  // Second pass (3.14): label-mismatch rows the exact route key missed
+  // — e.g. Movements ASO(E1)/CSD vs Records ASO(CS)/CSD after a post
+  // retitle, or JUD vs Judiciary. Those rows kept their ratcheted -1
+  // date through the 2026-12-15 correction (PN 1/2023 LIN/KWAN).
+  // Strict signature only: unique person+PN on both unmatched sides,
+  // Records date exactly Movements+1 (the ratchet), and one same-side
+  // endpoint identical as post+dept concatenated (dept merged into
+  // the post string in Records still matches). Anything weaker stays
+  // recordsOnly/movementsOnly for manual review.
+  function endpointKey_(post, dept, type, reason) {
+    var dep = departureInfo_(type, reason, post, dept);
+    if (dep.movementType === 'Departure' &&
+        (departureReasonFromValue_(post) || departureReasonFromValue_(dept) ||
+         departureReasonFromValue_(reason))) {
+      return 'departure' + reconcileNorm_(dep.departureReason);
+    }
+    return reconcileNorm_(post) + reconcileNorm_(dept);
+  }
+  var recByPersonPn = {}, movByPersonPn = {};
+  unmatchedRecs.forEach(function(r) {
+    var kk = personIdentityKey_(r.name) + '|' + r.pn;
+    (recByPersonPn[kk] = recByPersonPn[kk] || []).push(r);
+  });
+  unmatchedMovs.forEach(function(m) {
+    var kk = personIdentityKey_(m.name) + '|' + m.pn;
+    (movByPersonPn[kk] = movByPersonPn[kk] || []).push(m);
+  });
+  Object.keys(movByPersonPn).sort().forEach(function(kk) {
+    var movs = movByPersonPn[kk], recs = recByPersonPn[kk] || [];
+    if (movs.length !== 1 || recs.length !== 1) return;
+    var mov = movs[0], rec = recs[0];
+    if (!rec.dateIso || !mov.dateIso) return;
+    var delta = daysBetweenDK(mov.dateIso.replace(/-/g, ''),
+                              rec.dateIso.replace(/-/g, ''));
+    if (delta !== 1) return;
+    var fromMatch = endpointKey_(mov.fromPost, mov.fromDept, '', '') !== '' &&
+      endpointKey_(mov.fromPost, mov.fromDept, '', '') ===
+        endpointKey_(rec.fromPost, rec.fromDept, '', '');
+    var toMatch = endpointKey_(mov.toPost, mov.toDept, mov.type, mov.reason) !== '' &&
+      endpointKey_(mov.toPost, mov.toDept, mov.type, mov.reason) ===
+        endpointKey_(rec.toPost, rec.toDept, '', '');
+    if (!fromMatch && !toMatch) return;
+    summary.matched++;
+    summary.matchedDifferingDate++;
+    summary.labelMismatchMatched++;
+    summary.recordsOnly--;
+    summary.movementsOnly--;
+    summary.deltaDistribution['+1'] =
+      (summary.deltaDistribution['+1'] || 0) + 1;
+    if (summary.differingSample.length < RECONCILE_DETAIL_CAP_) {
+      summary.differingSample.push({
+        name: rec.name, pn: rec.pn, movementId: mov.movementId,
+        recordsRow: rec.sheetRow, movementsRow: mov.sheetRow,
+        from: rec.fromPost + ' (' + rec.fromDept + ')',
+        to: rec.toPost + ' (' + rec.toDept + ')',
+        recordsDate: reconcileDateText_(rec.dateIso),
+        movementsDate: reconcileDateText_(mov.dateIso),
+        deltaDays: 1, matchKind: 'label-mismatch'
+      });
+    }
+    changes.push({ sheetRow: mov.sheetRow, movementId: mov.movementId,
+                   recordsDateIso: rec.dateIso,
+                   movementsDateIso: mov.dateIso, deltaDays: 1,
+                   matchKind: 'label-mismatch' });
   });
 
   return { summary: summary, changes: changes,
@@ -4394,7 +4531,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.13-post-identity',
+        version: '3.14-date-text',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
@@ -4936,7 +5073,8 @@ var COLORS = {
  */
 function formatMasterSheet(name, schema, rowCount) {
   if (name === 'Movements' && rowCount > 1) {
-    SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name).getRange(2, 7, rowCount - 1, 1).setNumberFormat('dd.MM.yyyy');
+    // Effective Date is dd.MM.yyyy text (3.14), not a serial date.
+    SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name).getRange(2, 7, rowCount - 1, 1).setNumberFormat('@');
   }
   if (!rowCount || rowCount < 2) rowCount = 2;
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
@@ -5220,11 +5358,15 @@ function movementsConditionalRules() {
 // ---- conditional formatting rules applied by refresh functions -----------
 
 
+// Legacy name kept for any saved trigger/menu reference. Since 3.14
+// this canonicalises Effective Date cells to dd.MM.yyyy TEXT (the
+// opposite of the old real-Date migration, which created the
+// timezone-sensitive serial cells). Calendar dates are preserved.
 function migrateMovementDatesToRealDates() {
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Movements');
   if (!sheet || sheet.getLastRow() < 2) return;
   var range = sheet.getRange(2, 7, sheet.getLastRow() - 1, 1);
   var values = range.getValues();
-  for (var i = 0; i < values.length; i++) if (values[i][0] !== '') values[i][0] = toSheetEffectiveDate(values[i][0]);
-  range.setValues(values).setNumberFormat('dd.MM.yyyy');
+  for (var i = 0; i < values.length; i++) if (values[i][0] !== '') values[i][0] = dateOnlyText_(values[i][0]);
+  range.setNumberFormat('@').setValues(values);
 }
