@@ -137,15 +137,16 @@ function normalisePostTitle(title) {
 }
 
 // Post identity is punctuation/space-insensitive: ASO(A1) and ASO(A)1,
-// dept 'Plan D' and 'PlanD' are one post. Identity part =
-// alphanumeric-only uppercase (accented Latin / CJK letters kept).
+// dept 'Plan D' and 'PlanD' are one post; SO(SD) vs SO(S&D) differ
+// (& / + kept). Identity part = alphanumeric+&/+ uppercase
+// (accented Latin / CJK letters kept).
 // Keep in sync with sync-utils.js postIdentityPart. PostStore /
 // DeptStore stay keyed by recorded spelling (title-only / name-only)
 // so movement rows keep their original strings; identity merging
 // happens at post+dept pair level (occupancy, validation, lookups).
 function postIdentityPart(value) {
   return String(value || '').toUpperCase()
-    .replace(/[^A-Z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+    .replace(/[^A-Z0-9&/+\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
 }
 function postIdentityKeyOf(post, dept) {
   var title = postIdentityPart(post);
