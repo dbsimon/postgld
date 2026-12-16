@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3r-20261216'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3r-20261216'));
+  assert.ok(bootstrap.includes("'3s-20261216'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3s-20261216'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1434,7 +1434,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3r-20261216'") && idx.includes('login-bootstrap.js?v=3r-20261216'));
+  assert.ok(boot.includes("'3s-20261216'") && idx.includes('login-bootstrap.js?v=3s-20261216'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -1716,12 +1716,15 @@ test('post retitle: chain, cycle guard, aliases, delta ops + old-GAS suppression
   assert.ok(sync.postRetitleAliases('ASO(J)||JUD', links).includes('ASO(Judiciary)||JUD'),
     'search aliases reach back through the chain');
   assert.strictEqual(sync.validatePostRetitleLink(links, 'ASO(J)||JUD', 'ASO(Judiciary)||JUD').ok, false, 'cycle rejected');
-  assert.strictEqual(sync.validatePostRetitleLink(links, 'ASO(J)||JUD', 'ASO(J)||JUD').ok, false, 'self rejected');
+  const self = sync.validatePostRetitleLink(links, 'ASO(J)||JUD', 'ASO(J)||JUD');
+  assert.strictEqual(self.ok, true); assert.strictEqual(self.samePost, true, 'exact self = same post, no link');
+  const punct = sync.validatePostRetitleLink({}, 'ASO(A1)||GLD', 'ASO(A)1||GLD');
+  assert.strictEqual(punct.ok, true); assert.strictEqual(punct.samePost, true, 'punctuation-only = same post, no link needed');
   assert.strictEqual(sync.validatePostRetitleLink(links, 'ASO(Judiciary)||JUD', 'ASO(X)||JUD').ok, false, 'already linked elsewhere');
-  assert.strictEqual(sync.validatePostRetitleLink(links, 'ASO(A1)||GLD', 'ASO(A)1||GLD').ok, true);
+  assert.strictEqual(sync.validatePostRetitleLink({}, 'ASO(Judiciary)||JUD', 'ASO(Jud)||JUD').ok, true, 'genuine rename still linkable');
   // Delta op emitted only when server support proven.
   const base = { records: [], postRetitleLinks: {}, postRetitleSupported: true };
-  const local = { records: [], postRetitleLinks: { 'ASO(A1)||GLD': { retitledToKey: 'ASO(A)1||GLD', effectiveDate: '2025-01-01' } }, postRetitleSupported: true };
+  const local = { records: [], postRetitleLinks: { 'ASO(Judiciary)||JUD': { retitledToKey: 'ASO(Jud)||JUD', effectiveDate: '2025-01-01' } }, postRetitleSupported: true };
   const ops = sync.buildOps(base, local).ops.filter((o) => o.entityType === 'link');
   assert.strictEqual(ops.length, 1);
   assert.strictEqual(ops[0].patch.Kind, 'post-retitle');
@@ -1734,7 +1737,7 @@ test('post retitle: chain, cycle guard, aliases, delta ops + old-GAS suppression
   assert.strictEqual(del.length, 1); assert.strictEqual(del[0].kind, 'delete');
   const applied = sync.applyChangeOps(base, [{ entityType: 'link', kind: 'upsert',
     entityId: ops[0].entityId, patch: ops[0].patch, newVersion: 1 }]).snapshot;
-  assert.strictEqual(applied.postRetitleLinks['ASO(A1)||GLD'].retitledToKey, 'ASO(A)1||GLD');
+  assert.strictEqual(applied.postRetitleLinks['ASO(Judiciary)||JUD'].retitledToKey, 'ASO(Jud)||JUD');
   assert.strictEqual(applied.postRetitleSupported, true);
 });
 
@@ -1764,4 +1767,287 @@ test('post retitle: tenure continuity across titles in validation', () => {
     mk('b-in', 'Ms BBB Two', '', '', 'ASO(Jud)', 'OTHER', '01.04.2024', '2/2024')
   ], { postRetitleLinks: links });
   assert.strictEqual(c07(r, 1).length, 0, 'same title different dept distinct');
+});
+
+test('post identity: punctuation/space variants merge, boundaries and dept stay distinct', () => {
+  assert.strictEqual(sync.postIdentityKey('ASO(A1)||GLD'), 'ASOA1||GLD');
+  assert.ok(sync.samePostIdentity('ASO(A1)||GLD', 'ASO(A)1||GLD'));
+  assert.ok(sync.samePostIdentity('SO(S&D)||GLD', 'SO(SD)||GLD'));
+  assert.ok(sync.samePostIdentity('SO||Plan D', 'SO||PlanD'));
+  assert.ok(!sync.samePostIdentity('ASO(A1)||X', 'ASO(A)||1X'),
+    'title/department boundary cannot collide');
+  assert.ok(!sync.samePostIdentity('ASO(A1)||GLD', 'ASO(A1)||OTHER'),
+    'same title in another department is another post');
+  assert.ok(!sync.samePostIdentity('ASO(Judiciary)||JUD', 'ASO(Jud)||JUD'),
+    'genuine rename is not punctuation-only');
+  const links = { 'ASO(Judiciary)||JUD': { retitledToKey: 'ASO(Jud)||JUD' } };
+  assert.ok(sync.samePostKey('ASO(Judiciary)||JUD', 'ASO(Jud)||JUD', links),
+    'genuine rename merges only through the retitle link');
+  assert.ok(sync.samePostKey('ASO(Judiciary)||JUD', 'ASO (Jud)||JUD', links),
+    'link stored under one spelling resolves variants');
+  // A stored punctuation-only link is ignored, not an error.
+  assert.deepStrictEqual(sync.normalisePostRetitleLinks({
+    'ASO(A1)||GLD': { retitledToKey: 'ASO(A)1||GLD' } }), {});
+});
+
+test('post identity: display spelling most recent, majority tie, retitle canonical', () => {
+  const mk = (id, post, dept, date) => ({ _movementId: id, name: 'AAA One',
+    from_post: '', from_dept: '', to_post: post, to_dept: dept, date,
+    posting_notice: '1/2024', remark: '' });
+  let display = sync.postDisplaySpellings([
+    mk('a', 'ASO(A1)', 'GLD', '01.01.2022'),
+    mk('b', 'ASO(A)1', 'GLD', '01.01.2024')]);
+  assert.strictEqual(display['ASOA1||GLD'], 'ASO(A)1||GLD', 'most recent wins');
+  display = sync.postDisplaySpellings([
+    mk('a', 'ASO(A1)', 'GLD', '01.01.2024'),
+    mk('b', 'ASO(A1)', 'GLD', '01.01.2024'),
+    mk('c', 'ASO(A)1', 'GLD', '01.01.2024')]);
+  assert.strictEqual(display['ASOA1||GLD'], 'ASO(A1)||GLD', 'majority breaks date tie');
+  display = sync.postDisplaySpellings([
+    mk('a', 'ASO(Jud)', 'JUD', '01.01.2024'),
+    mk('b', 'ASO(Judiciary)', 'JUD', '01.01.2025')],
+    { 'ASO(Judiciary)||JUD': { retitledToKey: 'ASO(Jud)||JUD' } });
+  assert.strictEqual(display['ASOJUD||JUD'], 'ASO(Jud)||JUD',
+    'latest old-title mention does not resurrect the old display title');
+});
+
+test('post identity: snapshot maps merge variants; obsolete and role note survive', () => {
+  const records = [
+    { _movementId: 'a', name: 'AAA One', from_post: '', from_dept: '',
+      to_post: 'ASO(A1)', to_dept: 'GLD', date: '01.01.2022',
+      posting_notice: '1/2022', remark: '' },
+    { _movementId: 'b', name: 'BBB Two', from_post: 'ASO(A1)', from_dept: 'GLD',
+      to_post: 'SO(X)', to_dept: 'GLD', date: '01.01.2024',
+      posting_notice: '1/2024', remark: '' },
+    { _movementId: 'c', name: 'CCC Three', from_post: '', from_dept: '',
+      to_post: 'ASO(A)1', to_dept: 'GLD', date: '01.01.2025',
+      posting_notice: '1/2025', remark: '' }];
+  const snap = sync.normaliseSnapshot({ records,
+    roleNotes: { 'ASO(A1)||GLD': 'kept note' },
+    overrides: { 'ASO(A1)||GLD': 'deleted' },
+    postsMeta: {
+      'ASO(A1)||GLD': { postId: 'p-old', version: 2, status: 'deleted' },
+      'ASO(A)1||GLD': { postId: 'p-new', version: 3, status: 'active' } } });
+  assert.deepStrictEqual(snap.roleNotes, { 'ASO(A)1||GLD': 'kept note' });
+  assert.deepStrictEqual(snap.overrides, { 'ASO(A)1||GLD': 'deleted' },
+    'obsolete mark on minority spelling applies to the merged post');
+  assert.deepStrictEqual(Object.keys(snap.postsMeta), ['ASO(A)1||GLD']);
+  assert.strictEqual(snap.postsMeta['ASO(A)1||GLD'].variantPostIds.length, 2);
+  const restored = sync.normaliseSnapshot({ records,
+    overrides: { 'ASO(A1)||GLD': 'deleted', 'ASO(A)1||GLD': 'active' },
+    postsMeta: {
+      'ASO(A1)||GLD': { postId: 'p-old', version: 2, status: 'deleted' },
+      'ASO(A)1||GLD': { postId: 'p-new', version: 3, status: 'active' } } });
+  assert.deepStrictEqual(restored.overrides, { 'ASO(A)1||GLD': 'active' },
+    'explicit restore wins over stale variant deleted');
+  assert.strictEqual(restored.postsMeta['ASO(A)1||GLD'].status, 'active');
+  // Display-spelling flip / variant row list is not a content change.
+  assert.strictEqual(
+    sync.fingerprintSnapshot({ records: [],
+      postsMeta: { 'ASO(A1)||GLD': { postId: 'p1', version: 2, status: 'active' } },
+      roleNotes: { 'ASO(A1)||GLD': 'note' } }),
+    sync.fingerprintSnapshot({ records: [],
+      postsMeta: { 'ASO(A)1||GLD': { postId: 'p1', version: 9, status: 'active',
+        variantPostIds: [{ postId: 'p1', version: 9 }, { postId: 'p2', version: 1 }] } },
+      roleNotes: { 'ASO(A)1||GLD': 'note' } }));
+});
+
+test('post identity: buildOps converges variant rows with ordinary old-GAS post ops', () => {
+  const base = { records: [],
+    roleNotes: { 'ASO(A1)||GLD': 'old note' },
+    postsMeta: {
+      'ASO(A1)||GLD': { postId: 'p1', version: 2, status: 'active' },
+      'ASO(A)1||GLD': { postId: 'p2', version: 5, status: 'active' } } };
+  // Spelling flip alone: no delete+create, no title/department patch.
+  const flipped = { records: [],
+    roleNotes: { 'ASO(A)1||GLD': 'old note' },
+    postsMeta: { 'ASO(A)1||GLD': { postId: 'p2', version: 5, status: 'active',
+      variantPostIds: [{ postId: 'p2', version: 5 }, { postId: 'p1', version: 2 }] } } };
+  assert.deepStrictEqual(
+    sync.buildOps(base, flipped).ops.filter((o) => o.entityType === 'post'), []);
+  // Genuine shared-field change reaches every variant row, by its own
+  // baseVersion, as plain post upserts (GAS 3.11/3.12 compatible).
+  const changed = { records: [],
+    roleNotes: { 'ASO(A)1||GLD': 'new note' },
+    overrides: { 'ASO(A)1||GLD': 'deleted' },
+    postsMeta: { 'ASO(A)1||GLD': { postId: 'p2', version: 5, status: 'deleted',
+      variantPostIds: [{ postId: 'p2', version: 5 }, { postId: 'p1', version: 2 }] } } };
+  const ops = sync.buildOps(base, changed).ops.filter((o) => o.entityType === 'post');
+  assert.deepStrictEqual(ops.map((o) => o.entityId).sort(), ['p1', 'p2']);
+  assert.deepStrictEqual(Object.fromEntries(ops.map((o) => [o.entityId, o.baseVersion])),
+    { p1: 2, p2: 5 });
+  ops.forEach((o) => {
+    assert.strictEqual(o.kind, 'upsert');
+    assert.strictEqual(o.patch.Status, 'deleted');
+    assert.strictEqual(o.patch['Role Note'], 'new note');
+    assert.ok(!('Post Title' in o.patch) && !('Department' in o.patch),
+      'variant spelling itself is never rewritten');
+  });
+  // Restore converges both rows back to active.
+  const restored = { records: [],
+    roleNotes: { 'ASO(A)1||GLD': 'old note' },
+    overrides: { 'ASO(A)1||GLD': 'active' },
+    postsMeta: { 'ASO(A)1||GLD': { postId: 'p2', version: 5, status: 'active',
+      variantPostIds: [{ postId: 'p2', version: 5 }, { postId: 'p1', version: 2 }] } } };
+  const restoreOps = sync.buildOps(changed, restored).ops
+    .filter((o) => o.entityType === 'post');
+  assert.deepStrictEqual(restoreOps.map((o) => o.entityId).sort(), ['p1', 'p2']);
+  restoreOps.forEach((o) => assert.strictEqual(o.patch.Status, 'active'));
+});
+
+test('post identity: validation continuity across spellings, genuine conflicts remain', () => {
+  const ctx = loadValidationEngine();
+  const mk = (id, name, fp, fd, tp, td, date, pn) => ({ _movementId: id, name,
+    from_post: fp, from_dept: fd, to_post: tp, to_dept: td, date,
+    remark: '', posting_notice: pn });
+  const codes = (r, i) => r.results[i].issues.map((x) => x.ruleId);
+  // In under one spelling, out under the other, successor clean.
+  let r = ctx.validateAllRecords([
+    mk('a-in', 'Mr AAA One', '', '', 'ASO(A1)', 'GLD', '01.01.2022', '1/2022'),
+    mk('a-out', 'Mr AAA One', 'ASO(A)1', 'GLD', 'SO(X)', 'GLD', '01.04.2024', '2/2024'),
+    mk('b-in', 'Ms BBB Two', '', '', 'ASO(A1)', 'GLD', '01.04.2024', '2/2024')]);
+  assert.ok(!codes(r, 2).includes('C07'), 'successor clean: ' + JSON.stringify(r.results[2].issues));
+  // Genuine two substantive holders across spellings still C03.
+  r = ctx.validateAllRecords([
+    mk('a', 'Mr AAA One', '', '', 'ASO(A1)', 'GLD', '01.04.2024', '2/2024'),
+    mk('b', 'Ms BBB Two', '', '', 'ASO(A)1', 'GLD', '01.04.2024', '2/2024')]);
+  assert.ok(codes(r, 0).includes('C03') && codes(r, 1).includes('C03'),
+    'two holders across spellings still C03');
+  // Same person to spelling variants same day is one post, not C02;
+  // to a genuinely different post still C02.
+  r = ctx.validateAllRecords([
+    mk('a', 'Mr AAA One', '', '', 'ASO(A1)', 'GLD', '01.04.2024', '2/2024'),
+    mk('b', 'Mr AAA One', '', '', 'ASO(A)1', 'GLD', '01.04.2024', '2/2024')]);
+  assert.ok(!codes(r, 0).includes('C02') && !codes(r, 1).includes('C02'),
+    'same person, spelling variants: no C02');
+  r = ctx.validateAllRecords([
+    mk('a', 'Mr AAA One', '', '', 'ASO(A1)', 'GLD', '01.04.2024', '2/2024'),
+    mk('b', 'Mr AAA One', '', '', 'SO(X)', 'GLD', '01.04.2024', '2/2024')]);
+  assert.ok(codes(r, 0).includes('C02') && codes(r, 1).includes('C02'),
+    'same person, two real posts: C02 remains');
+  // Department spacing variants merge for tenure.
+  r = ctx.validateAllRecords([
+    mk('a-in', 'Mr AAA One', '', '', 'SO', 'PlanD', '01.01.2022', '1/2022'),
+    mk('a-out', 'Mr AAA One', 'SO', 'Plan D', 'SO(X)', 'GLD', '01.04.2024', '2/2024'),
+    mk('b-in', 'Ms BBB Two', '', '', 'SO', 'PlanD', '01.04.2024', '2/2024')]);
+  assert.ok(!codes(r, 2).includes('C07'), 'dept spacing successor clean');
+  // Judiciary/Jud distinct without a link.
+  r = ctx.validateAllRecords([
+    mk('a-in', 'Mr AAA One', '', '', 'ASO(Judiciary)', 'JUD', '01.01.2022', '1/2022'),
+    mk('b-in', 'Ms BBB Two', '', '', 'ASO(Jud)', 'JUD', '01.04.2024', '2/2024')]);
+  assert.ok(!codes(r, 1).includes('C07'), 'genuine rename distinct without link');
+});
+
+test('post identity: occupancy one entry, display spelling, timeline originals, obsolete', () => {
+  const ctx = { console, Date, Math, JSON, String, Number, Array, Object, RegExp, Map, Set,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    personNicknames: {}, personNotes: {}, personImages: {},
+    roleNotes: { 'ASO(A1)||GLD': 'kept note' },
+    postOverrides: { 'ASO(A1)||GLD': 'deleted' }, records: [] };
+  vm.createContext(ctx);
+  ['remark-parser.js', 'data-model.js', 'validation-engine.js', 'as-of-date-engine.js']
+    .forEach((f) => vm.runInContext(fs.readFileSync(path.join(__dirname, f), 'utf8'), ctx));
+  ctx.seedCanonicalFromFlat([
+    { _movementId: 'a1', name: 'AAA One', from_post: '', from_dept: '',
+      to_post: 'ASO(A1)', to_dept: 'GLD', date: '01.01.2022', posting_notice: '1/2022', remark: '' },
+    { _movementId: 'a2', name: 'AAA One', from_post: 'ASO(A)1', from_dept: 'GLD',
+      to_post: 'SO(X)', to_dept: 'GLD', date: '01.04.2024', posting_notice: '2/2024', remark: '' },
+    { _movementId: 'b1', name: 'BBB Two', from_post: '', from_dept: '',
+      to_post: 'ASO(A)1', to_dept: 'GLD', date: '01.04.2024', posting_notice: '2/2024', remark: '' },
+    { _movementId: 'c1', name: 'CCC Three', from_post: '', from_dept: '',
+      to_post: 'SO', to_dept: 'PlanD', date: '01.01.2023', posting_notice: '3/2023', remark: '' },
+    { _movementId: 'c2', name: 'CCC Three', from_post: 'SO', from_dept: 'Plan D',
+      to_post: 'SO(Y)', to_dept: 'GLD', date: '01.04.2024', posting_notice: '2/2024', remark: '' },
+    { _movementId: 'd1', name: 'DDD Four', from_post: '', from_dept: '',
+      to_post: 'SO', to_dept: 'Plan D', date: '01.04.2024', posting_notice: '2/2024', remark: '' }]);
+  const rows = ctx.occupancyToRows(ctx.getOccupancySnapshot('20240501'), 'to_post', 'asc');
+  const aso = rows.filter((r) => /^ASO/.test(r.to_post));
+  assert.strictEqual(aso.length, 1, 'one merged current entry: ' + JSON.stringify(aso));
+  assert.strictEqual(aso[0].to_post, 'ASO(A)1', 'most recent spelling displayed');
+  assert.ok(/BBB/.test(aso[0].name), 'successor holds merged post');
+  const todayRows = ctx.occupancyToRows(ctx.getCurrentOccupancy(), 'to_post', 'asc')
+    .filter((r) => /^ASO/.test(r.to_post));
+  assert.strictEqual(todayRows.length, 1);
+  assert.strictEqual(todayRows[0].isDeleted, true,
+    'obsolete mark keyed by old spelling still applies');
+  const plan = rows.filter((r) => r.to_post === 'SO' && /Plan/.test(r.to_dept));
+  assert.strictEqual(plan.length, 1, 'department spacing variants one entry');
+  assert.ok(/DDD/.test(plan[0].name));
+  const early = ctx.occupancyToRows(ctx.getOccupancySnapshot('20230101'), 'to_post', 'asc')
+    .filter((r) => /^ASO/.test(r.to_post));
+  assert.strictEqual(early.length, 1);
+  assert.strictEqual(early[0].to_post, 'ASO(A1)',
+    'as-of display does not leak future spelling');
+  assert.ok(/AAA/.test(early[0].name));
+  const timeline = ctx.getPostTimeline('ASO(A1)||GLD');
+  assert.strictEqual(timeline.length, 3, 'timeline asked under either spelling');
+  assert.ok(timeline.some((t) => t.toPost === 'ASO(A1)'));
+  assert.ok(timeline.some((t) => t.fromPost === 'ASO(A)1'),
+    'timeline rows keep original movement spelling');
+  const noted = Object.values(ctx.PostStore)
+    .filter((p) => /^ASO\(A/.test(p.title || ''));
+  assert.ok(noted.some((p) => p.roleNote === 'kept note'),
+    'role note keyed by old spelling still applies');
+});
+
+test('post identity: search and Excel Posts wiring (source assertions)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes('function _searchMatches'), 'identity-insensitive search helper');
+  assert.ok(app.includes('_searchIdentityText'), 'search query normalised like identity');
+  assert.ok(app.includes('canonicalPostMaps'), 'remote Posts rows merged by identity');
+  assert.ok(app.includes('_canonicalPostIdentity(k)'),
+    'Excel Posts export dedupes by canonical identity');
+  assert.ok(app.includes('samePost: true') || app.includes('samePost'),
+    'retitle same-post no-op handled in UI');
+});
+
+test('post timeline: landing only across retitle chain, leaving excluded', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const start = app.indexOf('function _getMemoHistoryRows()');
+  const block = app.slice(start, app.indexOf('// Identity-keyed validation lookup', start));
+  assert.ok(block.includes("historyTarget.type === 'role'"), 'role filter present');
+  assert.ok(block.includes('getRoleKey(r.to_post, r.to_dept)'),
+    'landing (to-post) matched through retitle canonicalisation');
+  assert.ok(!block.includes('r.from_post'),
+    'leaving entries (from-post = this post, incl. Departure) not shown');
+  assert.ok(block.includes("historyTarget.type === 'name'"),
+    'person timeline filter unchanged');
+  // Fictionalised chain: landing under old/new alias canonicalises to the
+  // same post; a leaving row's destination does not.
+  const links = { 'ASO(Oldtown)||JUD': { retitledToKey: 'ASO(Old)||JUD' } };
+  const target = sync.canonicalPostKey('ASO(Old)||JUD', links);
+  assert.strictEqual(sync.canonicalPostKey('ASO(Oldtown)||JUD', links), target,
+    'landing under old title shows');
+  assert.strictEqual(sync.canonicalPostKey('ASO(Old)||JUD', links), target,
+    'landing under new title shows');
+  assert.notStrictEqual(sync.canonicalPostKey('SO(Elsewhere)||GLD', links), target,
+    'leaving to another post does not show');
+});
+
+test('post identity: retitle edge variant spelling is no churn; id-less variant pairs', () => {
+  const base = { records: [], postRetitleSupported: true,
+    postRetitleLinks: { 'ASO(Judiciary)||JUD': { retitledToKey: 'ASO(Jud)||JUD', effectiveDate: '2024-04-01', version: 2 } } };
+  const local = { records: [], postRetitleSupported: true,
+    postRetitleLinks: { 'ASO (Judiciary)||JUD': { retitledToKey: 'ASO(Jud)||JUD', effectiveDate: '2024-04-01' } } };
+  assert.deepStrictEqual(
+    sync.buildOps(base, local).ops.filter((o) => o.entityType === 'link'), [],
+    'same retitle edge under variant spelling emits no delete+upsert');
+  const dated = { records: [], postRetitleSupported: true,
+    postRetitleLinks: { 'ASO (Judiciary)||JUD': { retitledToKey: 'ASO(Jud)||JUD', effectiveDate: '2024-05-01' } } };
+  const dateOps = sync.buildOps(base, dated).ops.filter((o) => o.entityType === 'link');
+  assert.strictEqual(dateOps.length, 1);
+  assert.strictEqual(dateOps[0].patch.FromId, 'ASO(Judiciary)||JUD',
+    'date change upserts through stored spellings for old GAS');
+  assert.strictEqual(dateOps[0].patch.EffectiveDate, '2024-05-01');
+  // Id-less movement edited to a spelling variant pairs with the base
+  // row (precise unsupported) instead of becoming a duplicate create.
+  const baseRec = { _movementId: '', name: 'AAA One', from_post: '',
+    from_dept: '', to_post: 'ASO(A1)', to_dept: 'GLD', date: '01.01.2024',
+    posting_notice: '1/2024', remark: 'original' };
+  const localRec = Object.assign({}, baseRec,
+    { to_post: 'ASO(A)1', remark: 'edited' });
+  const built = sync.buildOps({ records: [baseRec] }, { records: [localRec] });
+  assert.ok(!built.ops.some((o) => o.entityType === 'movement' && o.kind === 'upsert'),
+    'no duplicate movement create: ' + JSON.stringify(built.ops));
+  assert.ok(built.unsupportedDetails.some((d) => d.kind === 'idless-movement-edit'));
 });
