@@ -303,8 +303,9 @@
 
   // ---- post identity (punctuation/space-insensitive) ----------------------
   // Notices spell the same post inconsistently: ASO(A1) vs ASO(A)1,
-  // SO(SD) vs SO(S&D), dept 'Plan D' vs 'PlanD'. Identity is the
-  // alphanumeric-only uppercase of title and dept, separator kept so
+  // ASO(P&IA) vs ASO(P&I)A, dept 'Plan D' vs 'PlanD'. Identity is the
+  // alphanumeric+&/+ uppercase of title and dept (& / + are meaningful:
+  // SO(SD) and SO(S&D) are different posts), separator kept so
   // title/dept boundary shifts cannot collide (ASO(A1)/X vs ASO(A)/1X).
   // Accented Latin and CJK characters are kept (they are letters, not
   // punctuation; stripping them would merge distinct Chinese titles).
@@ -314,7 +315,7 @@
   // as-of-date-engine.js / google_app_script.txt postIdentityPart.
   function postIdentityPart(value) {
     return str(value).toUpperCase()
-      .replace(/[^A-Z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+      .replace(/[^A-Z0-9&/+\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
   }
   function postIdentityKeyOf(post, dept) {
     var title = postIdentityPart(post);
