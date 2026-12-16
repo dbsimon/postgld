@@ -301,8 +301,37 @@
     return mentions;
   }
 
+  // ---- post identity (punctuation/space-insensitive) ----------------------
+  // Notices spell the same post inconsistently: ASO(A1) vs ASO(A)1,
+  // SO(SD) vs SO(S&D), dept 'Plan D' vs 'PlanD'. Identity is the
+  // alphanumeric-only uppercase of title and dept, separator kept so
+  // title/dept boundary shifts cannot collide (ASO(A1)/X vs ASO(A)/1X).
+  // Accented Latin and CJK characters are kept (they are letters, not
+  // punctuation; stripping them would merge distinct Chinese titles).
+  // Mirrors person identity: stored movement strings are never rewritten,
+  // display spelling is resolved separately (postDisplaySpellings).
+  // Keep in sync with data-model.js / validation-engine.js /
+  // as-of-date-engine.js / google_app_script.txt postIdentityPart.
+  function postIdentityPart(value) {
+    return str(value).toUpperCase()
+      .replace(/[^A-Z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+  }
+  function postIdentityKeyOf(post, dept) {
+    var title = postIdentityPart(post);
+    if (!title) return '';
+    return title + '||' + postIdentityPart(dept);
+  }
+  // Identity of a stored "Title||Dept" key string (any spelling).
+  function postIdentityKey(key) {
+    var parts = str(key).split('||');
+    return postIdentityKeyOf(parts[0], parts.slice(1).join('||'));
+  }
+  function samePostIdentity(a, b) {
+    var ka = postIdentityKey(a), kb = postIdentityKey(b);
+    return !!ka && ka === kb;
+  }
   function postKeyOf(post, dept) {
-    return (str(post) + '|' + str(dept)).toLowerCase().replace(/[^a-z0-9]+/g, '');
+    return postIdentityKeyOf(post, dept);
   }
   function dateDiffDays(a, b) {
     var ia = normaliseDate(a), ib = normaliseDate(b);
@@ -651,6 +680,13 @@
   // "NewTitle||Dept", effectiveDate, version} } is the only place the
   // rename is recorded. Canonical resolution follows the chain
   // (old -> ... -> current title); movements are never rewritten.
+  // Matching is by post identity (punctuation/space-insensitive), so a
+  // link stored under one spelling resolves movements stated under any
+  // spelling variant, and a punctuation-only "rename" (ASO(A1) ->
+  // ASO(A)1) needs no link at all: it is already the same post and such
+  // links are dropped here (a stored one in the Sheet is ignored, never
+  // an error). A genuine rename (ASO(Judiciary) -> ASO(Jud)) still
+  // needs the explicit link.
   function normalisePostKey(key) {
     var parts = str(key).split('||');
     var title = str(parts[0]).trim();
@@ -660,6 +696,7 @@
   }
   function normalisePostRetitleLinks(map) {
     var out = {};
+    var seenIdentity = {};
     Object.keys(map || {}).sort().forEach(function(key) {
       var oldKey = normalisePostKey(key);
       var entry = map[key];
@@ -669,6 +706,13 @@
         : entry;
       var newKey = normalisePostKey(rawNew);
       if (!newKey || newKey === oldKey) return;
+      // Punctuation/space-only difference: same post, no link needed.
+      if (postIdentityKey(oldKey) === postIdentityKey(newKey)) return;
+      // Two spelling variants of one old post linking onwards: first
+      // (sorted-key) entry wins, deterministically.
+      var idk = postIdentityKey(oldKey);
+      if (seenIdentity[idk]) return;
+      seenIdentity[idk] = 1;
       var eff = (typeof entry === 'object') ? str(entry.effectiveDate).trim() : '';
       var m = eff.match(/^(\d{4}-\d{2}-\d{2})/);
       eff = m ? m[1] : '';
@@ -681,45 +725,75 @@
     });
     return out;
   }
-  // Chain from key to its canonical (current) title, cycle-safe: a
-  // corrupt cycle stops before revisiting a key, so the last element is
-  // still a deterministic canonical.
-  function postRetitleChain(key, links) {
+  // {identity(oldKey): {oldKey, entry}} for identity-based chain walks.
+  function postRetitleByIdentity(links) {
     var norm = normalisePostRetitleLinks(links);
+    var byId = {};
+    Object.keys(norm).forEach(function(oldKey) {
+      byId[postIdentityKey(oldKey)] = { oldKey: oldKey, entry: norm[oldKey] };
+    });
+    return { norm: norm, byId: byId };
+  }
+  // Chain from key to its canonical (current) title, cycle-safe: a
+  // corrupt cycle stops before revisiting an identity, so the last
+  // element is still a deterministic canonical display key. The first
+  // element is the key as passed (its own spelling); later elements are
+  // the stored link targets.
+  function postRetitleChain(key, links) {
+    var maps = postRetitleByIdentity(links);
     var start = normalisePostKey(key) || str(key);
     var chain = [start];
     var seen = {};
-    seen[start] = 1;
+    seen[postIdentityKey(start)] = 1;
     var cur = start;
-    while (norm[cur] && norm[cur].retitledToKey) {
-      var next = norm[cur].retitledToKey;
-      if (seen[next]) break;
+    while (true) {
+      var hit = maps.byId[postIdentityKey(cur)];
+      if (!hit || !hit.entry.retitledToKey) break;
+      var next = hit.entry.retitledToKey;
+      if (seen[postIdentityKey(next)]) break;
       chain.push(next);
-      seen[next] = 1;
+      seen[postIdentityKey(next)] = 1;
       cur = next;
     }
     return chain;
   }
+  // Canonical display key: the chain-end spelling as stored in the
+  // link target, or the key's own spelling when unlinked. Two
+  // punctuation variants of an unlinked post keep their own spellings
+  // here; equality/grouping must use canonicalPostIdentity instead.
   function canonicalPostKey(key, links) {
     var chain = postRetitleChain(key, links);
     return chain[chain.length - 1];
   }
-  // Every key resolving to the same canonical title (all old titles in
-  // every branch feeding it), plus key's own chain to canonical.
+  // The one identity a post key belongs to, across punctuation
+  // variants and retitle links. This is the grouping/comparison key.
+  function canonicalPostIdentity(key, links) {
+    return postIdentityKey(canonicalPostKey(key, links));
+  }
+  function samePostKey(a, b, links) {
+    var ka = canonicalPostIdentity(a, links);
+    return !!ka && ka === canonicalPostIdentity(b, links);
+  }
+  // Every stored key resolving to the same canonical post (all old
+  // titles in every branch feeding it), plus key's own chain. Spelling
+  // variants found only on movements are not enumerable here; callers
+  // matching stored maps should compare canonicalPostIdentity instead
+  // of enumerating aliases.
   function postRetitleAliases(key, links) {
-    var norm = normalisePostRetitleLinks(links);
-    var chain = postRetitleChain(key, norm);
-    var canonical = chain[chain.length - 1];
+    var maps = postRetitleByIdentity(links);
+    var chain = postRetitleChain(key, maps.norm);
+    var canonicalId = postIdentityKey(chain[chain.length - 1]);
     var out = chain.slice();
     var seen = {};
     out.forEach(function(k) { seen[k] = 1; });
     var extra = [];
-    Object.keys(norm).forEach(function(k) {
-      if (!seen[k] && canonicalPostKey(k, norm) === canonical) {
+    Object.keys(maps.norm).forEach(function(k) {
+      if (!seen[k] && canonicalPostIdentity(k, maps.norm) === canonicalId) {
         extra.push(k); seen[k] = 1;
       }
-      var target = norm[k].retitledToKey;
-      if (!seen[target] && canonicalPostKey(target, norm) === canonical) {
+      var target = maps.norm[k].retitledToKey;
+      if (!seen[target] &&
+          canonicalPostIdentity(target, maps.norm) === canonicalId) {
         extra.push(target); seen[target] = 1;
       }
     });
@@ -727,29 +801,207 @@
     return out;
   }
   function validatePostRetitleLink(links, oldKey, newKey) {
-    var norm = normalisePostRetitleLinks(links);
+    var maps = postRetitleByIdentity(links);
     var oldK = normalisePostKey(oldKey);
     var newK = normalisePostKey(newKey);
     if (!oldK || !newK) {
       return { ok: false, error: '請選擇舊崗位及新崗位 (old and new post are required).' };
     }
-    if (oldK === newK) {
-      return { ok: false, error: '不能將崗位連結至自己 (cannot link a post to itself / self-link).' };
+    if (postIdentityKey(oldK) === postIdentityKey(newK)) {
+      // Punctuation/space-only difference (or exact self): already the
+      // same post, merged automatically. No link is created; this is
+      // a no-op, not a cycle/self-link error.
+      return { ok: true, samePost: true,
+        message: '兩者只是標點／空格寫法不同，已自動視為同一崗位，無需連結。' +
+          ' (Punctuation/space-only difference: already the same post, no link needed.)' };
     }
-    var existing = norm[oldK];
-    if (existing && existing.retitledToKey !== newK) {
+    var existingHit = maps.byId[postIdentityKey(oldK)];
+    var existing = existingHit ? existingHit.entry : null;
+    if (existing &&
+        postIdentityKey(existing.retitledToKey) !== postIdentityKey(newK)) {
       return { ok: false, error: oldK.split('||')[0] + ' 已連結至 ' +
         existing.retitledToKey.split('||')[0] +
         '，請先解除該連結 (already linked; unlink it first).' };
     }
-    if (existing && existing.retitledToKey === newK) return { ok: true };
-    if (postRetitleChain(newK, norm).indexOf(oldK) >= 0) {
+    if (existing) return { ok: true };
+    var newChain = postRetitleChain(newK, maps.norm);
+    var cycle = newChain.some(function(k) {
+      return postIdentityKey(k) === postIdentityKey(oldK);
+    });
+    if (cycle) {
       return { ok: false, error: '此連結會造成循環 (would create a cycle): ' +
-        postRetitleChain(newK, norm).map(function(k) {
+        newChain.map(function(k) {
           return k.split('||')[0];
         }).join(' → ') + ' → ' + newK.split('||')[0] };
     }
     return { ok: true };
+  }
+
+  // Display spelling per canonical post identity, from movement
+  // mentions: the spelling of the most recent mention (by effective
+  // date); ties broken by majority mention count, then spelling order
+  // for determinism. For a retitled post only mentions stated under
+  // the canonical (new) identity compete, so the current title shows
+  // even when the latest movement still uses the old title; with no
+  // such mention the link target spelling is used. Returns
+  // {canonicalIdentity: "Title||Dept"}.
+  function postDisplaySpellings(records, links) {
+    var norm = normalisePostRetitleLinks(links);
+    var groups = {}; // canonicalId -> {spelling: {count, latest}}
+    var canonicalDisplay = {}; // canonicalId -> chain-end display key
+    (records || []).forEach(function(r) {
+      if (!r) return;
+      var date = normaliseDate(r.dateISO || r.date);
+      var isDep = departureInfo(r).movementType === 'Departure';
+      var mentions = [[r.from_post, r.from_dept]];
+      if (!isDep) mentions.push([r.to_post, r.to_dept]);
+      mentions.forEach(function(pair) {
+        var title = str(pair[0]).trim();
+        var dept = str(pair[1]).trim();
+        if (!title || !dept) return;
+        var key = title + '||' + dept;
+        var canonId = canonicalPostIdentity(key, norm);
+        if (!canonId) return;
+        if (!canonicalDisplay[canonId]) {
+          canonicalDisplay[canonId] = canonicalPostKey(key, norm);
+        }
+        // Old-title mentions of a retitled post do not compete for
+        // the display spelling.
+        if (postIdentityKey(key) !== canonId) return;
+        if (!groups[canonId]) groups[canonId] = {};
+        var g = groups[canonId][key] ||
+          (groups[canonId][key] = { count: 0, latest: '' });
+        g.count++;
+        if (date > g.latest) g.latest = date;
+      });
+    });
+    var out = {};
+    Object.keys(canonicalDisplay).forEach(function(canonId) {
+      var spellings = groups[canonId] || {};
+      var keys = Object.keys(spellings);
+      if (!keys.length) {
+        out[canonId] = canonicalDisplay[canonId];
+        return;
+      }
+      keys.sort(function(a, b) {
+        var ga = spellings[a], gb = spellings[b];
+        if (ga.latest !== gb.latest) return ga.latest < gb.latest ? 1 : -1;
+        if (ga.count !== gb.count) return gb.count - ga.count;
+        return a < b ? -1 : 1;
+      });
+      out[canonId] = keys[0];
+    });
+    return out;
+  }
+
+  // Merge post-keyed maps (roleNotes / overrides / postsMeta) whose
+  // keys are punctuation/space spelling variants of one post into one
+  // entry per identity, keyed by the display spelling. Retitle
+  // old/new titles are different identities and are NOT merged here
+  // (existing behaviour: each title keeps its own Posts row; lookups
+  // resolve across the link). Nothing is deleted server-side by this
+  // merge alone: variant Posts rows are converged by buildOps, which
+  // emits the shared-field patch to every variant row.
+  // Precedence mirrors canonicalPersonMaps: the display-spelling key
+  // first, then a row carrying a Post ID, higher Version, key order.
+  // Role note: first non-empty by that ranking. Obsolete: an explicit
+  // 'active' override (written by the restore action) wins over a
+  // stale variant 'deleted'; otherwise 'deleted' on any variant wins,
+  // so a mark stored under the minority spelling still applies.
+  function canonicalPostMaps(s, displayMap) {
+    s = s || {};
+    var cats = ['roleNotes', 'overrides', 'postsMeta'];
+    var groups = {}; // identity -> [keys]
+    cats.forEach(function(cat) {
+      Object.keys(s[cat] || {}).forEach(function(key) {
+        var idk = postIdentityKey(key);
+        if (!idk) return;
+        if (!groups[idk]) groups[idk] = [];
+        if (groups[idk].indexOf(key) === -1) groups[idk].push(key);
+      });
+    });
+    var out = { roleNotes: {}, overrides: {}, postsMeta: {} };
+    Object.keys(groups).forEach(function(idk) {
+      var keys = groups[idk].slice().sort();
+      var metaOf = function(k) { return (s.postsMeta || {})[k] || {}; };
+      var displayKey = (displayMap && displayMap[idk]) || '';
+      var ranked = keys.slice().sort(function(a, b) {
+        var da = a === displayKey ? 0 : 1, db = b === displayKey ? 0 : 1;
+        if (da !== db) return da - db;
+        var ma = metaOf(a), mb = metaOf(b);
+        var pa = ma.postId ? 0 : 1, pb = mb.postId ? 0 : 1;
+        if (pa !== pb) return pa - pb;
+        var vv = (parseInt(mb.version, 10) || 0) -
+          (parseInt(ma.version, 10) || 0);
+        if (vv) return vv;
+        return a < b ? -1 : 1;
+      });
+      var winnerKey = displayKey || ranked[0];
+      // postsMeta: winner identity/version, fill blanks from variants.
+      var meta = {};
+      ranked.forEach(function(k) {
+        var m = metaOf(k);
+        Object.keys(m).forEach(function(f) {
+          if (f === 'variantPostIds') return;
+          if (meta[f] === undefined || meta[f] === '' || meta[f] === null) {
+            meta[f] = m[f];
+          }
+        });
+      });
+      var winnerMeta = metaOf(ranked[0]);
+      if (winnerMeta.postId !== undefined) meta.postId = winnerMeta.postId;
+      if (winnerMeta.version !== undefined) meta.version = winnerMeta.version;
+      // Every variant Posts row, so buildOps can converge shared
+      // fields (status / role note / rank) on all of them; without
+      // this a stale variant row would resurrect an obsolete mark or
+      // an old role note on the next sync. Internal only: stripped
+      // from content fingerprints.
+      var variants = [];
+      var seenPostId = {};
+      ranked.forEach(function(k) {
+        var m = metaOf(k);
+        (Array.isArray(m.variantPostIds) ? m.variantPostIds : [])
+          .forEach(function(v) {
+            if (v && v.postId && !seenPostId[str(v.postId)]) {
+              seenPostId[str(v.postId)] = 1;
+              variants.push({ postId: str(v.postId),
+                version: parseInt(v.version, 10) || 0, key: v.key || k });
+            }
+          });
+        if (m.postId && !seenPostId[str(m.postId)]) {
+          seenPostId[str(m.postId)] = 1;
+          variants.push({ postId: str(m.postId),
+            version: parseInt(m.version, 10) || 0, key: k });
+        }
+      });
+      if (variants.length > 1) meta.variantPostIds = variants;
+      // Obsolete / restore resolution across variants.
+      var override = '';
+      var hasDeleted = false;
+      ranked.forEach(function(k) {
+        var v = (s.overrides || {})[k];
+        if (v === 'active') override = 'active';
+        else if (v === 'deleted') hasDeleted = true;
+        else if (v && !override) override = v;
+      });
+      if (override !== 'active' && hasDeleted) override = 'deleted';
+      if (override) out.overrides[winnerKey] = override;
+      var statusDeleted = override === 'deleted' ||
+        (override !== 'active' && keys.some(function(k) {
+          return str(metaOf(k).status) === 'deleted';
+        }));
+      if (statusDeleted) meta.status = 'deleted';
+      else if (override === 'active') meta.status = 'active';
+      if (Object.keys(meta).length) out.postsMeta[winnerKey] = meta;
+      for (var i = 0; i < ranked.length; i++) {
+        var note = (s.roleNotes || {})[ranked[i]];
+        if (note !== undefined && note !== '' && note !== null) {
+          out.roleNotes[winnerKey] = note;
+          break;
+        }
+      }
+    });
+    return out;
   }
 
   function normaliseSnapshot(snapshot, options) {
@@ -766,13 +1018,25 @@
     var personMaps = canonicalPersonMaps(s, function (v) {
       return presenceOnly ? (v ? 'photo' : '') : imageMarker(v);
     });
+    // Post-keyed maps merge punctuation/space spelling variants into
+    // one entry under the display spelling (most recent mention).
+    var postMaps = canonicalPostMaps(s,
+      postDisplaySpellings(records, s.postRetitleLinks));
+    // Acting-tag overrides are keyed by movementId or by post key;
+    // post keys normalise to identity so an override stored under one
+    // spelling applies under every spelling.
+    var actingOverrides = {};
+    Object.keys(s.actingTagOverrides || {}).forEach(function(k) {
+      var nk = k.indexOf('||') >= 0 ? (postIdentityKey(k) || k) : k;
+      if (s.actingTagOverrides[k]) actingOverrides[nk] = s.actingTagOverrides[k];
+    });
     return {
       records: records,
       nicknames: cleanMap(personMaps.nicknames),
       notes: cleanMap(personMaps.notes),
       images: cleanMap(personMaps.images),
-      roleNotes: cleanMap(s.roleNotes),
-      overrides: cleanMap(s.overrides),
+      roleNotes: cleanMap(postMaps.roleNotes),
+      overrides: cleanMap(postMaps.overrides),
       supersessionLinks: cleanMetaMap(s.supersessionLinks),
       movementSupersessionLinks: cleanMetaMap(s.movementSupersessionLinks),
       adminOverrides: cleanMap(s.adminOverrides),
@@ -780,9 +1044,9 @@
       validationDismissalsSupported: s.validationDismissalsSupported === true,
       postRetitleLinks: normalisePostRetitleLinks(s.postRetitleLinks),
       postRetitleSupported: s.postRetitleSupported === true,
-      actingTagOverrides: cleanMap(s.actingTagOverrides),
+      actingTagOverrides: cleanMap(actingOverrides),
       colleaguesMeta: cleanMetaMap(personMaps.colleaguesMeta),
-      postsMeta: cleanMetaMap(s.postsMeta),
+      postsMeta: cleanMetaMap(postMaps.postsMeta),
       noticesMeta: cleanMetaMap(s.noticesMeta)
     };
   }
@@ -810,7 +1074,7 @@
                      // Derived from the title prefix (Miss vs Ms): identity
                      // noise, never a content difference.
                      'inferredRank', 'titleDerived'],
-    postsMeta: ['version', 'holder', 'since'],
+    postsMeta: ['version', 'holder', 'since', 'variantPostIds'],
     noticesMeta: ['version']
   };
   function contentSnapshot(snapshot) {
@@ -855,6 +1119,26 @@
     Object.keys(snap.postRetitleLinks || {}).forEach(function(k) {
       delete snap.postRetitleLinks[k].version;
     });
+    // Post display spelling is identity noise for content purposes:
+    // the same note/obsolete/meta stored under ASO(A1) vs ASO(A)1 (or
+    // a display-spelling flip after a newer mention) is not a content
+    // difference. Rekey post maps and retitle links by identity.
+    ['roleNotes', 'overrides', 'postsMeta'].forEach(function(cat) {
+      var rekeyed = {};
+      Object.keys(snap[cat] || {}).forEach(function(k) {
+        rekeyed[postIdentityKey(k) || k] = snap[cat][k];
+      });
+      snap[cat] = rekeyed;
+    });
+    var rekeyedLinks = {};
+    Object.keys(snap.postRetitleLinks || {}).forEach(function(k) {
+      var link = snap.postRetitleLinks[k];
+      rekeyedLinks[postIdentityKey(k) || k] = {
+        retitledToKey: postIdentityKey(link.retitledToKey),
+        effectiveDate: link.effectiveDate || ''
+      };
+    });
+    snap.postRetitleLinks = rekeyedLinks;
     return snap;
   }
 
@@ -1080,8 +1364,11 @@
       title: parts[0] || '', department: parts[1] || '',
       rankGroup: meta ? str(meta.rankGroup) : '',
       status: (snap.overrides || {})[key] === 'deleted' ? 'deleted'
+        : (snap.overrides || {})[key] === 'active' ? 'active'
         : (meta ? str(meta.status) || 'active' : 'active'),
       roleNote: str((snap.roleNotes || {})[key]),
+      variantPostIds: (meta && Array.isArray(meta.variantPostIds))
+        ? meta.variantPostIds : [],
       version: meta ? (parseInt(meta.version, 10) || 0) : 0
     };
   }
@@ -1184,8 +1471,10 @@
     }
     var pairKeys = [
       function(r) { return [r.name, r.date, r.posting_notice].join('\0'); },
-      function(r) { return [r.name, r.posting_notice, r.to_post].join('\0'); },
-      function(r) { return [r.name, r.date, r.to_post].join('\0'); }
+      function(r) { return [r.name, r.posting_notice,
+        postIdentityKeyOf(r.to_post, r.to_dept)].join('\0'); },
+      function(r) { return [r.name, r.date,
+        postIdentityKeyOf(r.to_post, r.to_dept)].join('\0'); }
     ];
     function pairMatch(a, b) {
       return pairKeys.some(function(k) { return k(a) === k(b); });
@@ -1412,35 +1701,123 @@
       }
     });
 
-    // Posts (role note / status / rank).
-    var postKeys = {};
-    [base, local].forEach(function(snap) {
+    // Posts (role note / status / rank). Grouped by post identity:
+    // base and local may key the same post under different spelling
+    // variants (or the display spelling flipped after a newer
+    // mention); that is one post, never a delete + create pair, and a
+    // punctuation-only title/department difference never patches the
+    // Posts sheet. A genuine shared-field change (status / role note
+    // / rank) is emitted to EVERY variant Posts row (ordinary post
+    // upserts by Post ID, so old GAS accepts them unchanged), or a
+    // stale variant row would resurrect the old value on next sync.
+    var postGroups = {}; // identity -> {baseKey, localKey}
+    [['base', base], ['local', local]].forEach(function(pair) {
+      var snap = pair[1];
       ['roleNotes', 'overrides', 'postsMeta'].forEach(function(cat) {
-        Object.keys(snap[cat] || {}).forEach(function(k) { postKeys[k] = 1; });
+        Object.keys(snap[cat] || {}).forEach(function(k) {
+          var idk = postIdentityKey(k) || k;
+          if (!postGroups[idk]) postGroups[idk] = {};
+          postGroups[idk][pair[0] + 'Key'] = k;
+        });
       });
     });
-    Object.keys(postKeys).sort().forEach(function(key) {
-      var b = postView(base, key), l = postView(local, key);
+    Object.keys(postGroups).sort().forEach(function(idk) {
+      var group = postGroups[idk];
+      var key = group.localKey || group.baseKey;
+      var b = group.baseKey ? postView(base, group.baseKey) : null;
+      var l = group.localKey ? postView(local, group.localKey) : null;
       if (!b && !l) return;
-      var entityId = (l && l.postId) || (b && b.postId) || '';
-      if (!entityId) {
-        if (stableStringify(b) !== stableStringify(l)) unsupported.push('post without ID: ' + key);
+      // Every variant row known on either side, winner first.
+      var variantRows = [];
+      var seenRow = {};
+      var baseRowVersion = {};
+      if (b) {
+        ((b.variantPostIds && b.variantPostIds.length) ? b.variantPostIds
+          : (b.postId ? [{ postId: b.postId, version: b.version }] : []))
+          .forEach(function(row) {
+            if (row.postId) {
+              baseRowVersion[str(row.postId)] =
+                parseInt(row.version, 10) || 0;
+            }
+          });
+      }
+      [l, b].forEach(function(view) {
+        if (!view) return;
+        var rows = (view.variantPostIds && view.variantPostIds.length)
+          ? view.variantPostIds
+          : (view.postId ? [{ postId: view.postId, version: view.version }] : []);
+        rows.forEach(function(row) {
+          if (row.postId && !seenRow[str(row.postId)]) {
+            seenRow[str(row.postId)] = 1;
+            variantRows.push({ postId: str(row.postId),
+              // baseVersion is the base snapshot's row version.
+              version: baseRowVersion[str(row.postId)] !== undefined
+                ? baseRowVersion[str(row.postId)]
+                : (parseInt(row.version, 10) || 0) });
+          }
+        });
+      });
+      if (!variantRows.length) {
+        if (stableStringify(b) !== stableStringify(l)) {
+          unsupported.push('post without ID: ' + key);
+        }
         return;
       }
       if (b && !l) {
-        push({ entityType: 'post', entityId: entityId, kind: 'delete',
-               baseVersion: b.version || 0, patch: {}, label: key,
-               baseValues: { 'Post Title': b.title }, localValues: {} });
+        variantRows.forEach(function(row) {
+          push({ entityType: 'post', entityId: row.postId, kind: 'delete',
+                 baseVersion: row.version || 0, patch: {}, label: key,
+                 baseValues: { 'Post Title': b.title }, localValues: {} });
+        });
         return;
       }
       var diff = metaPatch(
         [['title', 'Post Title'], ['department', 'Department'],
          ['rankGroup', 'Rank Group'], ['status', 'Status'], ['roleNote', 'Role Note']],
         b, l);
+      // Punctuation/space-only title or department change: identity
+      // noise, never a Posts-sheet rewrite.
+      if (b && postIdentityPart(b.title) === postIdentityPart(l.title)) {
+        delete diff.patch['Post Title'];
+        delete diff.baseValues['Post Title'];
+        delete diff.localValues['Post Title'];
+      }
+      if (b && postIdentityPart(b.department) ===
+          postIdentityPart(l.department)) {
+        delete diff.patch.Department;
+        delete diff.baseValues.Department;
+        delete diff.localValues.Department;
+      }
+      if (!b) {
+        // New post row: title/department must travel with the create.
+        diff.patch['Post Title'] = l.title;
+        diff.localValues['Post Title'] = l.title;
+        diff.patch.Department = l.department;
+        diff.localValues.Department = l.department;
+      }
       if (Object.keys(diff.patch).length) {
-        push({ entityType: 'post', entityId: entityId, kind: 'upsert',
-               baseVersion: b ? (b.version || 0) : 0, patch: diff.patch,
-               label: key, baseValues: diff.baseValues, localValues: diff.localValues });
+        variantRows.forEach(function(row, rowIndex) {
+          // Variant rows converge on shared fields only; their own
+          // title/department spelling is left as stored.
+          var patch = diff.patch;
+          var baseValues = diff.baseValues;
+          var localValues = diff.localValues;
+          if (rowIndex > 0) {
+            patch = {}; baseValues = {}; localValues = {};
+            ['Rank Group', 'Status', 'Role Note'].forEach(function(f) {
+              if (diff.patch[f] !== undefined) {
+                patch[f] = diff.patch[f];
+                baseValues[f] = diff.baseValues[f];
+                localValues[f] = diff.localValues[f];
+              }
+            });
+            if (!Object.keys(patch).length) return;
+          }
+          push({ entityType: 'post', entityId: row.postId, kind: 'upsert',
+                 baseVersion: row.version || 0, patch: patch,
+                 label: key, baseValues: baseValues,
+                 localValues: localValues });
+        });
       }
     });
 
@@ -1507,6 +1884,30 @@
 
     // Supersession links as edge ops.
     var baseEdges = linkEdges(base), localEdges = linkEdges(local);
+    // A post-retitle edge stored under one spelling and held locally
+    // under a variant is the same edge: no delete+upsert churn. An
+    // effective-date change upserts through the BASE (stored)
+    // spellings so old GAS finds the existing Links row.
+    Object.keys(localEdges).forEach(function(localKey) {
+      var l = localEdges[localKey];
+      if (!l || l.kind !== 'post-retitle' || baseEdges[localKey]) return;
+      var baseKey = Object.keys(baseEdges).find(function(k) {
+        var b = baseEdges[k];
+        return b && b.kind === 'post-retitle' &&
+          samePostIdentity(b.fromId, l.fromId) &&
+          samePostIdentity(b.toId, l.toId);
+      });
+      if (!baseKey) return;
+      if ((baseEdges[baseKey].effectiveDate || '') ===
+          (l.effectiveDate || '')) {
+        delete baseEdges[baseKey];
+        delete localEdges[localKey];
+      } else {
+        localEdges[baseKey] = Object.assign({}, baseEdges[baseKey],
+          { effectiveDate: l.effectiveDate || '' });
+        delete localEdges[localKey];
+      }
+    });
     var edgeKeys = {};
     Object.keys(baseEdges).forEach(function(k) { edgeKeys[k] = 1; });
     Object.keys(localEdges).forEach(function(k) { edgeKeys[k] = 1; });
@@ -1578,7 +1979,18 @@
       var keys = {};
       [target, source].forEach(function(snap) {
         Object.keys(snap.postsMeta || {}).forEach(function(key) {
-          if (str(snap.postsMeta[key].postId) === op.entityId) keys[key] = 1;
+          var meta = snap.postsMeta[key] || {};
+          var ids = [str(meta.postId)].concat(
+            (Array.isArray(meta.variantPostIds) ? meta.variantPostIds : [])
+              .map(function(v) { return str(v && v.postId); }));
+          if (ids.indexOf(str(op.entityId)) >= 0) keys[key] = 1;
+        });
+      });
+      // Same identity under another spelling in target must not
+      // survive as a duplicate post entry.
+      Object.keys(keys).forEach(function(key) {
+        Object.keys(target.postsMeta || {}).forEach(function(tk) {
+          if (postIdentityKey(tk) === postIdentityKey(key)) keys[tk] = 1;
         });
       });
       Object.keys(keys).forEach(function(key) {
@@ -1608,10 +2020,18 @@
         var oldKey = fromId, newKey = toId;
         try { oldKey = decodeURIComponent(fromId || ''); } catch (e) {}
         try { newKey = decodeURIComponent(toId || ''); } catch (e) {}
-        if (source.postRetitleLinks[oldKey]) {
-          target.postRetitleLinks[oldKey] = source.postRetitleLinks[oldKey];
-        } else {
-          delete target.postRetitleLinks[oldKey];
+        var sourceKey = Object.keys(source.postRetitleLinks).filter(
+          function(k) {
+            return postIdentityKey(k) === postIdentityKey(oldKey);
+          })[0];
+        Object.keys(target.postRetitleLinks).forEach(function(k) {
+          if (postIdentityKey(k) === postIdentityKey(oldKey)) {
+            delete target.postRetitleLinks[k];
+          }
+        });
+        if (sourceKey) {
+          target.postRetitleLinks[sourceKey] =
+            source.postRetitleLinks[sourceKey];
         }
         if (source.postRetitleSupported) target.postRetitleSupported = true;
         return normaliseSnapshot(target);
@@ -1728,8 +2148,16 @@
         snap.colleaguesMeta[name] = meta;
       } else if (op.entityType === 'post') {
         var key = null;
+        var variantRow = null;
         Object.keys(snap.postsMeta).forEach(function(k) {
-          if (str(snap.postsMeta[k].postId) === op.entityId) key = k;
+          var meta = snap.postsMeta[k] || {};
+          if (str(meta.postId) === str(op.entityId)) key = k;
+          (Array.isArray(meta.variantPostIds) ? meta.variantPostIds : [])
+            .forEach(function(v) {
+              if (v && str(v.postId) === str(op.entityId)) {
+                key = k; variantRow = v;
+              }
+            });
         });
         if (!key && patch['Post Title'] !== undefined) {
           key = patch['Post Title'] + '||' + (patch.Department || '');
@@ -1747,7 +2175,14 @@
         var pmeta = snap.postsMeta[key] || { postId: op.entityId };
         if (patch['Rank Group'] !== undefined) pmeta.rankGroup = patch['Rank Group'];
         if (patch.Status !== undefined) pmeta.status = patch.Status;
-        pmeta.version = parseInt(op.newVersion, 10) || pmeta.version || 0;
+        if (variantRow && str(pmeta.postId) !== str(op.entityId)) {
+          // Variant-row op: stamp that row's version only, never the
+          // winner row's (it is the delta base for the winner).
+          variantRow.version =
+            parseInt(op.newVersion, 10) || variantRow.version || 0;
+        } else {
+          pmeta.version = parseInt(op.newVersion, 10) || pmeta.version || 0;
+        }
         snap.postsMeta[key] = pmeta;
       } else if (op.entityType === 'notice') {
         var pn = patch['PN No.'];
@@ -1775,14 +2210,27 @@
           var prOld = str(patch.FromId || dec(edgeParts[1]));
           var prNew = str(patch.ToId || dec(edgeParts[2]));
           snap.postRetitleSupported = true;
+          // Stored under any spelling variant: match by identity.
+          var dropLinkIdentity = function(oldKey) {
+            var idk = postIdentityKey(oldKey);
+            Object.keys(snap.postRetitleLinks).forEach(function(k) {
+              if (postIdentityKey(k) === idk) {
+                delete snap.postRetitleLinks[k];
+              }
+            });
+          };
           if (op.kind === 'delete') {
-            if (prOld) delete snap.postRetitleLinks[normalisePostKey(prOld) || prOld];
+            if (prOld) dropLinkIdentity(prOld);
             var entOld = dec(edgeParts[1]);
-            if (entOld && entOld !== prOld) {
-              delete snap.postRetitleLinks[normalisePostKey(entOld) || entOld];
-            }
+            if (entOld && entOld !== prOld) dropLinkIdentity(entOld);
           } else if (prOld && prNew) {
-            var prev = snap.postRetitleLinks[normalisePostKey(prOld)] || {};
+            var prev = {};
+            Object.keys(snap.postRetitleLinks).forEach(function(k) {
+              if (postIdentityKey(k) === postIdentityKey(prOld)) {
+                prev = snap.postRetitleLinks[k];
+              }
+            });
+            dropLinkIdentity(prOld);
             snap.postRetitleLinks[prOld] = {
               retitledToKey: prNew,
               effectiveDate: patch.EffectiveDate !== undefined
@@ -2051,11 +2499,20 @@
     parseRemarkDepartureMentions: parseRemarkDepartureMentions,
     isDuplicateDepartureRecord: isDuplicateDepartureRecord,
     synthesizeRemarkDepartures: synthesizeRemarkDepartures,
+    postIdentityPart: postIdentityPart,
+    postIdentityKeyOf: postIdentityKeyOf,
+    postIdentityKey: postIdentityKey,
+    samePostIdentity: samePostIdentity,
+    normalisePostKey: normalisePostKey,
     normalisePostRetitleLinks: normalisePostRetitleLinks,
     canonicalPostKey: canonicalPostKey,
+    canonicalPostIdentity: canonicalPostIdentity,
+    samePostKey: samePostKey,
     postRetitleChain: postRetitleChain,
     postRetitleAliases: postRetitleAliases,
     validatePostRetitleLink: validatePostRetitleLink,
+    postDisplaySpellings: postDisplaySpellings,
+    canonicalPostMaps: canonicalPostMaps,
     normaliseSnapshot: normaliseSnapshot,
     fingerprintSnapshot: fingerprintSnapshot,
     contentSnapshot: contentSnapshot,
