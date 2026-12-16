@@ -482,6 +482,8 @@ function readPostRetitleLinks_() {
         var oldKey = String(row[2] || '');
         var newKey = String(row[3] || '');
         if (!oldKey || !newKey || oldKey === newKey) return;
+        // Punctuation-only difference = same post: never a retitle.
+        if (postIdentityKey_(oldKey) === postIdentityKey_(newKey)) return;
         var eff = row[10];
         out[oldKey] = {
           retitledToKey: newKey,
@@ -518,6 +520,99 @@ function splitPostKey_(key) {
   var sep = s.lastIndexOf('||');
   if (sep < 0) return { post: s, dept: '' };
   return { post: s.substring(0, sep), dept: s.substring(sep + 2) };
+}
+
+// ---- post identity (punctuation/space-insensitive, 3.13) -----------------
+// 'ASO(A1)' in GLD and 'ASO(A)1' in GLD are one post; 'Plan D' and
+// 'PlanD' are one department. Identity = alphanumeric-only uppercase
+// of title and department, kept apart by '||' so title/department
+// boundaries cannot collide. Accented Latin and CJK letters are kept
+// so distinct Chinese titles never merge. Mirrors sync-utils.js.
+// Movements/Posts stored strings are never rewritten; only grouping,
+// occupancy and readable projections use identity.
+function postIdentityPart_(value) {
+  return String(value == null ? '' : value).toUpperCase()
+    .replace(/[^A-Z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+}
+function postIdentityKey_(key) {
+  var parts = splitPostKey_(key);
+  return postIdentityPart_(parts.post) + '||' + postIdentityPart_(parts.dept);
+}
+function samePostIdentity_(a, b) {
+  return postIdentityKey_(a) === postIdentityKey_(b);
+}
+// Retitle chain in identity space: a link stored under any spelling
+// variant resolves every variant; punctuation-only self-links and
+// duplicate old identities are ignored (first sorted key wins).
+function retitleIdentityMap_(retitleLinks) {
+  var map = {};
+  Object.keys(retitleLinks || {}).sort().forEach(function(oldKey) {
+    var link = retitleLinks[oldKey];
+    if (!link || !link.retitledToKey) return;
+    var from = postIdentityKey_(oldKey);
+    var to = postIdentityKey_(link.retitledToKey);
+    if (from === to || map[from]) return;
+    map[from] = { to: to, toKey: String(link.retitledToKey) };
+  });
+  return map;
+}
+function canonicalPostIdentity_(key, retitleLinks) {
+  var map = retitleIdentityMap_(retitleLinks);
+  var cur = postIdentityKey_(key);
+  var seen = {};
+  while (map[cur] && !seen[cur]) { seen[cur] = true; cur = map[cur].to; }
+  return cur;
+}
+// Display spelling per canonical identity: spelling of the most
+// recent movement mention (effective date), majority count on a tie,
+// then spelling order. Mentions under a retitled-away title do not
+// compete; the stored retitle target is the fallback.
+function postDisplaySpellings_(mov, retitleLinks) {
+  var map = retitleIdentityMap_(retitleLinks);
+  var canonOf = function(identity) {
+    var cur = identity, seen = {};
+    while (map[cur] && !seen[cur]) { seen[cur] = true; cur = map[cur].to; }
+    return cur;
+  };
+  var stats = {};
+  (mov || []).forEach(function(m) {
+    if (!m || m.superseded === 'TRUE' || m.cancelled === 'TRUE') return;
+    var date = String(m.dateKey || '');
+    [[m.fromPost, m.fromDept], [m.toPost, m.toDept]].forEach(function(pair) {
+      var post = String(pair[0] || '').trim();
+      var dept = String(pair[1] || '').trim();
+      if (!post && !dept) return;
+      if (departureReasonFromValue_(post) || departureReasonFromValue_(dept)) return;
+      var key = post + '||' + dept;
+      var identity = postIdentityKey_(key);
+      var canon = canonOf(identity);
+      if (identity !== canon) return;
+      if (!stats[canon]) stats[canon] = {};
+      var s = stats[canon][key] || (stats[canon][key] = { count: 0, latest: '' });
+      s.count++;
+      if (date > s.latest) s.latest = date;
+    });
+  });
+  var out = {};
+  Object.keys(stats).forEach(function(canon) {
+    out[canon] = Object.keys(stats[canon]).sort(function(a, b) {
+      var sa = stats[canon][a], sb = stats[canon][b];
+      if (sa.latest !== sb.latest) return sa.latest < sb.latest ? 1 : -1;
+      if (sa.count !== sb.count) return sb.count - sa.count;
+      return a < b ? -1 : (a > b ? 1 : 0);
+    })[0];
+  });
+  Object.keys(map).forEach(function(from) {
+    var canon = canonOf(from);
+    if (!out[canon] && map[from].toKey) {
+      var cur = from, seen = {}, targetKey = '';
+      while (map[cur] && !seen[cur]) {
+        seen[cur] = true; targetKey = map[cur].toKey; cur = map[cur].to;
+      }
+      if (targetKey) out[canon] = targetKey;
+    }
+  });
+  return out;
 }
 
 function addWorkbookMetadata(result) {
@@ -899,42 +994,56 @@ function refreshCurrentView(mov, posts, col, occupancy, colMap, today, retitleLi
   // canonical key (computeOccupancy), so the holder follows the post
   // across titles. The canonical row (when present) supplies the role
   // note; the group is Obsolete only when every row in it is deleted.
-  var groups = {};   // canonicalKey -> { rows: [], canonicalRow, retitled: bool }
+  // Group by canonical post IDENTITY: spelling variants and retitle
+  // aliases are one post. Display spelling = most recent movement
+  // mention (majority tie-break), else a canonical-identity row.
+  var displayMap = postDisplaySpellings_(mov, retitleLinks);
+  var groups = {};   // canonicalIdentity -> { rows, canonicalRow, retitled }
   var groupOrder = [];
   for (var i = 0; i < posts.length; i++) {
     var p = posts[i];
-    var key = (p.post || '') + '||' + (p.dept || '');
-    var canonKey = canonicalPostKey_(key, retitleLinks);
+    var key = String(p.post || '').trim() + '||' + String(p.dept || '').trim();
+    var canonKey = canonicalPostIdentity_(key, retitleLinks);
     if (!groups[canonKey]) {
       groups[canonKey] = { rows: [], canonicalRow: null, retitled: false };
       groupOrder.push(canonKey);
     }
     groups[canonKey].rows.push(p);
-    if (key === canonKey) groups[canonKey].canonicalRow = p;
-    else groups[canonKey].retitled = true;
+    if (postIdentityKey_(key) === canonKey) {
+      if (!groups[canonKey].canonicalRow ||
+          key === displayMap[canonKey]) groups[canonKey].canonicalRow = p;
+    } else groups[canonKey].retitled = true;
   }
 
   var rows = [];
   groupOrder.forEach(function(canonKey) {
     var g = groups[canonKey];
-    var canon = splitPostKey_(canonKey);
     var rep = g.canonicalRow || g.rows[0];
+    var canon = splitPostKey_(displayMap[canonKey] ||
+      (String(rep.post || '').trim() + '||' + String(rep.dept || '').trim()));
     var roleNote = rep.roleNote || '';
     if (!roleNote) {
       for (var r = 0; r < g.rows.length; r++) {
         if (g.rows[r].roleNote) { roleNote = g.rows[r].roleNote; break; }
       }
     }
-    var allDeleted = g.rows.every(function(row) { return row.status === 'deleted'; });
+    // Obsolete when a canonical-identity row is marked deleted (the
+    // mark may sit on a minority spelling); a retitled-away old
+    // title's mark does not hide the current post.
+    var allDeleted = g.rows.some(function(row) {
+      return row.status === 'deleted' &&
+        postIdentityKey_(String(row.post || '').trim() + '||' +
+          String(row.dept || '').trim()) === canonKey;
+    });
     var occ = occupancy[canonKey];
     var holder = occ ? (occ.holder || '') : '';
     var since = occ ? (occ.since || '') : '';
     var status = occ ? (occ.status || 'Vacant') : 'Vacant';
     // Fallback only when movements say nothing about this post at all
-    // (no occupancy entry — an explicit Vacant entry wins) and a
-    // retitle collapsed rows: merge holder/since from whichever Posts
-    // row carries them (canonical row first).
-    if (!occ && g.retitled) {
+    // (no occupancy entry — an explicit Vacant entry wins) and rows
+    // collapsed (retitle or spelling variants): merge holder/since
+    // from whichever Posts row carries them (canonical row first).
+    if (!occ && (g.retitled || g.rows.length > 1)) {
       var ordered = (g.canonicalRow ? [g.canonicalRow] : []).concat(g.rows);
       for (var h = 0; h < ordered.length; h++) {
         if (ordered[h].holder) {
@@ -983,8 +1092,11 @@ function refreshFutureMovements(mov, today, colMap, retitleLinks) {
     var depFut = departureInfo_(m.movementType, m.departureReason, m.toPost, m.toDept);
     // Destination shown under its current (canonical) title; the
     // Movements row itself keeps the original strings.
+    var destKey = (m.toPost || '') + '||' + (m.toDept || '');
+    var destIdentity = canonicalPostIdentity_(destKey, retitleLinks);
     var dest = depFut.movementType === 'Departure' ? null
-      : splitPostKey_(canonicalPostKey_((m.toPost || '') + '||' + (m.toDept || ''), retitleLinks));
+      : splitPostKey_(postDisplaySpellings_(mov, retitleLinks)[destIdentity] ||
+          canonicalPostKey_(destKey, retitleLinks));
     rows.push([
       composeDisplayName_((colMap && colMap[stripTitlePrefix_(m.name || '')] || {}).title || '', m.name || ''),
       depFut.movementType === 'Departure' ? depFut.departureReason : dest.post,
@@ -1030,20 +1142,31 @@ function refreshDepartmentSummary(mov, posts, occupancy, today, retitleLinks) {
 
   // Count each retitled post once, under its canonical dept: group
   // Posts rows by canonical key first (old + current title = one post).
-  var groups = {};   // canonicalKey -> { allDeleted: bool }
+  var displayMap = postDisplaySpellings_(mov, retitleLinks);
+  var groups = {};   // canonicalIdentity -> { obsolete, displayKey }
   for (var i = 0; i < posts.length; i++) {
     var p = posts[i];
-    var canonKey = canonicalPostKey_((p.post || '') + '||' + (p.dept || ''), retitleLinks);
-    if (!groups[canonKey]) groups[canonKey] = { allDeleted: true };
-    if (p.status !== 'deleted') groups[canonKey].allDeleted = false;
+    var key = String(p.post || '').trim() + '||' + String(p.dept || '').trim();
+    var canonKey = canonicalPostIdentity_(key, retitleLinks);
+    if (!groups[canonKey]) {
+      groups[canonKey] = { obsolete: false, displayKey: key };
+    }
+    if (postIdentityKey_(key) === canonKey) {
+      if (p.status === 'deleted') groups[canonKey].obsolete = true;
+      if (key === displayMap[canonKey] ||
+          postIdentityKey_(groups[canonKey].displayKey) !== canonKey) {
+        groups[canonKey].displayKey = key;
+      }
+    }
   }
 
   var depts = {};
   Object.keys(groups).forEach(function(canonKey) {
-    var d = splitPostKey_(canonKey).dept || '(Unknown)';
+    var d = splitPostKey_(displayMap[canonKey] ||
+      groups[canonKey].displayKey).dept || '(Unknown)';
     if (!depts[d]) depts[d] = { total:0, occupied:0, vacant:0, acting:0, future:0, obsolete:0 };
     depts[d].total++;
-    if (groups[canonKey].allDeleted) { depts[d].obsolete++; return; }
+    if (groups[canonKey].obsolete) { depts[d].obsolete++; return; }
     var occ = occupancy[canonKey] || {};
     if (occ.status === 'Occupied') depts[d].occupied++;
     else if (occ.status === 'Acting') depts[d].acting++;
@@ -1051,9 +1174,20 @@ function refreshDepartmentSummary(mov, posts, occupancy, today, retitleLinks) {
     if (occ.futureIncoming) depts[d].future++;
   });
 
-  var rows = Object.keys(depts).sort().map(function(d) {
-    var c = depts[d];
-    return [d, c.total, c.occupied, c.vacant, c.acting, c.future, c.obsolete];
+  var deptGroups = {};
+  Object.keys(depts).forEach(function(d) {
+    var id = postIdentityPart_(d);
+    if (!deptGroups[id]) deptGroups[id] = { names: {}, total:0, occupied:0, vacant:0, acting:0, future:0, obsolete:0 };
+    var g = deptGroups[id], c = depts[d];
+    g.names[d] = (g.names[d] || 0) + c.total;
+    ['total','occupied','vacant','acting','future','obsolete'].forEach(function(f) { g[f] += c[f]; });
+  });
+  var rows = Object.keys(deptGroups).map(function(id) {
+    var g = deptGroups[id];
+    var d = Object.keys(g.names).sort(function(a, b) {
+      return g.names[b] - g.names[a] || (a < b ? -1 : 1);
+    })[0];
+    return [d, g.total, g.occupied, g.vacant, g.acting, g.future, g.obsolete];
   });
   rows.sort(function(a, b) { return (b[1] || 0) - (a[1] || 0); });
 
@@ -1260,12 +1394,12 @@ function computeOccupancy(mov, posts, today, retitleLinks) {
     // Post-retitle (3.12): occupancy is keyed by canonical post key, so
     // a movement recorded under the old title appoints/vacates the
     // current-title post. Movement strings themselves are untouched.
-    var fromKey = canonicalPostKey_((m.fromPost || '') + '||' + (m.fromDept || ''), retitleLinks);
+    var fromKey = canonicalPostIdentity_((m.fromPost || '') + '||' + (m.fromDept || ''), retitleLinks);
     var depOcc = departureInfo_(m.movementType, m.departureReason, m.toPost, m.toDept);
     // Departures vacate the from-post and appoint nobody (also legacy
     // fake-post rows not yet converted).
     var toKey = depOcc.movementType === 'Departure'
-      ? '||' : canonicalPostKey_((m.toPost || '') + '||' + (m.toDept || ''), retitleLinks);
+      ? '||' : canonicalPostIdentity_((m.toPost || '') + '||' + (m.toDept || ''), retitleLinks);
     var rt = (m.remarkType || '').toLowerCase();
     // Leave alone does not release a post. A different explicit destination
     // represents a redeployment and is replayed as a substantive move below.
@@ -2910,15 +3044,24 @@ function applyOpsUnderLock_(payload) {
           : (row ? String(row[idx.FromId] || '') : '');
         var prTo = op.patch.ToId !== undefined ? String(op.patch.ToId || '')
           : (row ? String(row[idx.ToId] || '') : '');
-        if (prFrom && prFrom === prTo) { conflict('post-retitle-self'); return; }
+        if (prFrom && prTo && samePostIdentity_(prFrom, prTo)) {
+          // Punctuation/space-only difference = already the same post:
+          // applied as a no-op, never stored, never a cycle error.
+          applied.push({ opId: op.opId, entityType: op.entityType,
+            entityId: op.entityId, newVersion: serverVersion, noop: true });
+          return;
+        }
         if (prFrom && prTo) {
           var prEdges = {};
           var prAdd = function(f, t) {
             if (!f || !t) return;
+            f = postIdentityKey_(f); t = postIdentityKey_(t);
+            if (f === t) return;
             if (!prEdges[f]) prEdges[f] = [];
             if (prEdges[f].indexOf(t) === -1) prEdges[f].push(t);
           };
           var prRemove = function(f, t) {
+            f = postIdentityKey_(f); t = postIdentityKey_(t);
             if (prEdges[f]) prEdges[f] = prEdges[f].filter(function(x) { return x !== t; });
           };
           table.rows.forEach(function(r, ri) {
@@ -2941,10 +3084,10 @@ function applyOpsUnderLock_(payload) {
               }
             }
           }
-          var prSeen = {}, prStack = [prTo], prCyclic = false;
+          var prSeen = {}, prStack = [postIdentityKey_(prTo)], prCyclic = false;
           while (prStack.length) {
             var prCur = prStack.pop();
-            if (prCur === prFrom) { prCyclic = true; break; }
+            if (prCur === postIdentityKey_(prFrom)) { prCyclic = true; break; }
             if (prSeen[prCur]) continue;
             prSeen[prCur] = true;
             (prEdges[prCur] || []).forEach(function(n) { prStack.push(n); });
@@ -3003,6 +3146,29 @@ function applyOpsUnderLock_(payload) {
         if (samePersonName_(prow[idx.Name], op.patch.Name)) {
           row = prow;
           serverVersion = parseInt(prow[idx.Version], 10) || 0;
+          conflict('identity-exists');
+          return;
+        }
+      }
+    }
+    // Post identity safeguard: a post create whose title+department is
+    // a punctuation/space variant of an existing alive Posts row
+    // (different Post ID) must not duplicate the post. Conflict with
+    // the existing row so the client adopts its ID. Variant-row
+    // convergence ops use existing IDs and are unaffected.
+    if (!row && op.entityType === 'post' && op.kind === 'upsert' &&
+        op.patch && (op.patch['Post Title'] || op.patch.Department)) {
+      var newPostKey = String(op.patch['Post Title'] || '').trim() + '||' +
+        String(op.patch.Department || '').trim();
+      for (var qi = 0; qi < table.rows.length; qi++) {
+        var qrow = table.rows[qi];
+        if (!qrow[0] || String(qrow[0]) === String(op.entityId)) continue;
+        if (idx.DeletedAt !== undefined && qrow[idx.DeletedAt]) continue;
+        var qKey = String(qrow[idx['Post Title']] || '').trim() + '||' +
+          String(qrow[idx.Department] || '').trim();
+        if (qKey !== '||' && samePostIdentity_(qKey, newPostKey)) {
+          row = qrow;
+          serverVersion = parseInt(qrow[idx.Version], 10) || 0;
           conflict('identity-exists');
           return;
         }
@@ -4228,7 +4394,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.12-post-retitle',
+        version: '3.13-post-identity',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
