@@ -136,19 +136,27 @@ function getSortedMovements() {
 
 // ---- post helpers ----------------------------------------------------------
 
+// Post identity is punctuation/space-insensitive: ASO(A1) and
+// ASO(A)1, SO(SD) and SO(S&D), dept 'Plan D' and 'PlanD' are ONE
+// occupancy entry. Identity key = alphanumeric-only uppercase of
+// title and dept, separator kept (accented Latin / CJK letters kept).
+// Keep in sync with sync-utils.js postIdentityPart.
+//
 // Post-retitle links (global _postRetitleLinks, set by the app):
 //   { "OldTitle||Dept": { retitledToKey: "NewTitle||Dept", ... } }
-// A retitled post is ONE occupancy entry under its canonical (new)
-// title/dept. Matching is normalised per part (trim, lower-case,
-// collapse whitespace, mirroring validation's normalizeKey), the
-// old->new chain is followed cycle-safely, and a link may change the
-// department. The same title in a different department stays a
-// distinct post unless linked. With no links postKey is byte-identical
-// to the pre-link trim-only key, and an unlinked post keeps its own
-// recorded casing even when links exist for other posts.
+// A retitled post is also ONE occupancy entry, under the canonical
+// (new) title's identity. Matching is by identity, the old->new chain
+// is followed cycle-safely, and a link may change the department. The
+// same title in a different department stays a distinct post unless
+// linked. A punctuation-only link is a self-edge and is dropped: the
+// variants already merge without it. Display spelling (entry
+// postTitle/deptName) is resolved per snapshot from movement mentions
+// (most recent, majority tie-break); the state key itself is the
+// identity key and must never be shown to the user.
 
-function _occupancyNormalizePart(value) {
-  return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+function _occupancyIdentityPart(value) {
+  return String(value || '').toUpperCase()
+    .replace(/[^A-Z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
 }
 
 function _occupancySplitKey(key) {
@@ -158,21 +166,24 @@ function _occupancySplitKey(key) {
   return [s.slice(0, sep), s.slice(sep + 2)];
 }
 
-function _occupancyKeyNorm(key) {
-  var parts = _occupancySplitKey(key);
-  if (!parts) return '';
-  var post = _occupancyNormalizePart(parts[0]);
-  var dept = _occupancyNormalizePart(parts[1]);
-  if (!post || !dept) return '';
-  return post + '||' + dept;
+function _occupancyIdentityKey(post, dept) {
+  var title = _occupancyIdentityPart(post);
+  if (!title) return '';
+  return title + '||' + _occupancyIdentityPart(dept);
 }
 
-// { alias: {normOld: {norm: normNew, display: "NewTitle||Dept"}},
-//   targetDisplay: {normNew: "NewTitle||Dept"} }
-// targetDisplay lets a movement already stated under the new title
-// (any casing) land on the same canonical entry as one stated under
-// the old title. Malformed entries are skipped; first entry wins on
-// a normalised-key collision.
+function _occupancyKeyIdentity(key) {
+  var parts = _occupancySplitKey(key);
+  if (!parts) return '';
+  return _occupancyIdentityKey(parts[0], parts[1]);
+}
+
+// { alias: {identityOld: identityNew},
+//   targetDisplay: {identityNew: "NewTitle||Dept"} }
+// targetDisplay is the display-spelling fallback for a retitled post
+// with no mention stated under the new title yet. Malformed and
+// punctuation-only (self-identity) entries are skipped; first entry
+// wins on an identity collision.
 function _occupancyRetitleMaps() {
   var links = (typeof _postRetitleLinks !== 'undefined')
     ? _postRetitleLinks : null;
@@ -187,25 +198,20 @@ function _occupancyRetitleMaps() {
 
   var alias = {};
   var targetDisplay = {};
-  Object.keys(links).forEach(function(oldKey) {
+  Object.keys(links).sort().forEach(function(oldKey) {
     var entry = links[oldKey];
     var target = typeof entry === 'string'
       ? entry : (entry && entry.retitledToKey);
     var oldParts = _occupancySplitKey(oldKey);
     var newParts = _occupancySplitKey(target);
     if (!oldParts || !newParts) return;
-    var fromPost = _occupancyNormalizePart(oldParts[0]);
-    var fromDept = _occupancyNormalizePart(oldParts[1]);
-    var toPost = _occupancyNormalizePart(newParts[0]);
-    var toDept = _occupancyNormalizePart(newParts[1]);
-    if (!fromPost || !fromDept || !toPost || !toDept) return;
-    var from = fromPost + '||' + fromDept;
-    var to = toPost + '||' + toDept;
+    var from = _occupancyIdentityKey(oldParts[0], oldParts[1]);
+    var to = _occupancyIdentityKey(newParts[0], newParts[1]);
+    if (!from || !to || from === to) return;
+    if (!String(oldParts[1]).trim() || !String(newParts[1]).trim()) return;
     var display = String(newParts[0]).trim() + '||' +
       String(newParts[1]).trim();
-    if (alias[from] === undefined) {
-      alias[from] = { norm: to, display: display };
-    }
+    if (alias[from] === undefined) alias[from] = to;
     if (targetDisplay[to] === undefined) targetDisplay[to] = display;
   });
 
@@ -214,9 +220,9 @@ function _occupancyRetitleMaps() {
   return _occupancyRetitleAlias;
 }
 
-function _occupancyCanonicalNorm(norm, maps) {
+function _occupancyCanonicalIdentity(identity, maps) {
   var path = [];
-  var current = norm;
+  var current = identity;
   while (maps && maps.alias[current] !== undefined) {
     var seenAt = path.indexOf(current);
     if (seenAt >= 0) {
@@ -225,35 +231,83 @@ function _occupancyCanonicalNorm(norm, maps) {
       return path.slice(seenAt).sort()[0];
     }
     path.push(current);
-    current = maps.alias[current].norm;
+    current = maps.alias[current];
   }
   return current;
 }
 
+// Canonical post identity key for a title/dept pair, across spelling
+// variants and retitle links. Blank title keeps the legacy '||'
+// sentinel that callers filter out.
 function postKey(post, dept) {
-  var rawKey = String(post || '').trim() + '||' + String(dept || '').trim();
-  var maps = _occupancyRetitleMaps();
-  if (!maps) return rawKey;
-  var normPost = _occupancyNormalizePart(post);
-  var normDept = _occupancyNormalizePart(dept);
-  if (!normPost || !normDept) return rawKey;
-  var norm = normPost + '||' + normDept;
-  if (maps.alias[norm] === undefined &&
-      maps.targetDisplay[norm] === undefined) {
-    return rawKey;
-  }
-  var finalNorm = _occupancyCanonicalNorm(norm, maps);
-  return maps.targetDisplay[finalNorm] || rawKey;
+  if (!String(post || '').trim()) return '||';
+  var identity = _occupancyIdentityKey(post, dept);
+  if (!identity) return '||';
+  return _occupancyCanonicalIdentity(identity, _occupancyRetitleMaps());
 }
 
-// Canonicalise an existing "Title||Dept" key string. With no retitle
-// links the key is returned exactly as passed.
+// Canonicalise an existing "Title||Dept" key string (any spelling) to
+// the post identity key.
 function _occupancyCanonicalKeyString(key) {
-  var maps = _occupancyRetitleMaps();
-  if (!maps || !Object.keys(maps.alias).length) return key;
   var parts = _occupancySplitKey(key);
   if (!parts) return key;
   return postKey(parts[0], parts[1]);
+}
+
+// Display spelling per canonical identity from mentions on or before
+// the selected date: most recent mention wins, majority breaks ties,
+// spelling order makes it deterministic. Mentions stated under a
+// retitled post's old title do not compete (the new title shows);
+// with none, the link target spelling is the fallback.
+function _occupancyDisplaySpellings(movements, selectedDateKey) {
+  var maps = _occupancyRetitleMaps();
+  var groups = {};
+  var fallback = {};
+  (movements || []).forEach(function(movement) {
+    var dateKey = movement.effectiveDateKey || '';
+    if (!/^\d{8}$/.test(dateKey) || dateKey > selectedDateKey) return;
+    var pairs = [
+      getPostPair(movement, 'from'),
+      movement.movementType === 'Departure'
+        ? null : getPostPair(movement, 'to')
+    ];
+    pairs.forEach(function(pair) {
+      if (!pair || !pair.postTitle || !pair.deptName) return;
+      var spelling = pair.postTitle.trim() + '||' + pair.deptName.trim();
+      var identity = _occupancyIdentityKey(pair.postTitle, pair.deptName);
+      var canonical = _occupancyCanonicalIdentity(identity, maps);
+      if (!fallback[canonical]) {
+        fallback[canonical] = (maps && maps.targetDisplay[canonical]) ||
+          spelling;
+      }
+      if (identity !== canonical) return;
+      if (!groups[canonical]) groups[canonical] = {};
+      var g = groups[canonical][spelling] ||
+        (groups[canonical][spelling] = { count: 0, latest: '' });
+      g.count++;
+      if (dateKey > g.latest) g.latest = dateKey;
+    });
+  });
+  var out = {};
+  Object.keys(fallback).forEach(function(canonical) {
+    var spellings = groups[canonical] || {};
+    var keys = Object.keys(spellings);
+    var chosen = fallback[canonical];
+    if (keys.length) {
+      keys.sort(function(a, b) {
+        var ga = spellings[a], gb = spellings[b];
+        if (ga.latest !== gb.latest) return ga.latest < gb.latest ? 1 : -1;
+        if (ga.count !== gb.count) return gb.count - ga.count;
+        return a < b ? -1 : 1;
+      });
+      chosen = keys[0];
+    }
+    var parts = _occupancySplitKey(chosen) || [chosen, ''];
+    out[canonical] = {
+      key: chosen, title: parts[0], dept: parts[1]
+    };
+  });
+  return out;
 }
 
 function getPostPair(movement, direction) {
@@ -283,64 +337,53 @@ function getCurrentOverrideStatus(key, selectedDateKey) {
   /*
    * postOverrides contains only present-state instructions and does not
    * contain an effective date. Therefore it is applied only to today.
+   * Keys are stored "Title||Dept" strings in any spelling; matching is
+   * by post identity, so a mark stored under ASO(A1) applies to the
+   * ASO(A)1 entry. An obsolete override recorded under a retitled
+   * post's OLD title must not hide the canonical (new-title) entry:
+   * only overrides whose own identity is the canonical identity
+   * apply. An explicit 'active' (restore) wins over a stale variant
+   * 'deleted'.
    */
   if (selectedDateKey !== formatTodayKey()) {
     return '';
   }
-
   if (typeof postOverrides === 'undefined' || !postOverrides) {
     return '';
   }
-
   var maps = _occupancyRetitleMaps();
-  var hasLinks = !!(maps && Object.keys(maps.alias).length);
-  var keyNorm = hasLinks ? _occupancyKeyNorm(key) : '';
-
-  // An obsolete override recorded under a retitled post's OLD key
-  // must not hide the canonical (new-title) entry: only the
-  // canonical key's own override applies.
-  if (keyNorm && _occupancyCanonicalNorm(keyNorm, maps) !== keyNorm) {
-    return '';
-  }
-
-  if (postOverrides[key] === 'deleted') {
-    return 'deleted';
-  }
-
-  if (hasLinks && keyNorm &&
-      !Object.prototype.hasOwnProperty.call(postOverrides, key)) {
-    // Canonical key's override stored under a casing/whitespace
-    // variant of the canonical title/dept still applies; an
-    // old-title override (canonical norm differs) never does.
-    for (var overrideKey in postOverrides) {
-      if (!Object.prototype.hasOwnProperty.call(postOverrides, overrideKey)) {
-        continue;
-      }
-      if (postOverrides[overrideKey] !== 'deleted') continue;
-      var overrideNorm = _occupancyKeyNorm(overrideKey);
-      if (overrideNorm !== keyNorm) continue;
-      if (_occupancyCanonicalNorm(overrideNorm, maps) !== overrideNorm) {
-        continue;
-      }
-      return 'deleted';
-    }
-  }
-
-  return '';
+  var canonical = _occupancyCanonicalKeyString(key);
+  var status = '';
+  Object.keys(postOverrides).forEach(function(overrideKey) {
+    var identity = _occupancyKeyIdentity(overrideKey);
+    if (!identity || identity !== canonical) return;
+    if (_occupancyCanonicalIdentity(identity, maps) !== identity) return;
+    if (postOverrides[overrideKey] === 'active') status = 'active';
+    else if (postOverrides[overrideKey] === 'deleted' &&
+        status !== 'active') status = 'deleted';
+  });
+  return status;
 }
 
-function ensureEntry(state, key, movement, selectedDateKey) {
+function ensureEntry(state, key, movement, selectedDateKey, display) {
   if (!state[key]) {
-    // key is canonical (postKey), so title/dept shown are the new
-    // title/dept for a retitled post. Split on the first '||' so a
-    // department containing '||' is not truncated.
-    var sep = key.indexOf('||');
+    // key is the canonical identity key; title/dept shown come from
+    // the display spelling resolver, never from splitting the
+    // identity key (ASOA1 is not a title).
     var isObsolete = getCurrentOverrideStatus(key, selectedDateKey) === 'deleted';
+    var title = display ? display.title : '';
+    var dept = display ? display.dept : '';
+    if (!title && movement) {
+      var pair = getPostPair(movement, 'to') ||
+        getPostPair(movement, 'from');
+      if (pair) { title = pair.postTitle; dept = pair.deptName; }
+    }
 
     state[key] = {
       postKey: key,
-      postTitle: sep >= 0 ? key.slice(0, sep) : key,
-      deptName: sep >= 0 ? key.slice(sep + 2) : '',
+      postDisplayKey: title ? title + '||' + dept : key,
+      postTitle: title,
+      deptName: dept,
       substantiveHolder: null,
       actingHolder: null,
       futureIncoming: null,
@@ -349,6 +392,11 @@ function ensureEntry(state, key, movement, selectedDateKey) {
       lastMovement: movement || null,
       heldSince: ''
     };
+  } else if (display && display.title &&
+      state[key].postDisplayKey !== display.key) {
+    state[key].postDisplayKey = display.key;
+    state[key].postTitle = display.title;
+    state[key].deptName = display.dept;
   }
 
   if (
@@ -493,6 +541,8 @@ function getOccupancySnapshot(asOfDate) {
 
   var movements = getSortedMovements();
   var state = {};
+  var displaySpellings = _occupancyDisplaySpellings(
+    movements, selectedDateKey);
 
   /*
    * Tracks each person's currently held substantive and acting appointments.
@@ -562,7 +612,8 @@ function getOccupancySnapshot(asOfDate) {
         state,
         fromKey,
         movement,
-        selectedDateKey
+        selectedDateKey,
+        displaySpellings[fromKey]
       );
 
       removeSubstantiveHolder(fromEntry, movement.personId);
@@ -588,7 +639,8 @@ function getOccupancySnapshot(asOfDate) {
       state,
       toKey,
       movement,
-      selectedDateKey
+      selectedDateKey,
+      displaySpellings[toKey]
     );
 
     var holder = holderFromMovement(movement);
@@ -725,7 +777,8 @@ function getOccupancySnapshot(asOfDate) {
         state,
         pairs[p].key,
         null,
-        selectedDateKey
+        selectedDateKey,
+        displaySpellings[pairs[p].key]
       );
     }
   }
@@ -740,75 +793,61 @@ function getOccupancySnapshot(asOfDate) {
     postOverrides
   ) {
     /*
-     * Retitle links: an override recorded under a post's OLD key
-     * neither hides the canonical entry nor creates a separate
-     * old-title entry; only the canonical key's own override
-     * (any casing variant of it) applies, to the canonical entry.
-     * This also keeps department/occupancy summaries counting the
-     * retitled post once, under its canonical title/dept. When both
-     * the exact canonical key and a casing variant carry overrides,
-     * the exact key wins (applied last), matching
-     * getCurrentOverrideStatus().
+     * Overrides group by post identity: a mark stored under any
+     * spelling variant applies to the one entry, and an explicit
+     * 'active' restore wins over a stale variant 'deleted'. An
+     * override recorded under a retitled post's OLD title neither
+     * hides the canonical entry nor creates a separate old-title
+     * entry. Summaries therefore count each post once.
      */
-    var overrideEntries = [];
     var retitleMaps = _occupancyRetitleMaps();
-    var hasRetitleLinks = !!(
-      retitleMaps && Object.keys(retitleMaps.alias).length
-    );
-    for (var overrideKey in postOverrides) {
-      if (
-        !Object.prototype.hasOwnProperty.call(
-          postOverrides,
-          overrideKey
-        )
-      ) {
-        continue;
+    var overrideStatus = {}; // identity -> 'deleted' | 'active' | other
+    var overrideDisplay = {}; // identity -> display spelling
+    Object.keys(postOverrides).forEach(function(overrideKey) {
+      var identity = _occupancyKeyIdentity(overrideKey);
+      if (!identity) return;
+      if (_occupancyCanonicalIdentity(identity, retitleMaps) !==
+          identity) {
+        return;
       }
-
-      var effectiveKey = overrideKey;
-      if (hasRetitleLinks) {
-        var overrideNorm = _occupancyKeyNorm(overrideKey);
-        if (overrideNorm) {
-          if (_occupancyCanonicalNorm(overrideNorm, retitleMaps) !==
-              overrideNorm) {
-            continue;
-          }
-          effectiveKey = _occupancyCanonicalKeyString(overrideKey);
+      var value = postOverrides[overrideKey];
+      if (value === 'active') overrideStatus[identity] = 'active';
+      else if (value === 'deleted') {
+        if (overrideStatus[identity] !== 'active') {
+          overrideStatus[identity] = 'deleted';
         }
+      } else if (!overrideStatus[identity]) {
+        overrideStatus[identity] = value;
       }
-      overrideEntries.push({
-        overrideKey: overrideKey,
-        effectiveKey: effectiveKey,
-        exact: overrideKey === effectiveKey
-      });
-    }
-    overrideEntries.sort(function(a, b) {
-      return (a.exact ? 1 : 0) - (b.exact ? 1 : 0);
+      if (!overrideDisplay[identity]) {
+        var parts = _occupancySplitKey(overrideKey) || ['', ''];
+        overrideDisplay[identity] = {
+          key: overrideKey, title: parts[0], dept: parts[1]
+        };
+      }
     });
 
-    for (var o = 0; o < overrideEntries.length; o++) {
-      var entryKey = overrideEntries[o].overrideKey;
-      var stateKey = overrideEntries[o].effectiveKey;
-
-      if (!state[stateKey]) {
+    Object.keys(overrideStatus).forEach(function(identity) {
+      if (!state[identity]) {
         ensureEntry(
           state,
-          stateKey,
+          identity,
           null,
-          selectedDateKey
+          selectedDateKey,
+          displaySpellings[identity] || overrideDisplay[identity]
         );
       }
 
-      if (postOverrides[entryKey] === 'deleted') {
-        state[stateKey].isObsolete = true;
-        state[stateKey].isVacant = false;
-        state[stateKey].substantiveHolder = null;
-        state[stateKey].actingHolder = null;
+      if (overrideStatus[identity] === 'deleted') {
+        state[identity].isObsolete = true;
+        state[identity].isVacant = false;
+        state[identity].substantiveHolder = null;
+        state[identity].actingHolder = null;
       } else {
-        state[stateKey].isObsolete = false;
-        refreshVacancy(state[stateKey]);
+        state[identity].isObsolete = false;
+        refreshVacancy(state[identity]);
       }
-    }
+    });
   }
 
   OCCUPANCY_CACHE = state;
@@ -854,9 +893,10 @@ function getFutureEffectiveMovements() {
 function getPostTimeline(targetPostKey) {
   var movements = getSortedMovements();
   var timeline = [];
-  // A timeline asked for under the old title returns the canonical
-  // post's movements (stated under either title); each entry still
-  // shows the movement's original from/to title and dept strings.
+  // A timeline asked for under the old title or any spelling variant
+  // returns the canonical post's movements (stated under any title /
+  // spelling); each entry still shows the movement's original from/to
+  // title and dept strings.
   var canonicalTargetKey = _occupancyCanonicalKeyString(targetPostKey);
 
   for (var i = 0; i < movements.length; i++) {
@@ -1002,6 +1042,8 @@ function occupancyToRows(snapshot, sortKey, sortDir) {
 
     rows.push({
       postKey: entry.postKey,
+      postDisplayKey: entry.postDisplayKey ||
+        ((entry.postTitle || '') + '||' + (entry.deptName || '')),
 
       name: holder ? holder.name : '',
       personId: holder ? holder.personId : '',
