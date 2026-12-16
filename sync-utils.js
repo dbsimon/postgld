@@ -430,6 +430,20 @@
 
   function normaliseDate(v) {
     var s = str(v).trim();
+    // An instant (old GAS serialising a Date cell as UTC) must convert
+    // to the Hong Kong calendar date, never take the UTC prefix —
+    // that prefix is one day early for HKT-midnight cells.
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) {
+      var parsed = new Date(s);
+      if (!isNaN(parsed)) {
+        try {
+          return new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Hong_Kong',
+            year: 'numeric', month: '2-digit', day: '2-digit'
+          }).format(parsed);
+        } catch (e) { /* fall through to prefix */ }
+      }
+    }
     var m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
     if (m) return m[1] + '-' + m[2] + '-' + m[3];
     m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
