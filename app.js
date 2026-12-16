@@ -728,6 +728,15 @@ function _clearPendingOperation() {
 var _photoMemCache = new Map();      // cacheKey -> {hash,imageVersion,thumb,full,ts}
 var _photoInflight = new Map();      // personId|kind -> Promise
 var _photoFetchFailedAt = {};        // personId|kind -> timestamp (retry throttle)
+// Viewport-lazy thumb fetching: pending placeholders are observed and
+// only fetched as they approach the viewport; the queue caps
+// concurrent GAS mode=image fetches (detail 'full' jumps the queue).
+var _photoObserver = null;
+var _photoObservedEls = new Set();
+var _photoScanScheduled = false;
+var _photoFetchQueue = (typeof PostgldSync !== 'undefined' &&
+    PostgldSync.createPhotoFetchQueue)
+    ? PostgldSync.createPhotoFetchQueue(6) : null;
 var _photoDirtyNames = {};           // name -> true: local body is an unsaved edit
 var _photoMigrationRunning = false;
 var _PHOTO_PLACEHOLDER_SRC = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
@@ -899,6 +908,8 @@ function _swapPhotoElements(personId, dataUrl) {
     if (!personId || !dataUrl || typeof document === 'undefined') return;
     document.querySelectorAll('[data-person-id]').forEach(function(el) {
         if (el.getAttribute('data-person-id') !== String(personId)) return;
+        if (_photoObserver) _photoObserver.unobserve(el);
+        _photoObservedEls.delete(el);
         if (el.tagName === 'IMG') {
             el.src = dataUrl;
             el.removeAttribute('data-photo-pending');
@@ -926,7 +937,10 @@ function _gasScriptUrl() {
 // Lazy fetch one person's photo (thumb for lists, full for detail).
 // Deduped while in flight; failures leave the placeholder and a later
 // render retries (throttled so render bursts do not hammer GAS).
-function _ensurePersonPhoto(name, kind) {
+// Memory/IndexedDB hits resolve immediately; only the GAS network
+// fetch goes through the concurrency queue (opts.priority: lower
+// first; 'full' defaults ahead of viewport thumbs).
+function _ensurePersonPhoto(name, kind, opts) {
     name = _bareName(name);
     kind = kind === 'full' ? 'full' : 'thumb';
     var meta = _personMeta(name);
@@ -957,7 +971,14 @@ function _ensurePersonPhoto(name, kind) {
         imgUrl.searchParams.set('mode', 'image');
         imgUrl.searchParams.set('id', personId);
         imgUrl.searchParams.set('kind', kind);
-        return fetchAppsScript(imgUrl.toString(), { allowErrorJson: true }).then(function(result) {
+        var fetchPhoto = function() {
+            return fetchAppsScript(imgUrl.toString(), { allowErrorJson: true });
+        };
+        var priority = (opts && typeof opts.priority === 'number')
+            ? opts.priority : (kind === 'full' ? 0 : 1);
+        var fetched = _photoFetchQueue
+            ? _photoFetchQueue.run(fetchPhoto, priority) : fetchPhoto();
+        return fetched.then(function(result) {
             if (!result || result.success === false) {
                 throw new Error((result && (result.message || result.error)) || '相片載入失敗');
             }
@@ -1001,8 +1022,80 @@ function _ensurePersonPhoto(name, kind) {
     return promise;
 }
 
+// Observe pending Drive-photo placeholders and fetch each thumb only
+// as it approaches the viewport (200px ahead), so rendering the
+// ~460-tile grid / full list no longer fires every holder's GAS
+// fetch upfront. Re-renders replace placeholders wholesale: detached
+// elements are pruned from observation on every scan, and a scan is
+// triggered after each chunked insert (grid/list/cards) plus a
+// coalesced post-render scan for any other insertion path. Without
+// IntersectionObserver, fall back to fetching all pending (still
+// concurrency-capped by the queue).
+function _scanPendingPhotos() {
+    if (typeof document === 'undefined') return;
+    var pending = document.querySelectorAll('[data-photo-pending][data-photo-name]');
+    if (typeof IntersectionObserver === 'undefined') {
+        pending.forEach(function(el) {
+            var nm = el.getAttribute('data-photo-name');
+            if (nm) _ensurePersonPhoto(nm,
+                el.getAttribute('data-photo-kind') || 'thumb', { priority: 1 });
+        });
+        return;
+    }
+    if (!_photoObserver) {
+        _photoObserver = new IntersectionObserver(function(entries) {
+            entries.forEach(function(entry) {
+                if (!entry.isIntersecting) return;
+                var el = entry.target;
+                _photoObserver.unobserve(el);
+                _photoObservedEls.delete(el);
+                if (!el.isConnected ||
+                    !el.hasAttribute('data-photo-pending')) return;
+                var nm = el.getAttribute('data-photo-name');
+                if (nm) _ensurePersonPhoto(nm,
+                    el.getAttribute('data-photo-kind') || 'thumb',
+                    { priority: 1 });
+            });
+        }, { rootMargin: '200px' });
+    }
+    // Prune placeholders a re-render already removed.
+    _photoObservedEls.forEach(function(el) {
+        if (!el.isConnected) {
+            _photoObserver.unobserve(el);
+            _photoObservedEls.delete(el);
+        }
+    });
+    pending.forEach(function(el) {
+        if (_photoObservedEls.has(el)) return;
+        _photoObservedEls.add(el);
+        _photoObserver.observe(el);
+    });
+}
+function _schedulePhotoScan() {
+    if (_photoScanScheduled) return;
+    _photoScanScheduled = true;
+    setTimeout(function() {
+        _photoScanScheduled = false;
+        _scanPendingPhotos();
+    }, 0);
+}
+// After a sync invalidates cached photos, on-screen placeholders must
+// refetch but off-screen ones must stay lazy: drop observation state
+// and rescan — the observer fires immediately only for elements
+// already intersecting.
+function _rescanPendingPhotos() {
+    if (_photoObserver) {
+        _photoObservedEls.forEach(function(el) {
+            _photoObserver.unobserve(el);
+        });
+        _photoObservedEls.clear();
+    }
+    _scanPendingPhotos();
+}
+
 // Avatar HTML for list/card rendering: body if held, Drive placeholder
-// (initials, data-person-id) + async thumb fetch if migrated, else initials.
+// (initials, data-person-id) + viewport-lazy thumb fetch if migrated,
+// else initials.
 function _avatarHtml(name, imgClass, placeholderClass, placeholderTag) {
     var tag = placeholderTag || 'span';
     name = _bareName(name);
@@ -1018,7 +1111,7 @@ function _avatarHtml(name, imgClass, placeholderClass, placeholderTag) {
     if (meta && personId && !_photoDeletedLocally(name) &&
         typeof PostgldSync !== 'undefined' &&
         PostgldSync.metaHasDrivePhoto(meta)) {
-        setTimeout(function() { _ensurePersonPhoto(name, 'thumb'); }, 0);
+        _schedulePhotoScan();
         return '<' + tag + ' data-person-id="' + escapeHtml(personId) +
             '" data-photo-name="' + escapeHtml(name) + '" data-photo-kind="thumb"' +
             ' data-photo-class="' + escapeHtml(imgClass) + '" data-photo-pending="1"' +
@@ -4310,13 +4403,9 @@ async function autoSyncFromGdrive(rawLink, opts) {
                             _clearSyncConflict();
                             _rememberSyncBaseline(chJson.revision, appliedFeed.snapshot, appliedFeed.snapshot, chJson.snapshotHash);
                             _finalizeReadSync(records.length);
-                            // Refetch photos that are on screen right now.
-                            document.querySelectorAll('[data-person-id][data-photo-pending]')
-                                .forEach(function(el) {
-                                    var nm = el.getAttribute('data-photo-name') ||
-                                        _personNameById(el.getAttribute('data-person-id'));
-                                    if (nm) _ensurePersonPhoto(nm, el.getAttribute('data-photo-kind') || 'thumb');
-                                });
+                            // Refetch photos that are on screen right now;
+                            // off-screen placeholders stay viewport-lazy.
+                            _rescanPendingPhotos();
                             setGdriveStatus('✓ 已同步至版本 #' + chJson.revision +
                                 '（changes feed：' + chJson.ops.length + ' 項）', 'text-emerald-600');
                             return;
@@ -5629,11 +5718,13 @@ var _curRenderToken = 0;
 function _insertHtmlChunked(el, parts, token) {
     var CHUNK = 100;
     el.innerHTML = parts.slice(0, CHUNK).join('');
+    _scanPendingPhotos();
     if (parts.length <= CHUNK) return;
     var cursor = CHUNK;
     function next() {
         if (token !== _curRenderToken) return;
         el.insertAdjacentHTML('beforeend', parts.slice(cursor, cursor + CHUNK).join(''));
+        _scanPendingPhotos();
         cursor += CHUNK;
         if (cursor < parts.length) requestAnimationFrame(next);
     }
@@ -5644,6 +5735,9 @@ function _insertHtmlChunked(el, parts, token) {
 // View/filter state persists per device. Default view is the avatar
 // grid grouped by department; 列表 restores the previous table/cards.
 var _currentView = 'avatar';
+// '' = all departments; the sentinel selects blank-department rows
+// only (a raw '' option value would collide with 全部部門).
+var _CURRENT_DEPT_BLANK = '__blank_dept__';
 var _currentDeptFilter = '';
 var _currentRankFilter = [];
 (function _loadCurrentViewState() {
@@ -5695,10 +5789,14 @@ function _currentRankOf(post) {
     return (typeof PostgldSync !== 'undefined' && PostgldSync.postRankOf)
         ? PostgldSync.postRankOf(post) : '其他';
 }
+function _currentDeptFilterValues() {
+    if (!_currentDeptFilter) return [];
+    return [_currentDeptFilter === _CURRENT_DEPT_BLANK ? '' : _currentDeptFilter];
+}
 function _applyCurrentFilters(rows) {
     if (typeof PostgldSync !== 'undefined' && PostgldSync.filterCurrentRows) {
         return PostgldSync.filterCurrentRows(rows, {
-            depts: _currentDeptFilter ? [_currentDeptFilter] : [],
+            depts: _currentDeptFilterValues(),
             ranks: _currentRankFilter
         });
     }
@@ -5707,8 +5805,9 @@ function _applyCurrentFilters(rows) {
 
 // Generic avatar follows Title: Mr = male, Miss/Ms/Mrs/Madam = female,
 // Dr/unknown = neutral. Flat inline-SVG silhouette (distinct hair and
-// clothing), coloured disc from a name hash, initials pill underneath.
-// Real photo (or pending Drive thumb) always takes precedence.
+// clothing) on a coloured disc from a name hash. Real photo (or pending
+// Drive thumb) always takes precedence. The colleague's nickname (if
+// any) rides as a pill beside the avatar; no nickname = no pill.
 var _AVATAR_PALETTE = [
     ['#dbeafe', '#2563eb'], ['#dcfce7', '#059669'], ['#fef3c7', '#d97706'],
     ['#fce7f3', '#db2777'], ['#ede9fe', '#7c3aed'], ['#cffafe', '#0891b2'],
@@ -5724,9 +5823,6 @@ function _genericAvatarHtml(name) {
     var hash = 0;
     for (var i = 0; i < bare.length; i++) hash = ((hash << 5) - hash + bare.charCodeAt(i)) | 0;
     var pal = _AVATAR_PALETTE[Math.abs(hash) % _AVATAR_PALETTE.length];
-    var words = bare.replace(/,.*$/, '').split(/\s+/).filter(Boolean);
-    var initials = words.length
-        ? (words[0][0] + (words.length > 1 ? words[1][0] : '')).toUpperCase() : '?';
     var skin = '#f2c9a0', hair = '#475569';
     var head, body;
     if (variant === 'female') {
@@ -5748,24 +5844,28 @@ function _genericAvatarHtml(name) {
                '<path d="M23.5 21c1-5.5 4.5-8.5 8.5-8.5s7.5 3 8.5 8.5c-2.5-3-5.5-4.5-8.5-4.5s-6 1.5-8.5 4.5z" fill="' + hair + '"/>';
         body = '<path d="M13 64c1-11 9-17 19-17s18 6 19 17z" fill="' + pal[1] + '"/>';
     }
-    return '<span class="tile-avatar tile-avatar-svg" style="position:relative;display:inline-block;background:' + pal[0] + '">' +
+    return '<span class="tile-avatar tile-avatar-svg" style="display:inline-block;background:' + pal[0] + '">' +
         '<svg viewBox="0 0 64 64" width="100%" height="100%" role="img" aria-label="' + escapeHtml(_displayName(name)) + '">' +
-        head + body + '</svg>' +
-        '<span style="position:absolute;right:-2px;bottom:-2px;background:' + pal[1] + ';color:#fff;font-size:9px;font-weight:800;line-height:1;padding:2.5px 4.5px;border-radius:999px;border:1.5px solid #fff">' +
-        escapeHtml(initials) + '</span></span>';
+        head + body + '</svg></span>';
 }
-function _tileAvatarHtml(name) {
+function _tileAvatarHtml(name, nickname) {
     var bare = _bareName(name);
     var src = _personPhotoSrc(bare, 'thumb');
     var meta = _personMeta(bare);
     var hasDrive = meta && meta.personId && !_photoDeletedLocally(bare) &&
         typeof PostgldSync !== 'undefined' && PostgldSync.metaHasDrivePhoto(meta);
-    if (src || hasDrive) {
-        return _avatarHtml(name, 'tile-avatar',
+    var avatar = (src || hasDrive)
+        ? _avatarHtml(name, 'tile-avatar',
             'tile-avatar bg-blue-100 text-blue-600 text-xl font-bold inline-flex items-center justify-center',
-            'span');
-    }
-    return _genericAvatarHtml(name);
+            'span')
+        : _genericAvatarHtml(name);
+    var nick = String(nickname || '').trim();
+    if (!nick) return avatar;
+    // Nickname pill beside the avatar (photo or generic alike); long
+    // nicknames truncate via CSS, full text in the title tooltip.
+    return '<span class="tile-avatar-wrap">' + avatar +
+        '<span class="tile-nick-pill" title="' + escapeHtml(nick) + '">' +
+        escapeHtml(nick) + '</span></span>';
 }
 function _vacantAvatarHtml(obsolete) {
     var bg = obsolete ? '#f1f5f9' : '#fef3c7';
@@ -5780,7 +5880,7 @@ function _vacantAvatarHtml(obsolete) {
 
 function _currentTileHtml(r) {
     var occupied = !r.isVacant && !r.isDeleted && !!r.name;
-    var nick = occupied ? (_personMapGet(personNicknames, r.name) || '') : '';
+    var nick = r.name ? String(_personMapGet(personNicknames, r.name) || '').trim() : '';
     var badges = '';
     if (r.isDeleted) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-600">已撤銷 Obsolete</span>';
     if (r.isActing && !isActingTagOverridden(r)) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-100 text-purple-700">署任</span>';
@@ -5788,9 +5888,10 @@ function _currentTileHtml(r) {
     if (r.isFutureIncoming) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-700">到任</span>';
     var avatar, nameHtml;
     if (occupied || (r.isDeleted && r.name)) {
-        avatar = _tileAvatarHtml(r.name);
-        nameHtml = escapeHtml(_displayName(r.name)) +
-            (nick ? ' <span class="tile-nick">(' + escapeHtml(nick) + ')</span>' : '');
+        // Nickname shows in the pill beside the avatar only — not
+        // repeated in the name line.
+        avatar = _tileAvatarHtml(r.name, nick);
+        nameHtml = escapeHtml(_displayName(r.name));
     } else if (r.isDeleted) {
         avatar = _vacantAvatarHtml(true);
         nameHtml = '已撤銷';
@@ -5833,33 +5934,55 @@ function _renderCurrentFilterBar(allRows, searchedRows, filteredRows) {
     var rankOnly = (typeof PostgldSync !== 'undefined' && PostgldSync.filterCurrentRows)
         ? PostgldSync.filterCurrentRows(searchedRows, { depts: [], ranks: _currentRankFilter })
         : searchedRows;
-    var deptOnly = _currentDeptFilter
-        ? searchedRows.filter(function(r) { return String(r.to_dept || '') === _currentDeptFilter; })
+    var deptOnly = (_currentDeptFilter &&
+        typeof PostgldSync !== 'undefined' && PostgldSync.filterCurrentRows)
+        ? PostgldSync.filterCurrentRows(searchedRows,
+            { depts: _currentDeptFilterValues(), ranks: [] })
         : searchedRows;
 
-    var deptCounts = {};
-    rankOnly.forEach(function(r) {
-        var d = String(r.to_dept || '');
-        deptCounts[d] = (deptCounts[d] || 0) + 1;
-    });
-    var depts = Object.keys(deptCounts).sort(function(a, b) {
-        if (!a) return 1;
-        if (!b) return -1;
-        return a.localeCompare(b, 'en');
-    });
-    if (_currentDeptFilter && depts.indexOf(_currentDeptFilter) < 0) {
-        depts.push(_currentDeptFilter);
-        deptCounts[_currentDeptFilter] = 0;
+    // One option per department identity ('Govt Lab'/'GovtLab' merge);
+    // option value is the display spelling, blank dept uses sentinel.
+    var deptInfos = (typeof PostgldSync !== 'undefined' &&
+        PostgldSync.deptDisplaySpellings)
+        ? PostgldSync.deptDisplaySpellings(rankOnly)
+        : [];
+    // Migrate a persisted variant spelling to the display spelling so
+    // the dropdown shows the active filter (matching is by identity
+    // either way).
+    if (_currentDeptFilter && _currentDeptFilter !== _CURRENT_DEPT_BLANK &&
+        typeof PostgldSync !== 'undefined' && PostgldSync.postIdentityPart) {
+        var filterId = PostgldSync.postIdentityPart(_currentDeptFilter);
+        for (var di2 = 0; di2 < deptInfos.length; di2++) {
+            if (deptInfos[di2].identity === filterId &&
+                deptInfos[di2].dept !== _currentDeptFilter) {
+                _currentDeptFilter = deptInfos[di2].dept;
+                _saveCurrentViewState();
+                break;
+            }
+        }
+    }
+    var deptValue = function(info) {
+        return info.identity ? info.dept : _CURRENT_DEPT_BLANK;
+    };
+    if (_currentDeptFilter &&
+        !deptInfos.some(function(info) {
+            return deptValue(info) === _currentDeptFilter;
+        })) {
+        deptInfos.push({ identity: _currentDeptFilter === _CURRENT_DEPT_BLANK
+            ? '' : _currentDeptFilter, dept: _currentDeptFilter === _CURRENT_DEPT_BLANK
+            ? '' : _currentDeptFilter, count: 0 });
     }
     var sel = document.getElementById('currentDeptFilter');
     if (sel) {
-        var sig = depts.map(function(d) { return d + ':' + deptCounts[d]; }).join('|');
+        var sig = deptInfos.map(function(info) {
+            return deptValue(info) + ':' + info.count;
+        }).join('|');
         if (sig !== _currentDeptOptionsSig) {
             _currentDeptOptionsSig = sig;
             sel.innerHTML = '<option value="">全部部門 (' + rankOnly.length + ')</option>' +
-                depts.map(function(d) {
-                    return '<option value="' + escapeHtml(d) + '">' +
-                        escapeHtml(d || '未填部門') + ' (' + deptCounts[d] + ')</option>';
+                deptInfos.map(function(info) {
+                    return '<option value="' + escapeHtml(deptValue(info)) + '">' +
+                        escapeHtml(info.dept || '未填部門') + ' (' + info.count + ')</option>';
                 }).join('');
         }
         if (sel.value !== _currentDeptFilter) sel.value = _currentDeptFilter;
@@ -5936,6 +6059,7 @@ function _renderCurrentAvatarGrid(rows, token) {
             budget -= take;
             if (job.cursor >= job.parts.length) queue.shift();
         }
+        _scanPendingPhotos();
         if (queue.length) requestAnimationFrame(fill);
     }
     fill();
