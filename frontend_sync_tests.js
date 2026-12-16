@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3y-20261216'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3y-20261216'));
+  assert.ok(bootstrap.includes("'3z-20261216'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3z-20261216'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1465,7 +1465,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3y-20261216'") && idx.includes('login-bootstrap.js?v=3y-20261216'));
+  assert.ok(boot.includes("'3z-20261216'") && idx.includes('login-bootstrap.js?v=3z-20261216'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2292,4 +2292,38 @@ test('avatar photos: viewport-lazy observer + capped queue, no upfront fetch', (
   // Blank-dept filter sentinel + identity option merge in filter bar.
   assert.ok(app.includes("var _CURRENT_DEPT_BLANK = '__blank_dept__';"));
   assert.ok(app.includes('PostgldSync.deptDisplaySpellings(rankOnly)'));
+});
+
+test('retitled/redeployed: incumbent holds destination, not vacant (PSO(Audit) case)', () => {
+  const ctx = { console, Date, Math, JSON, String, Number, Array, Object, RegExp, Map, Set,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    personNicknames: {}, personNotes: {}, personImages: {}, roleNotes: {}, records: [] };
+  vm.createContext(ctx);
+  ['remark-parser.js', 'data-model.js', 'validation-engine.js', 'as-of-date-engine.js']
+    .forEach((f) => vm.runInContext(fs.readFileSync(path.join(__dirname, f), 'utf8'), ctx));
+  ctx.seedCanonicalFromFlat([
+    { _movementId: 'r1', name: 'Ms AAA One', from_post: '', from_dept: '',
+      to_post: 'PSO(Old)', to_dept: 'GLD', date: '01.01.2024', posting_notice: '1/2024', remark: '' },
+    { _movementId: 'r2', name: 'Ms AAA One', from_post: 'PSO(Old)', from_dept: 'GLD',
+      to_post: 'PSO(New)', to_dept: 'GLD', date: '01.10.2025', posting_notice: '14/2025', remark: 'Post retitled' },
+    { _movementId: 'r3', name: 'Mr BBB Two', from_post: 'SO(Old)', from_dept: 'GLD',
+      to_post: 'SO(New)', to_dept: 'GLD', date: '01.10.2025', posting_notice: '14/2025',
+      remark: 'To continue acting as SO and post retitled' },
+    { _movementId: 'r4', name: 'Ms CCC Three', from_post: 'ASO(Old)', from_dept: 'GLD',
+      to_post: 'ASO(New)', to_dept: 'GLD', date: '01.10.2025', posting_notice: '14/2025',
+      remark: 'To fill a new post redeployed from another section' }]);
+  const rows = ctx.occupancyToRows(ctx.getOccupancySnapshot('20251201'), 'to_post', 'asc');
+  const pso = rows.find((r) => r.to_post === 'PSO(New)');
+  assert.ok(pso && !pso.isVacant && /AAA/.test(pso.name),
+    'retitled incumbent holds new title: ' + JSON.stringify(pso));
+  const so = rows.find((r) => r.to_post === 'SO(New)');
+  assert.ok(so && !so.isVacant && /BBB/.test(so.name) && so.isActing,
+    'continue-acting retitle = acting holder: ' + JSON.stringify(so));
+  const aso = rows.find((r) => r.to_post === 'ASO(New)');
+  assert.ok(aso && !aso.isVacant && /CCC/.test(aso.name),
+    'redeployed incumbent holds destination: ' + JSON.stringify(aso));
+  // Validation kind mirrors occupancy.
+  assert.strictEqual(ctx._validationAppointmentKind({ remark: 'Post retitled' }), 'substantive');
+  assert.strictEqual(ctx._validationAppointmentKind(
+    { remark: 'To continue acting as SO and post retitled' }), 'acting');
 });
