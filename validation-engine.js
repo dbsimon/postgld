@@ -53,6 +53,89 @@ function normalizeKey(str) {
   return (str || '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+// ---- post-retitle links ----------------------------------------------------
+// A retitled post keeps one identity across its old and new titles:
+//   postRetitleLinks = { "OldTitle||Dept": { retitledToKey: "NewTitle||Dept",
+//                                            effectiveDate, version } }
+// The app may set the global _postRetitleLinks; validateAllRecords also
+// accepts options.postRetitleLinks (an explicit value, even empty/null,
+// overrides the global). Canonicalisation follows the old->new chain
+// (cycle-safe) with each part normalised like normalizeKey, so the same
+// title in a different department stays distinct unless a link joins them
+// (a link may also change the department). With no links every key is
+// exactly the pre-link normalizeKey(post)||normalizeKey(dept).
+
+function _normalisePostRoleKeyString(key) {
+  var s = String(key || '');
+  var sep = s.indexOf('||');
+  if (sep < 0) return '';
+  var post = normalizeKey(s.slice(0, sep));
+  var dept = normalizeKey(s.slice(sep + 2));
+  if (!post || !dept) return '';
+  return post + '||' + dept;
+}
+
+// Alias map: normalised old role key -> normalised new role key.
+// Malformed entries are skipped; on a normalised-key collision the
+// first entry wins. String values are accepted as a bare retitledToKey
+// (so an already-built alias map can be passed back in).
+function _postRetitleAliasMap(links) {
+  var alias = {};
+  if (!links || typeof links !== 'object') return alias;
+  Object.keys(links).forEach(function(oldKey) {
+    var entry = links[oldKey];
+    var target = typeof entry === 'string' ? entry : (entry && entry.retitledToKey);
+    var from = _normalisePostRoleKeyString(oldKey);
+    var to = _normalisePostRoleKeyString(target);
+    if (!from || !to || alias[from] !== undefined) return;
+    alias[from] = to;
+  });
+  return alias;
+}
+
+function _resolvePostRetitleLinks(explicit) {
+  if (explicit !== undefined) return explicit;
+  return (typeof _postRetitleLinks !== 'undefined') ? _postRetitleLinks : null;
+}
+
+function _canonicalRoleKeyFromAlias(key, alias) {
+  var path = [];
+  var current = key;
+  while (alias && alias[current] !== undefined) {
+    var seenAt = path.indexOf(current);
+    if (seenAt >= 0) {
+      // Cycle (e.g. A->B->A): every member canonicalises to the
+      // lexicographically smallest member, so they still share one key.
+      return path.slice(seenAt).sort()[0];
+    }
+    path.push(current);
+    current = alias[current];
+  }
+  return current;
+}
+
+function _canonicalPostRoleKey(post, dept, links) {
+  var pk = normalizeKey(post || '');
+  var dk = normalizeKey(dept || '');
+  var key = pk + '||' + dk;
+  if (!pk || !dk) return key;
+  var alias = _postRetitleAliasMap(_resolvePostRetitleLinks(links));
+  return _canonicalRoleKeyFromAlias(key, alias);
+}
+
+// Canonical [post, dept] parts. When canonicalisation changes nothing
+// (including the no-links case) the original normalised parts are
+// returned untouched, so titles containing '||' are never re-split.
+function _canonicalPostParts(post, dept, alias) {
+  var pk = normalizeKey(post || '');
+  var dk = normalizeKey(dept || '');
+  if (!pk || !dk) return [pk, dk];
+  var canon = _canonicalRoleKeyFromAlias(pk + '||' + dk, alias);
+  if (canon === pk + '||' + dk) return [pk, dk];
+  var sep = canon.lastIndexOf('||');
+  return [canon.slice(0, sep), canon.slice(sep + 2)];
+}
+
 // Person identity ignores title prefixes (Miss/Ms/Mrs/Mr/Dr): the same
 // colleague under different titles is one person for C01/C02/C03/C07.
 function personNormalizeKey(name) {
@@ -172,7 +255,8 @@ function validateSingleRecord(rec) {
 /**
  * Build an index of records for fast lookup.
  */
-function buildRecordIndex(records) {
+function buildRecordIndex(records, links) {
+  var retitleAlias = _postRetitleAliasMap(_resolvePostRetitleLinks(links));
   var idx = {
     byPersonDate: {},      // "normalizedName||dateKey" → [record indices]
     byPostDate: {},         // "normalizedPost||normalizedDept||dateKey" → [record indices]
@@ -182,6 +266,9 @@ function buildRecordIndex(records) {
     pnSet: {},              // pn → { records: [indices], supersededBy: [], supersedes: [] }
     all: records
   };
+  // Only present when retitle links exist, so the no-links index shape
+  // is unchanged. _hasEndedPostTenure reads it for its destKey check.
+  if (Object.keys(retitleAlias).length) idx.postRetitleAlias = retitleAlias;
 
   for (var i = 0; i < records.length; i++) {
     var r = records[i];
@@ -189,9 +276,13 @@ function buildRecordIndex(records) {
     var depIdx = valDepartureInfo(r);
     var isDepIdx = depIdx.movementType === 'Departure';
     // Departures never occupy a destination post: blank keys keep them
-    // out of byPostDate/byPost (C03/C07) entirely.
-    var pk = isDepIdx ? '' : normalizeKey(r.to_post || '');
-    var dk = isDepIdx ? '' : normalizeKey(r.to_dept || '');
+    // out of byPostDate/byPost (C03/C07) entirely. Destination parts are
+    // canonicalised through retitle links, so byPostDate (C03), byPost
+    // (C07) and the C01 signature all see one post across a retitle.
+    var destParts = isDepIdx ? ['', '']
+      : _canonicalPostParts(r.to_post, r.to_dept, retitleAlias);
+    var pk = destParts[0];
+    var dk = destParts[1];
     var dateK = valParseDateKey(r.date || '');
     var pn  = (r.posting_notice || '').trim();
 
@@ -211,8 +302,11 @@ function buildRecordIndex(records) {
       if (!idx.byPost[roleKey]) idx.byPost[roleKey] = [];
       idx.byPost[roleKey].push(i);
     }
-    var fromPostKey = normalizeKey(r.from_post || '') + '||' + normalizeKey(r.from_dept || '');
-    if (normalizeKey(r.from_post || '') && normalizeKey(r.from_dept || '')) {
+    // Source post canonicalised too: an out-movement stated under the
+    // old (or the new) title ends the same canonical tenure (C07).
+    var fromParts = _canonicalPostParts(r.from_post, r.from_dept, retitleAlias);
+    var fromPostKey = fromParts[0] + '||' + fromParts[1];
+    if (fromParts[0] && fromParts[1]) {
       if (!idx.byFromPost[fromPostKey]) idx.byFromPost[fromPostKey] = [];
       idx.byFromPost[fromPostKey].push(i);
     }
@@ -343,11 +437,18 @@ function _isActiveValidationRecord(rec) {
   return true;
 }
 
-function _hasEndedPostTenure(idx, priorIndex, postKey, untilDateKey) {
+function _hasEndedPostTenure(idx, priorIndex, postKey, untilDateKey, links) {
   var prior = idx.all[priorIndex];
   var priorName = personNormalizeKey(prior.name || '');
   var priorDateKey = valParseDateKey(prior.date || '');
-  var departures = idx.byFromPost[postKey] || [];
+  // postKey is canonical when it comes from C07; canonicalise anyway so
+  // a caller passing the old title still finds out-movements stated
+  // under either title (byFromPost is keyed canonically).
+  var retitleAlias = links !== undefined
+    ? _postRetitleAliasMap(_resolvePostRetitleLinks(links))
+    : (idx.postRetitleAlias || {});
+  var canonicalPostKey = _canonicalRoleKeyFromAlias(postKey, retitleAlias);
+  var departures = idx.byFromPost[canonicalPostKey] || [];
   for (var d = 0; d < departures.length; d++) {
     var departureIndex = departures[d];
     var departure = idx.all[departureIndex];
@@ -362,9 +463,11 @@ function _hasEndedPostTenure(idx, priorIndex, postKey, untilDateKey) {
       // SO(CAC)/ICAC) vacates the from-post, so a same-day successor
       // appointed vice the holder is not an overlap. Mirrors the
       // as-of-date engine's ownership rule.
-      var destKey = normalizeKey(departure.to_post || '') + '||' +
-        normalizeKey(departure.to_dept || '');
-      if (!normalizeKey(departure.to_post || '') || destKey === postKey) continue;
+      // Canonical destination: no-pay leave stated to the retitled
+      // (new) title of the same post still does not end tenure.
+      var destKey = _canonicalPostRoleKey(
+        departure.to_post, departure.to_dept, retitleAlias);
+      if (!normalizeKey(departure.to_post || '') || destKey === canonicalPostKey) continue;
     }
     return true;
   }
@@ -405,7 +508,8 @@ function validationDismissalKey(rec, issue) {
 /**
  * Validate all records including cross-record conflict detection.
  * @param {Array} records — flat records array
- * @param {Object} options — { adminOverride: legacy index map, dismissals: {dismissalKey: entry} }
+ * @param {Object} options — { adminOverride: legacy index map, dismissals: {dismissalKey: entry},
+ *   postRetitleLinks: retitle link map (defaults to the global _postRetitleLinks) }
  * @return {{ summary: object, results: Array<{ index, severity, issues }>, errorsBlocking: int }}
  */
 function validateAllRecords(records, options) {
@@ -425,7 +529,14 @@ function validateAllRecords(records, options) {
     return { summary: { total: 0, ok: 0, warning: 0, error: 0 }, results: [], errorsBlocking: 0 };
   }
 
-  var idx = buildRecordIndex(records);
+  // An explicit options.postRetitleLinks (even empty/null) overrides
+  // the global; omitting it falls back to the global _postRetitleLinks.
+  var postRetitleLinks = Object.prototype.hasOwnProperty.call(options, 'postRetitleLinks')
+    ? options.postRetitleLinks
+    : _resolvePostRetitleLinks(undefined);
+  var retitleAlias = _postRetitleAliasMap(postRetitleLinks);
+
+  var idx = buildRecordIndex(records, postRetitleLinks);
   // Cross-record conflict rules consider ACTIVE records only: a superseded/
   // cancelled movement must not create errors on itself or on the survivor.
   var activeFlags = records.map(function(r) { return _isActiveValidationRecord(r); });
@@ -433,9 +544,10 @@ function validateAllRecords(records, options) {
   records.forEach(function(r, ri) {
     if (!activeFlags[ri]) return;
     var dep0 = valDepartureInfo(r);
+    var sigParts = dep0.movementType === 'Departure' ? ['', '']
+      : _canonicalPostParts(r.to_post, r.to_dept, retitleAlias);
     var sig0 = personNormalizeKey(r.name || '') + '||' +
-      (dep0.movementType === 'Departure' ? '' : normalizeKey(r.to_post || '')) + '||' +
-      (dep0.movementType === 'Departure' ? '' : normalizeKey(r.to_dept || '')) + '||' +
+      sigParts[0] + '||' + sigParts[1] + '||' +
       valParseDateKey(r.date || '') + '||' +
       (r.posting_notice || '').trim().toLowerCase() + '||' +
       dep0.movementType + '||' + dep0.departureReason + '||' +
@@ -490,8 +602,12 @@ function validateAllRecords(records, options) {
     var nk = personNormalizeKey(rec.name || '');
     var depRec = valDepartureInfo(rec);
     var isDepRec = depRec.movementType === 'Departure';
-    var pk = isDepRec ? '' : normalizeKey(rec.to_post || '');
-    var dk = isDepRec ? '' : normalizeKey(rec.to_dept || '');
+    // Canonical destination parts drive C01/C03/C07 below; issue
+    // messages keep rec.to_post / rec.to_dept exactly as recorded.
+    var recDestParts = isDepRec ? ['', '']
+      : _canonicalPostParts(rec.to_post, rec.to_dept, retitleAlias);
+    var pk = recDestParts[0];
+    var dk = recDestParts[1];
     var dateK = valParseDateKey(rec.date || '');
     var pn  = (rec.posting_notice || '').trim().toLowerCase();
     var sig = nk + '||' + pk + '||' + dk + '||' + dateK + '||' + pn + '||' +
@@ -514,7 +630,10 @@ function validateAllRecords(records, options) {
         // acting appointment, attachment or cease-acting row alongside a
         // substantive posting is not a person holding two posts.
         if (_validationAppointmentKind(records[si]) !== 'substantive') continue;
-        var sp = normalizeKey(records[si].to_post || '') + '||' + normalizeKey(records[si].to_dept || '');
+        // Canonical: same person to the old and the new title of one
+        // retitled post on one day is one post, not two (C02).
+        var sp = _canonicalPostRoleKey(
+          records[si].to_post, records[si].to_dept, retitleAlias);
         postsOnDate[sp] = true;
       }
       if (Object.keys(postsOnDate).length > 1) {
@@ -588,7 +707,7 @@ function validateAllRecords(records, options) {
           if (!_isActiveValidationRecord(prior)) continue;
           var priorType = _validationAppointmentKind(prior);
           if (priorType !== 'substantive' && priorType !== 'attachment') continue;
-          if (_hasEndedPostTenure(idx, priorIndex, roleKey, dateK)) continue;
+          if (_hasEndedPostTenure(idx, priorIndex, roleKey, dateK, retitleAlias)) continue;
           issues.push({ ruleId: 'C07', counterpartId: prior._movementId || prior.movementId || validationRecordKey(prior), counterpartDate: priorDateKey, message: 'Possible overlapping tenure: ' + prior.name + ' was assigned to "' + rec.to_post + '" (' + rec.to_dept + ') before ' + rec.name + ', with no effective departure recorded.', severity: VALIDATION_SEVERITY.ERROR });
           break;
         }
@@ -738,9 +857,11 @@ function lookupValidation(lookup, rec) {
 /**
  * Validate a single record in context of all records.
  */
-function validateSingleInContext(rec, allRecords, indexInArray) {
+function validateSingleInContext(rec, allRecords, indexInArray, options) {
   if (indexInArray === undefined) indexInArray = allRecords ? allRecords.indexOf(rec) : -1;
-  var result = validateAllRecords(allRecords);
+  // options may carry postRetitleLinks; without it validateAllRecords
+  // falls back to the global _postRetitleLinks.
+  var result = validateAllRecords(allRecords, options);
   if (indexInArray >= 0 && indexInArray < result.results.length) {
     return result.results[indexInArray];
   }
@@ -785,12 +906,14 @@ function getValidationBadge(status) {
  * Quick function: re-validate a flat record against all records,
  * using the validation engine but returning the legacy { valid, issues, severity } shape.
  */
-function validateMovementV2(rec, allRecords) {
+function validateMovementV2(rec, allRecords, options) {
   allRecords = allRecords || (typeof records !== 'undefined' ? records : []);
   var idx = allRecords.indexOf(rec);
   var result;
   if (idx >= 0) {
-    var full = validateAllRecords(allRecords);
+    // options may carry postRetitleLinks; without it validateAllRecords
+    // falls back to the global _postRetitleLinks.
+    var full = validateAllRecords(allRecords, options);
     result = full.results[idx];
   }
   if (!result || !result.issues) {
