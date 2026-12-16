@@ -137,8 +137,9 @@ function getSortedMovements() {
 // ---- post helpers ----------------------------------------------------------
 
 // Post identity is punctuation/space-insensitive: ASO(A1) and
-// ASO(A)1, SO(SD) and SO(S&D), dept 'Plan D' and 'PlanD' are ONE
-// occupancy entry. Identity key = alphanumeric-only uppercase of
+// ASO(A)1, ASO(P&IA) and ASO(P&I)A, dept 'Plan D'/'PlanD' are ONE
+// occupancy entry; SO(SD) vs SO(S&D) differ (& / + kept). Identity
+// key = alphanumeric+&/+ uppercase of
 // title and dept, separator kept (accented Latin / CJK letters kept).
 // Keep in sync with sync-utils.js postIdentityPart.
 //
@@ -156,7 +157,7 @@ function getSortedMovements() {
 
 function _occupancyIdentityPart(value) {
   return String(value || '').toUpperCase()
-    .replace(/[^A-Z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+    .replace(/[^A-Z0-9&/+\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
 }
 
 function _occupancySplitKey(key) {
