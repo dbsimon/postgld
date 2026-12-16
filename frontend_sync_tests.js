@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3v-20261216'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3v-20261216'));
+  assert.ok(bootstrap.includes("'3w-20261216'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3w-20261216'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1465,7 +1465,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3v-20261216'") && idx.includes('login-bootstrap.js?v=3v-20261216'));
+  assert.ok(boot.includes("'3w-20261216'") && idx.includes('login-bootstrap.js?v=3w-20261216'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2124,4 +2124,72 @@ test('obsolete tag: dept cards grey + pill, listings tagged, current already', (
   assert.ok(app.includes('_obsoleteTagHtml(getRoleKey(r2.to_post'));
   // Current register already flags obsolete in the name column.
   assert.ok(app.includes('r.isDeleted') && app.includes('rc.isDeleted'));
+});
+
+// ---- 現任 avatar grid: rank parsing + dept/rank filters (3w) ----
+test('postRankOf: exact-prefix ranks, SO never swallows SSO/CSO/PSO', () => {
+  assert.strictEqual(sync.postRankOf('ASO(Dental)1'), 'ASO');
+  assert.strictEqual(sync.postRankOf('ASO(A)1'), 'ASO');
+  assert.strictEqual(sync.postRankOf('SO(S&D)'), 'SO');
+  assert.strictEqual(sync.postRankOf('SO(PRU)'), 'SO');
+  assert.strictEqual(sync.postRankOf('SSO(SD)'), 'SSO');
+  assert.strictEqual(sync.postRankOf('CSO(PA)'), 'CSO');
+  assert.strictEqual(sync.postRankOf('PSO'), 'PSO');
+  assert.strictEqual(sync.postRankOf('PSO(A)'), 'PSO');
+  assert.strictEqual(sync.postRankOf('C'), 'C');
+  assert.strictEqual(sync.postRankOf('C(GLD)'), 'C');
+  assert.strictEqual(sync.postRankOf('aso(dental)2'), 'ASO');
+  assert.strictEqual(sync.postRankOf('ASO-A1'), 'ASO');
+  // Not ranks: leading letters run into a longer word.
+  assert.strictEqual(sync.postRankOf('CSD'), '其他');
+  assert.strictEqual(sync.postRankOf('SOA'), '其他');
+  assert.strictEqual(sync.postRankOf('Director'), '其他');
+  assert.strictEqual(sync.postRankOf(''), '其他');
+  assert.strictEqual(sync.postRankOf(null), '其他');
+});
+
+test('filterCurrentRows: dept AND rank combine, empty = unrestricted', () => {
+  const rows = [
+    { name: 'A', to_post: 'ASO(Dental)', to_dept: 'DH' },
+    { name: 'B', to_post: 'SO(SD)', to_dept: 'DH' },
+    { name: 'C', to_post: 'SSO(SD)', to_dept: 'GLD' },
+    { name: 'D', to_post: 'ASO(E1)', to_dept: 'GLD' },
+    { name: '', to_post: 'CSO(PA)', to_dept: 'GLD', isVacant: true }
+  ];
+  assert.strictEqual(sync.filterCurrentRows(rows, {}).length, 5);
+  assert.strictEqual(sync.filterCurrentRows(rows, { depts: [], ranks: [] }).length, 5);
+  assert.deepStrictEqual(
+    sync.filterCurrentRows(rows, { depts: ['DH'] }).map(r => r.name), ['A', 'B']);
+  assert.deepStrictEqual(
+    sync.filterCurrentRows(rows, { ranks: ['ASO'] }).map(r => r.name), ['A', 'D']);
+  // SO filter must not pull in the SSO row.
+  assert.deepStrictEqual(
+    sync.filterCurrentRows(rows, { ranks: ['SO'] }).map(r => r.name), ['B']);
+  assert.deepStrictEqual(
+    sync.filterCurrentRows(rows, { ranks: ['SO', 'SSO', 'CSO'] }).map(r => r.name),
+    ['B', 'C', '']);
+  // AND across dept + rank; vacant rows stay filterable.
+  assert.deepStrictEqual(
+    sync.filterCurrentRows(rows, { depts: ['GLD'], ranks: ['ASO'] }).map(r => r.name), ['D']);
+  assert.deepStrictEqual(
+    sync.filterCurrentRows(rows, { depts: ['GLD'], ranks: ['CSO'] }).map(r => r.to_post),
+    ['CSO(PA)']);
+  assert.strictEqual(
+    sync.filterCurrentRows(rows, { depts: ['DH'], ranks: ['CSO'] }).length, 0);
+});
+
+test('groupCurrentRowsByDept: dept A-Z, seniority-first tiles, blank dept last', () => {
+  const rows = [
+    { name: 'Zed', to_post: 'ASO(B)', to_dept: 'GLD' },
+    { name: 'Ann', to_post: 'CSO(PA)', to_dept: 'GLD' },
+    { name: 'Bob', to_post: 'SO(SD)', to_dept: 'DH' },
+    { name: '', to_post: 'ASO(Dental)', to_dept: 'DH', isVacant: true },
+    { name: 'Cat', to_post: 'ASO(Dental)1', to_dept: 'DH' },
+    { name: 'Dan', to_post: 'SO(X)', to_dept: '' }
+  ];
+  const groups = sync.groupCurrentRowsByDept(rows);
+  assert.deepStrictEqual(groups.map(g => g.dept), ['DH', 'GLD', '']);
+  assert.deepStrictEqual(groups[0].rows.map(r => r.to_post),
+    ['SO(SD)', 'ASO(Dental)', 'ASO(Dental)1']);
+  assert.deepStrictEqual(groups[1].rows.map(r => r.to_post), ['CSO(PA)', 'ASO(B)']);
 });
