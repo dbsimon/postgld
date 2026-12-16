@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3w-20261216'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3w-20261216'));
+  assert.ok(bootstrap.includes("'3y-20261216'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3y-20261216'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1465,7 +1465,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3w-20261216'") && idx.includes('login-bootstrap.js?v=3w-20261216'));
+  assert.ok(boot.includes("'3y-20261216'") && idx.includes('login-bootstrap.js?v=3y-20261216'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2192,4 +2192,104 @@ test('groupCurrentRowsByDept: dept A-Z, seniority-first tiles, blank dept last',
   assert.deepStrictEqual(groups[0].rows.map(r => r.to_post),
     ['SO(SD)', 'ASO(Dental)', 'ASO(Dental)1']);
   assert.deepStrictEqual(groups[1].rows.map(r => r.to_post), ['CSO(PA)', 'ASO(B)']);
+});
+
+// ---- 現任 avatar tile: nickname pill replaces initials pill (3x) ----
+test('avatar tile: nickname pill beside avatar, no initials, no name-line duplicate', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8');
+  // Nickname comes from the same personNicknames source as elsewhere,
+  // trimmed; empty nickname renders no pill at all.
+  assert.ok(app.includes("_personMapGet(personNicknames, r.name)"));
+  assert.ok(app.includes('function _tileAvatarHtml(name, nickname)'));
+  assert.ok(app.includes("if (!nick) return avatar;"));
+  assert.ok(app.includes('class="tile-nick-pill"'));
+  // Initials pill is gone from the generic avatar.
+  assert.ok(!app.includes('escapeHtml(initials)'));
+  // Nickname not repeated in the tile name line.
+  assert.ok(!app.includes('class="tile-nick"'));
+  assert.ok(app.includes('avatar = _tileAvatarHtml(r.name, nick);'));
+  // Long nicknames truncate instead of stretching the tile.
+  assert.match(css, /\.tile-nick-pill \{[^}]*text-overflow: ellipsis/);
+  assert.match(css, /\.tile-nick-pill \{[^}]*white-space: nowrap/);
+});
+
+// ---- avatar grid audit (3y): dept identity + lazy/capped photos ----
+test('dept identity: spelling variants merge, & stays significant, blank last', () => {
+  const rows = [
+    { name: 'A', to_post: 'SO(X)', to_dept: 'GovtLab', date: '01.01.2026' },
+    { name: 'B', to_post: 'ASO(Y)', to_dept: 'Govt Lab', date: '02.01.2026' },
+    { name: 'C', to_post: 'ASO(Z)', to_dept: 'Govt Lab', date: '01.06.2025' },
+    { name: 'D', to_post: 'SO(P)', to_dept: 'GLD - HD', date: '03.01.2026' },
+    { name: 'E', to_post: 'SO(Q)', to_dept: 'GLD-HD', date: '01.01.2026' },
+    { name: 'F', to_post: 'SO(R)', to_dept: 'GLD-HD', date: '01.02.2026' },
+    { name: 'G', to_post: 'SO(S)', to_dept: 'C&SD' },
+    { name: 'H', to_post: 'SO(T)', to_dept: 'CSD' },
+    { name: 'I', to_post: 'SO(U)', to_dept: '' }
+  ];
+  const infos = sync.deptDisplaySpellings(rows);
+  assert.deepStrictEqual(infos.map(i => i.dept),
+    ['C&SD', 'CSD', 'GLD-HD', 'Govt Lab', '']);
+  assert.strictEqual(infos.find(i => i.dept === 'Govt Lab').count, 3);
+  const groups = sync.groupCurrentRowsByDept(rows);
+  assert.deepStrictEqual(groups.map(g => g.dept),
+    ['C&SD', 'CSD', 'GLD-HD', 'Govt Lab', '']);
+  assert.strictEqual(groups.find(g => g.dept === 'Govt Lab').rows.length, 3);
+  // Persisted variant spelling still filters the merged department.
+  assert.deepStrictEqual(
+    sync.filterCurrentRows(rows, { depts: ['GovtLab'] }).map(r => r.name),
+    ['A', 'B', 'C']);
+  assert.deepStrictEqual(
+    sync.filterCurrentRows(rows, { depts: ['Plan D'] }).length, 0);
+  // & distinction: C&SD filter must not pull in CSD.
+  assert.deepStrictEqual(
+    sync.filterCurrentRows(rows, { depts: ['C&SD'] }).map(r => r.name), ['G']);
+  // Single '' dept value = blank-department rows only.
+  assert.deepStrictEqual(
+    sync.filterCurrentRows(rows, { depts: [''] }).map(r => r.name), ['I']);
+});
+
+test('photo fetch queue: concurrency cap, priority, rejection releases slot', async () => {
+  const queue = sync.createPhotoFetchQueue(2);
+  const started = [];
+  const gates = {};
+  const job = (id, priority) => queue.run(() => {
+    started.push(id);
+    return new Promise((resolve, reject) => { gates[id] = { resolve, reject }; });
+  }, priority);
+  const p1 = job('a', 1), p2 = job('b', 1), p3 = job('c', 1), pFull = job('full', 0);
+  assert.deepStrictEqual(started, ['a', 'b']);
+  assert.strictEqual(queue.activeCount(), 2);
+  assert.strictEqual(queue.queuedCount(), 2);
+  gates.a.resolve('A');
+  assert.strictEqual(await p1, 'A');
+  // Detail (priority 0) jumps ahead of the queued thumb.
+  assert.deepStrictEqual(started, ['a', 'b', 'full']);
+  gates.b.reject(new Error('boom'));
+  await assert.rejects(p2, /boom/);
+  assert.deepStrictEqual(started, ['a', 'b', 'full', 'c']);
+  gates.full.resolve('F'); gates.c.resolve('C');
+  assert.strictEqual(await pFull, 'F');
+  assert.strictEqual(await p3, 'C');
+  assert.strictEqual(queue.activeCount(), 0);
+});
+
+test('avatar photos: viewport-lazy observer + capped queue, no upfront fetch', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  // Placeholder rendering no longer fires a fetch per tile.
+  assert.ok(!app.includes("setTimeout(function() { _ensurePersonPhoto(name, 'thumb'); }"));
+  assert.ok(app.includes('_schedulePhotoScan();'));
+  assert.ok(app.includes('new IntersectionObserver'));
+  assert.ok(app.includes("rootMargin: '200px'"));
+  // Detached placeholders pruned; sync invalidation rescans lazily.
+  assert.ok(app.includes('if (!el.isConnected)'));
+  assert.ok(app.includes('_rescanPendingPhotos();'));
+  // Chunked inserts (grid/list/cards) observe each new slice.
+  assert.ok((app.match(/_scanPendingPhotos\(\);/g) || []).length >= 3);
+  // Network fetch capped at 6 via the pure queue; cache hits bypass it.
+  assert.ok(app.includes('PostgldSync.createPhotoFetchQueue(6)'));
+  assert.ok(app.includes('_photoFetchQueue.run(fetchPhoto, priority)'));
+  // Blank-dept filter sentinel + identity option merge in filter bar.
+  assert.ok(app.includes("var _CURRENT_DEPT_BLANK = '__blank_dept__';"));
+  assert.ok(app.includes('PostgldSync.deptDisplaySpellings(rankOnly)'));
 });
