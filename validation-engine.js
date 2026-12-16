@@ -337,7 +337,17 @@ function _hasEndedPostTenure(idx, priorIndex, postKey, untilDateKey) {
     if (personNormalizeKey(departure.name || '') !== priorName) continue;
     if (!departureDateKey || departureDateKey < priorDateKey || departureDateKey > untilDateKey) continue;
     if (!_isActiveValidationRecord(departure)) continue;
-    if (_validationRemarkType(departure) === 'no-pay-leave') continue;
+    if (_validationRemarkType(departure) === 'no-pay-leave' && !valIsDeparture(departure)) {
+      // No-pay leave that stays in the same post (or states no destination)
+      // does not end substantive tenure. No-pay leave TO a different
+      // post/department (e.g. 'On no pay leave to ICAC', ASO(SV-IA)/GLD ->
+      // SO(CAC)/ICAC) vacates the from-post, so a same-day successor
+      // appointed vice the holder is not an overlap. Mirrors the
+      // as-of-date engine's ownership rule.
+      var destKey = normalizeKey(departure.to_post || '') + '||' +
+        normalizeKey(departure.to_dept || '');
+      if (!normalizeKey(departure.to_post || '') || destKey === postKey) continue;
+    }
     return true;
   }
   return false;
