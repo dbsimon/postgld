@@ -136,6 +136,37 @@ function normalisePostTitle(title) {
   return (title || '').trim().replace(/\s+/g, ' ');
 }
 
+// Post identity is punctuation/space-insensitive: ASO(A1) and ASO(A)1,
+// dept 'Plan D' and 'PlanD' are one post. Identity part =
+// alphanumeric-only uppercase (accented Latin / CJK letters kept).
+// Keep in sync with sync-utils.js postIdentityPart. PostStore /
+// DeptStore stay keyed by recorded spelling (title-only / name-only)
+// so movement rows keep their original strings; identity merging
+// happens at post+dept pair level (occupancy, validation, lookups).
+function postIdentityPart(value) {
+  return String(value || '').toUpperCase()
+    .replace(/[^A-Z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+}
+function postIdentityKeyOf(post, dept) {
+  var title = postIdentityPart(post);
+  if (!title) return '';
+  return title + '||' + postIdentityPart(dept);
+}
+function postIdentityKey(key) {
+  var parts = String(key || '').split('||');
+  return postIdentityKeyOf(parts[0], parts.slice(1).join('||'));
+}
+// Canonical identity across retitle links when sync-utils is loaded.
+function canonicalPostIdentityOf(post, dept) {
+  var key = (post || '') + '||' + (dept || '');
+  if (typeof PostgldSync !== 'undefined' &&
+      PostgldSync.canonicalPostIdentity) {
+    return PostgldSync.canonicalPostIdentity(key,
+      (typeof _postRetitleLinks !== 'undefined') ? _postRetitleLinks : {});
+  }
+  return postIdentityKey(key);
+}
+
 function extractNoticeNumber(raw) {
   var s = (raw || '').trim();
   var m = s.match(/^(\d{1,4})\s*\/\s*(\d{4})$/);
@@ -370,6 +401,19 @@ function isMovementSupersededByLink(movementId) {
   return null;
 }
 
+// Same destination post by identity (spelling variants / retitle
+// aliases are one post), for supersession matching.
+function sameMovementDestination(a, b) {
+  if (!a || !b) return false;
+  if (a.toPostId && a.toPostId === b.toPostId &&
+      a.toDeptId === b.toDeptId) return true;
+  var aPost = PostStore[a.toPostId], aDept = DeptStore[a.toDeptId];
+  var bPost = PostStore[b.toPostId], bDept = DeptStore[b.toDeptId];
+  if (!aPost || !aDept || !bPost || !bDept) return false;
+  return canonicalPostIdentityOf(aPost.title, aDept.name) ===
+    canonicalPostIdentityOf(bPost.title, bDept.name);
+}
+
 function migrateNoticeSupersessionToMovement() {
   var linksCreated = 0;
   var nids = Object.keys(_supersessionLinks);
@@ -384,7 +428,7 @@ function migrateNoticeSupersessionToMovement() {
       var subMov = supersededMovs[sm];
       for (var sp = 0; sp < supersedingMovs.length; sp++) {
         var superMov = supersedingMovs[sp];
-        if (subMov.toPostId === superMov.toPostId && subMov.toDeptId === superMov.toDeptId) {
+        if (sameMovementDestination(subMov, superMov)) {
           registerMovementSupersession(superMov.movementId, subMov.movementId, 'migration', 'Migrated from notice-level supersession');
           linksCreated++;
         }
@@ -950,11 +994,19 @@ function applyMetadata() {
     var image = personMapValue(personImages, p.name);
     if (image && !p.image) p.image = image;
   }
-  for (var key in roleNotes) {
-    var parts = key.split('||');
-    var pid = hashId(normalisePostTitle(parts[0]).toLowerCase());
-    if (PostStore[pid]) PostStore[pid].roleNote = roleNotes[key];
-  }
+  // Role notes keyed under any spelling variant apply to every
+  // PostStore title entity of that identity (title-only store).
+  Object.keys(roleNotes).sort().forEach(function(key) {
+    if (!roleNotes[key]) return;
+    var titleIdentity = postIdentityPart(key.split('||')[0]);
+    if (!titleIdentity) return;
+    Object.keys(PostStore).forEach(function(pid) {
+      if (postIdentityPart(PostStore[pid].title) === titleIdentity &&
+          !PostStore[pid].roleNote) {
+        PostStore[pid].roleNote = roleNotes[key];
+      }
+    });
+  });
 }
 
 function exportCanonicalToFlat() {
@@ -1023,10 +1075,21 @@ function syncMetadataToLegacy() {
   localStorage.setItem('sys_person_nicknames_pro', JSON.stringify(personNicknames));
   localStorage.setItem('sys_person_notes_pro',     JSON.stringify(personNotes));
   _persistPersonImagesIfChanged();
-  for (var pid in PostStore) {
-    var po = PostStore[pid];
-    if (po.roleNote && po.title) roleNotes[po.title + '||'] = po.roleNote;
-  }
+  // Role notes are pair-keyed (Title||Dept) in any spelling; never
+  // synthesise a dept-less duplicate key from the title-only store,
+  // or it re-enters sync as a separate post. Drop a dept-less legacy
+  // duplicate when a full pair key for the same title exists.
+  Object.keys(roleNotes).forEach(function(key) {
+    var parts = key.split('||');
+    if (parts.length < 2 || parts.slice(1).join('||')) return;
+    var titleId = postIdentityPart(parts[0]);
+    var hasPair = Object.keys(roleNotes).some(function(other) {
+      var op = other.split('||');
+      return op.length >= 2 && op.slice(1).join('||') &&
+        postIdentityPart(op[0]) === titleId;
+    });
+    if (hasPair) delete roleNotes[key];
+  });
   localStorage.setItem('sys_role_notes_pro', JSON.stringify(roleNotes));
 }
 
@@ -1036,11 +1099,29 @@ function findMovementsByPersonName(name) {
 }
 
 function findMovementsByRole(post, dept) {
-  var pid = post ? hashId(normalisePostTitle(post).toLowerCase()) : '';
-  var did = dept ? hashId(normaliseDeptName(dept).toLowerCase()) : '';
+  // Identity match: movements stated under any spelling variant (and,
+  // via retitle links, under the old title) belong to the one post.
+  // Blank dept matches any department (legacy behaviour).
+  var targetTitle = post ? postIdentityPart(post) : '';
+  var targetDept = dept ? postIdentityPart(dept) : '';
+  var targetCanonical = (post && dept)
+    ? canonicalPostIdentityOf(post, dept) : '';
   return MovementStore.filter(function(m) {
-    if (pid && m.toPostId !== pid) return false;
-    if (did && m.toDeptId !== did) return false;
+    var toPost = PostStore[m.toPostId];
+    var toDept = DeptStore[m.toDeptId];
+    if (targetCanonical) {
+      if (!toPost || !toDept) return false;
+      return canonicalPostIdentityOf(toPost.title, toDept.name) ===
+        targetCanonical;
+    }
+    if (targetTitle &&
+        (!toPost || postIdentityPart(toPost.title) !== targetTitle)) {
+      return false;
+    }
+    if (targetDept &&
+        (!toDept || postIdentityPart(toDept.name) !== targetDept)) {
+      return false;
+    }
     return true;
   });
 }
@@ -1070,7 +1151,8 @@ function getCurrentHolder(post, dept) {
         ? formatTodayKey()
         : (new Date().getFullYear() + String(new Date().getMonth() + 1).padStart(2, '0') + String(new Date().getDate()).padStart(2, '0'));
       var snapshot = getOccupancySnapshot(todayKey);
-      var entry = snapshot[postTitle + '||' + deptName];
+      var entry = snapshot[canonicalPostIdentityOf(postTitle, deptName)] ||
+        snapshot[postTitle + '||' + deptName];
       var snapshotHolder = entry && (entry.substantiveHolder || entry.actingHolder);
 
       if (!snapshotHolder) return null;
