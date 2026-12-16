@@ -1630,6 +1630,14 @@ function _postOverrideStatus(key) {
 function _isPostObsolete(key) {
     return _postOverrideStatus(key) === 'deleted';
 }
+// Small 已撤銷 pill for post listings (dept cards, database/history
+// post cells). Same source as the focus-panel badge: _isPostObsolete
+// is spelling-variant and retitle-alias aware, and a mark under a
+// retitled post's OLD title does not tag the canonical entry.
+function _obsoleteTagHtml(key) {
+    if (!key || key === '||' || !_isPostObsolete(key)) return '';
+    return ' <span class="ml-1.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-500 text-[10px] font-bold border border-slate-200 align-middle whitespace-nowrap"><svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636"></path></svg>已撤銷 (Obsolete)</span>';
+}
 // Punctuation-insensitive search: query 'ASO(A)1', 'ASOA1' and
 // 'aso a1' all match a row spelled ASO(A1), and vice versa.
 function _searchIdentityText(text) {
@@ -5820,12 +5828,12 @@ function renderDatabaseTable() {
         return '<tr class="hover:bg-slate-50 transition-colors' + ns + '">' +
             '<td class="px-6 py-4 font-bold text-blue-600 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')">' + escapeHtml(_displayName(r.name)) + _departureBadge(r) + '</td>' +
             '<td class="px-6 py-4 cursor-pointer hover:text-blue-500" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.from_post) + '\', \'' + escapeJsHtml(r.from_dept) + '\')">' +
-                '<div class="font-medium">' + escapeHtml(r.from_post) + '</div><div class="text-[10px] text-slate-400 font-bold hover:underline" onclick="event.stopPropagation(); viewHistory(\'dept\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_dept) + '</div>' +
+                '<div class="font-medium">' + escapeHtml(r.from_post) + _obsoleteTagHtml(getRoleKey(r.from_post, r.from_dept)) + '</div><div class="text-[10px] text-slate-400 font-bold hover:underline" onclick="event.stopPropagation(); viewHistory(\'dept\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_dept) + '</div>' +
             '</td>' +
             (_isDeparture(r)
                 ? '<td class="px-6 py-4"><div class="font-medium text-amber-700">' + escapeHtml(_departureLabel(r)) + '</div><div class="text-[10px] text-slate-400 font-bold">離職 Departure</div></td>'
                 : '<td class="px-6 py-4 cursor-pointer hover:text-blue-500" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.to_post) + '\', \'' + escapeJsHtml(r.to_dept) + '\')">' +
-                '<div class="font-medium text-blue-800">' + escapeHtml(r.to_post) + '</div><div class="text-[10px] text-blue-400 font-bold hover:underline" onclick="event.stopPropagation(); viewHistory(\'dept\', \'' + escapeJsHtml(r.to_dept) + '\')">' + escapeHtml(r.to_dept) + '</div>' +
+                '<div class="font-medium text-blue-800">' + escapeHtml(r.to_post) + _obsoleteTagHtml(getRoleKey(r.to_post, r.to_dept)) + '</div><div class="text-[10px] text-blue-400 font-bold hover:underline" onclick="event.stopPropagation(); viewHistory(\'dept\', \'' + escapeJsHtml(r.to_dept) + '\')">' + escapeHtml(r.to_dept) + '</div>' +
             '</td>') +
             '<td class="px-6 py-4 text-slate-500 font-mono text-xs">' + escapeHtml(r.date) + '</td>' +
             '<td class="px-6 py-4 text-xs font-bold text-blue-500 cursor-pointer hover:underline" onclick="viewHistory(\'pn\', \'' + escapeJsHtml(r.posting_notice) + '\')">' + escapeHtml(r.posting_notice) + ' ' + _renderNoticeStatusBadge(r.posting_notice, r) + '</td>' +
@@ -5870,10 +5878,10 @@ function renderDatabaseTable() {
                     '<div class="text-[10px] text-slate-400 font-mono">' + escapeHtml(r2.date) + '</div>' +
                 '</div>' +
                 '<div class="grid grid-cols-2 gap-2 text-sm mt-2">' +
-                    '<div><div class="text-[10px] text-slate-400 mb-0.5">原職</div><div class="font-medium text-slate-700">' + escapeHtml(r2.from_post) + '</div><div class="text-[10px] font-bold text-slate-400">' + escapeHtml(r2.from_dept) + '</div></div>' +
+                    '<div><div class="text-[10px] text-slate-400 mb-0.5">原職</div><div class="font-medium text-slate-700">' + escapeHtml(r2.from_post) + _obsoleteTagHtml(getRoleKey(r2.from_post, r2.from_dept)) + '</div><div class="text-[10px] font-bold text-slate-400">' + escapeHtml(r2.from_dept) + '</div></div>' +
                     (_isDeparture(r2)
                         ? '<div><div class="text-[10px] text-amber-500 mb-0.5">離職</div><div class="font-medium text-amber-700">' + escapeHtml(_departureLabel(r2)) + '</div></div>'
-                        : '<div><div class="text-[10px] text-blue-400 mb-0.5">現職</div><div class="font-medium text-blue-800">' + escapeHtml(r2.to_post) + '</div><div class="text-[10px] font-bold text-blue-400">' + escapeHtml(r2.to_dept) + '</div></div>') +
+                        : '<div><div class="text-[10px] text-blue-400 mb-0.5">現職</div><div class="font-medium text-blue-800">' + escapeHtml(r2.to_post) + _obsoleteTagHtml(getRoleKey(r2.to_post, r2.to_dept)) + '</div><div class="text-[10px] font-bold text-blue-400">' + escapeHtml(r2.to_dept) + '</div></div>') +
                 '</div>' +
                 '<div class="flex justify-between items-center pt-3 mt-3 border-t border-slate-50">' +
                     '<div class="text-[10px] font-bold text-blue-500">' + escapeHtml(r2.posting_notice) + ' ' + _renderNoticeStatusBadge(r2.posting_notice, r2) + '</div>' +
@@ -5965,9 +5973,10 @@ function renderHistoryView() {
             var html = '<div class="grid grid-cols-1 md:grid-cols-2 gap-4">';
             for (var di = 0; di < deptRows.length; di++) {
                 var dr = deptRows[di];
-                html += '<div class="p-4 bg-emerald-50 rounded-xl border border-emerald-100">' +
-                    '<div class="font-bold text-slate-800 text-sm cursor-pointer hover:underline" onclick="viewHistory(\'role\', \'' + escapeJsHtml(dr.to_post) + '\', \'' + escapeJsHtml(dr.to_dept) + '\')">' + escapeHtml(dr.to_post) + ' (' + escapeHtml(dr.to_dept) + ')</div>' +
-                    '<div class="text-slate-600 mt-2 text-sm">現職人員：<span class="font-semibold text-emerald-700 cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(dr.name) + '\')">' + escapeHtml(_displayName(dr.name)) + '</span></div>' +
+                var drObsolete = dr.isObsolete || _isPostObsolete(dr.to_post + '||' + dr.to_dept);
+                html += '<div class="p-4 rounded-xl border ' + (drObsolete ? 'bg-slate-50 border-slate-200' : 'bg-emerald-50 border-emerald-100') + '">' +
+                    '<div class="font-bold ' + (drObsolete ? 'text-slate-500' : 'text-slate-800') + ' text-sm cursor-pointer hover:underline" onclick="viewHistory(\'role\', \'' + escapeJsHtml(dr.to_post) + '\', \'' + escapeJsHtml(dr.to_dept) + '\')">' + escapeHtml(dr.to_post) + ' (' + escapeHtml(dr.to_dept) + ')' + (drObsolete ? _obsoleteTagHtml(dr.to_post + '||' + dr.to_dept) : '') + '</div>' +
+                    '<div class="text-slate-600 mt-2 text-sm">現職人員：<span class="font-semibold ' + (drObsolete ? 'text-slate-500' : 'text-emerald-700') + ' cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(dr.name) + '\')">' + escapeHtml(_displayName(dr.name)) + '</span></div>' +
                     '<div class="text-[11px] text-slate-400 mt-2">生效日期：' + escapeHtml(dr.date) + ' ・ PN：<span class="cursor-pointer hover:underline" onclick="viewHistory(\'pn\', \'' + escapeJsHtml(dr.posting_notice) + '\')">' + escapeHtml(dr.posting_notice) + '</span></div>' +
                 '</div>';
             }
@@ -6019,14 +6028,14 @@ function renderHistoryView() {
             '<td class="px-6 py-4 font-bold ' + (historyTarget.type === 'name' ? 'text-slate-900' : 'text-blue-600 cursor-pointer hover:underline') + '"' + (historyTarget.type !== 'name' ? ' onclick="viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')"' : '') + '>' + escapeHtml(_displayName(r.name)) + '</td>' +
             '<td class="px-6 py-4 text-xs">' +
                 '<div class="mb-1">' +
-                    '<button type="button" class="text-slate-500 hover:text-blue-600 hover:underline text-left" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.from_post) + '\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_post || '-') + '</button>' +
+                    '<button type="button" class="text-slate-500 hover:text-blue-600 hover:underline text-left" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.from_post) + '\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_post || '-') + '</button>' + _obsoleteTagHtml(getRoleKey(r.from_post, r.from_dept)) +
                     '<span class="text-slate-400 mx-1">(</span><button type="button" class="text-slate-400 hover:text-blue-600 hover:underline" onclick="viewHistory(\'dept\', \'' + escapeJsHtml(r.from_dept) + '\')">' + escapeHtml(r.from_dept || '-') + '</button><span class="text-slate-400 mx-1">)</span>' +
                     '<span class="mx-2 text-blue-400">→</span>' +
                 '</div>' +
                 (_isDeparture(r)
                     ? '<div class="font-bold text-amber-700">' + escapeHtml(_departureLabel(r)) + _departureBadge(r) + '</div>'
                     : '<div>' +
-                    '<button type="button" class="font-bold text-blue-700 hover:underline text-left" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.to_post) + '\', \'' + escapeJsHtml(r.to_dept) + '\')">' + escapeHtml(r.to_post || '-') + '</button>' +
+                    '<button type="button" class="font-bold text-blue-700 hover:underline text-left" onclick="viewHistory(\'role\', \'' + escapeJsHtml(r.to_post) + '\', \'' + escapeJsHtml(r.to_dept) + '\')">' + escapeHtml(r.to_post || '-') + '</button>' + _obsoleteTagHtml(getRoleKey(r.to_post, r.to_dept)) +
                     '<span class="text-blue-600 mx-1">(</span><button type="button" class="text-blue-600 font-bold hover:underline" onclick="viewHistory(\'dept\', \'' + escapeJsHtml(r.to_dept) + '\')">' + escapeHtml(r.to_dept || '-') + '</button><span class="text-blue-600 mx-1">)</span>' +
                 '</div>') +
             '</td>' +
@@ -6140,6 +6149,7 @@ function _getMemoHistoryDeptRows(deptName) {
             var clone = Object.assign({}, r);
             clone.to_post = cParts.title;
             clone.to_dept = cParts.dept;
+            clone.isObsolete = _isPostObsolete(cParts.title + '||' + cParts.dept);
             latestByRole[canonical] = clone;
         }
     }
