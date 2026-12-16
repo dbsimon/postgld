@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3q-20261216'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3q-20261216'));
+  assert.ok(bootstrap.includes("'3r-20261216'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3r-20261216'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1434,7 +1434,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3q-20261216'") && idx.includes('login-bootstrap.js?v=3q-20261216'));
+  assert.ok(boot.includes("'3r-20261216'") && idx.includes('login-bootstrap.js?v=3r-20261216'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -1703,4 +1703,65 @@ test('C02/C03: acting and no-appointment rows are not substantive holders', () =
     'two substantive holders still C03');
   assert.ok(codes(r, 0).includes('C02') && codes(r, 2).includes('C02'),
     'two substantive posts still C02');
+});
+
+test('post retitle: chain, cycle guard, aliases, delta ops + old-GAS suppression', () => {
+  const links = {
+    'ASO(Judiciary)||JUD': { retitledToKey: 'ASO(Jud)||JUD', effectiveDate: '2024-04-01' },
+    'ASO(Jud)||JUD': { retitledToKey: 'ASO(J)||JUD' }
+  };
+  assert.strictEqual(sync.canonicalPostKey('ASO(Judiciary)||JUD', links), 'ASO(J)||JUD');
+  assert.deepStrictEqual(sync.postRetitleChain('ASO(Judiciary)||JUD', links),
+    ['ASO(Judiciary)||JUD', 'ASO(Jud)||JUD', 'ASO(J)||JUD']);
+  assert.ok(sync.postRetitleAliases('ASO(J)||JUD', links).includes('ASO(Judiciary)||JUD'),
+    'search aliases reach back through the chain');
+  assert.strictEqual(sync.validatePostRetitleLink(links, 'ASO(J)||JUD', 'ASO(Judiciary)||JUD').ok, false, 'cycle rejected');
+  assert.strictEqual(sync.validatePostRetitleLink(links, 'ASO(J)||JUD', 'ASO(J)||JUD').ok, false, 'self rejected');
+  assert.strictEqual(sync.validatePostRetitleLink(links, 'ASO(Judiciary)||JUD', 'ASO(X)||JUD').ok, false, 'already linked elsewhere');
+  assert.strictEqual(sync.validatePostRetitleLink(links, 'ASO(A1)||GLD', 'ASO(A)1||GLD').ok, true);
+  // Delta op emitted only when server support proven.
+  const base = { records: [], postRetitleLinks: {}, postRetitleSupported: true };
+  const local = { records: [], postRetitleLinks: { 'ASO(A1)||GLD': { retitledToKey: 'ASO(A)1||GLD', effectiveDate: '2025-01-01' } }, postRetitleSupported: true };
+  const ops = sync.buildOps(base, local).ops.filter((o) => o.entityType === 'link');
+  assert.strictEqual(ops.length, 1);
+  assert.strictEqual(ops[0].patch.Kind, 'post-retitle');
+  assert.strictEqual(ops[0].patch.EffectiveDate, '2025-01-01');
+  const oldGas = sync.buildOps({ records: [], postRetitleLinks: {} }, local).ops
+    .filter((o) => o.entityType === 'link');
+  assert.strictEqual(oldGas.length, 0, 'suppressed until GAS 3.12 proven');
+  // Unlink = delete op; change-feed apply restores/removes.
+  const del = sync.buildOps(local, base).ops.filter((o) => o.entityType === 'link');
+  assert.strictEqual(del.length, 1); assert.strictEqual(del[0].kind, 'delete');
+  const applied = sync.applyChangeOps(base, [{ entityType: 'link', kind: 'upsert',
+    entityId: ops[0].entityId, patch: ops[0].patch, newVersion: 1 }]).snapshot;
+  assert.strictEqual(applied.postRetitleLinks['ASO(A1)||GLD'].retitledToKey, 'ASO(A)1||GLD');
+  assert.strictEqual(applied.postRetitleSupported, true);
+});
+
+test('post retitle: tenure continuity across titles in validation', () => {
+  const ctx = loadValidationEngine();
+  const links = { 'ASO(Judiciary)||JUD': { retitledToKey: 'ASO(Jud)||JUD' } };
+  const mk = (id, name, fp, fd, tp, td, date, pn) => ({ _movementId: id, name,
+    from_post: fp, from_dept: fd, to_post: tp, to_dept: td, date, remark: '', posting_notice: pn });
+  const c07 = (r, i) => r.results[i].issues.filter((x) => x.ruleId === 'C07');
+  // Holder in under old title, out under old, successor in under new: clean.
+  let r = ctx.validateAllRecords([
+    mk('a-in', 'Mr AAA One', '', '', 'ASO(Judiciary)', 'JUD', '01.01.2022', '1/2022'),
+    mk('a-out', 'Mr AAA One', 'ASO(Judiciary)', 'JUD', 'SO(X)', 'GLD', '01.04.2024', '2/2024'),
+    mk('b-in', 'Ms BBB Two', '', '', 'ASO(Jud)', 'JUD', '01.04.2024', '2/2024')
+  ], { postRetitleLinks: links });
+  assert.strictEqual(c07(r, 2).length, 0, 'successor into new title clean: ' + JSON.stringify(r.results[2].issues));
+  // Never out: successor into new title still errors naming prior holder.
+  r = ctx.validateAllRecords([
+    mk('a-in', 'Mr AAA One', '', '', 'ASO(Judiciary)', 'JUD', '01.01.2022', '1/2022'),
+    mk('b-in', 'Ms BBB Two', '', '', 'ASO(Jud)', 'JUD', '01.04.2024', '2/2024')
+  ], { postRetitleLinks: links });
+  assert.ok(c07(r, 1).length > 0 && /AAA/.test(c07(r, 1)[0].message), 'genuine overlap across titles errors');
+  // Without the link, old/new are distinct posts (no error either way here,
+  // and same title different dept stays distinct when linked elsewhere).
+  r = ctx.validateAllRecords([
+    mk('a-in', 'Mr AAA One', '', '', 'ASO(Judiciary)', 'JUD', '01.01.2022', '1/2022'),
+    mk('b-in', 'Ms BBB Two', '', '', 'ASO(Jud)', 'OTHER', '01.04.2024', '2/2024')
+  ], { postRetitleLinks: links });
+  assert.strictEqual(c07(r, 1).length, 0, 'same title different dept distinct');
 });
