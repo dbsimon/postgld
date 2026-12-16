@@ -3861,7 +3861,11 @@ function _remoteDate(value) {
         }
     }
     var iso = text.match(/^(\d{4}-\d{2}-\d{2})/);
-    return iso ? formatEffectiveDate(iso[1]) : text;
+    if (iso) return formatEffectiveDate(iso[1]);
+    // Canonical dd.MM.yyyy text (padded or not) normalises to padded;
+    // never parse it with new Date() (invalid / US-order in browsers).
+    var dmy = text.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+    return dmy ? formatEffectiveDate(text) : text;
 }
 
 function readRemoteData(json) {
@@ -6149,6 +6153,30 @@ function triggerImport() {
     document.getElementById('excelImport').click();
 }
 
+// Excel date cells arrive from SheetJS as serial numbers (or Date
+// objects with cellDates). Convert by calendar arithmetic in UTC —
+// a serial is a day count, not an instant, so no timezone can shift
+// it. Text dates pass through unchanged.
+function _excelDateText(value) {
+    if (typeof value === 'number' && isFinite(value) && value > 0) {
+        var utc = new Date(Date.UTC(1899, 11, 30) +
+            Math.floor(value) * 86400000);
+        return String(utc.getUTCDate()).padStart(2, '0') + '.' +
+            String(utc.getUTCMonth() + 1).padStart(2, '0') + '.' +
+            utc.getUTCFullYear();
+    }
+    if (value instanceof Date && !isNaN(value)) {
+        var atUtcMidnight = value.getUTCHours() === 0 &&
+            value.getUTCMinutes() === 0 && value.getUTCSeconds() === 0;
+        var y = atUtcMidnight ? value.getUTCFullYear() : value.getFullYear();
+        var m = (atUtcMidnight ? value.getUTCMonth() : value.getMonth()) + 1;
+        var d = atUtcMidnight ? value.getUTCDate() : value.getDate();
+        return String(d).padStart(2, '0') + '.' +
+            String(m).padStart(2, '0') + '.' + y;
+    }
+    return value == null ? '' : String(value).trim();
+}
+
 async function importFromExcel(e) {
     if (!isAdmin()) return;
     const file = e.target.files[0];
@@ -6188,7 +6216,7 @@ async function importFromExcel(e) {
             from_dept: item['原部門 (From Dept)'] || item['From Dept'] || item.from_dept || item.fromDept || '',
             to_post: depImport.movementType === 'Departure' ? '' : (item['現職 (To Post)'] || item['To Post'] || item.to_post || item.toPost || ''),
             to_dept: depImport.movementType === 'Departure' ? '' : (item['現部門 (To Dept)'] || item['To Dept'] || item.to_dept || item.toDept || ''),
-            date: item['生效日期'] || item['Date'] || item.date || '',
+            date: _excelDateText(item['生效日期'] || item['Date'] || item.date || ''),
             remark: item['備註 (Remark)'] || item['Remark'] || item.remark || '',
             posting_notice:
                 item['PN No.'] ||
