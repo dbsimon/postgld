@@ -2503,40 +2503,77 @@
     var m = t.match(/^(PSO|CSO|SSO|ASO|SO|C)(?=$|[\s(\d\-\/])/);
     return m ? m[1] : CURRENT_RANK_OTHER;
   }
+  // Department identity for grouping/filtering: the same
+  // punctuation/space-insensitive identity as post identity, so
+  // 'Govt Lab'/'GovtLab' and 'GLD-HD'/'GLD - HD' are ONE department
+  // section / filter option, while & / + stay significant
+  // (C&SD is not CSD). Display spelling = most frequent spelling
+  // among the rows, ties by most recent row date, then spelling
+  // order. Returns [{identity, dept, count}] sorted A→Z, blank last.
+  function deptDisplaySpellings(rows) {
+    var byIdentity = {};
+    (rows || []).forEach(function(r) {
+      var dept = String((r && r.to_dept) || '').trim();
+      var identity = postIdentityPart(dept);
+      var entry = byIdentity[identity] ||
+        (byIdentity[identity] = { identity: identity, count: 0, spellings: {} });
+      entry.count++;
+      var sp = entry.spellings[dept] ||
+        (entry.spellings[dept] = { count: 0, latest: '' });
+      sp.count++;
+      var date = normaliseDate(r && (r.dateISO || r.date));
+      if (date > sp.latest) sp.latest = date;
+    });
+    return Object.keys(byIdentity).map(function(identity) {
+      var entry = byIdentity[identity];
+      var dept = Object.keys(entry.spellings).sort(function(a, b) {
+        var sa = entry.spellings[a], sb = entry.spellings[b];
+        if (sa.count !== sb.count) return sb.count - sa.count;
+        if (sa.latest !== sb.latest) return sa.latest < sb.latest ? 1 : -1;
+        return a.localeCompare(b, 'en');
+      })[0] || '';
+      return { identity: identity, dept: dept, count: entry.count };
+    }).sort(function(a, b) {
+      if (!a.identity) return 1;
+      if (!b.identity) return -1;
+      return a.dept.localeCompare(b.dept, 'en');
+    });
+  }
   // rows: current-register rows ({to_post, to_dept, ...}).
   // filters: {depts: [..], ranks: [..]} — empty array = no restriction;
   // dept AND rank combine (AND), matching the search box behaviour.
+  // Dept values match by identity, so a persisted filter spelling
+  // ('GovtLab') still matches rows displayed as 'Govt Lab'; a single
+  // '' dept value matches blank-department rows only.
   function filterCurrentRows(rows, filters) {
     var depts = (filters && filters.depts) || [];
     var ranks = (filters && filters.ranks) || [];
     if (!depts.length && !ranks.length) return (rows || []).slice();
+    var deptIds = depts.map(function(d) { return postIdentityPart(d); });
     return (rows || []).filter(function(r) {
-      if (depts.length && depts.indexOf(String(r.to_dept || '')) < 0) return false;
+      if (deptIds.length &&
+          deptIds.indexOf(postIdentityPart(r.to_dept)) < 0) return false;
       if (ranks.length && ranks.indexOf(postRankOf(r.to_post)) < 0) return false;
       return true;
     });
   }
-  // Group rows by department for the avatar grid: departments A→Z
-  // (blank last), tiles seniority-first (C → ASO → 其他), then post,
-  // then holder name; vacant/obsolete sink within their rank.
+  // Group rows by department identity for the avatar grid:
+  // departments A→Z by display spelling (blank last), tiles
+  // seniority-first (C → ASO → 其他), then post, then holder name;
+  // vacant/obsolete sink within their rank.
   function groupCurrentRowsByDept(rows) {
     var rankOrder = {};
     CURRENT_RANKS.forEach(function(r, i) { rankOrder[r] = i; });
     rankOrder[CURRENT_RANK_OTHER] = CURRENT_RANKS.length;
-    var byDept = {};
-    var depts = [];
+    var byIdentity = {};
     (rows || []).forEach(function(r) {
-      var dept = String(r.to_dept || '');
-      if (!byDept[dept]) { byDept[dept] = []; depts.push(dept); }
-      byDept[dept].push(r);
+      var identity = postIdentityPart(r.to_dept);
+      if (!byIdentity[identity]) byIdentity[identity] = [];
+      byIdentity[identity].push(r);
     });
-    depts.sort(function(a, b) {
-      if (!a) return 1;
-      if (!b) return -1;
-      return a.localeCompare(b, 'en');
-    });
-    return depts.map(function(dept) {
-      var tiles = byDept[dept].slice().sort(function(a, b) {
+    return deptDisplaySpellings(rows).map(function(info) {
+      var dept = info.dept;
+      var tiles = byIdentity[info.identity].slice().sort(function(a, b) {
         var ra = rankOrder[postRankOf(a.to_post)];
         var rb = rankOrder[postRankOf(b.to_post)];
         if (ra !== rb) return ra - rb;
@@ -2549,6 +2586,46 @@
       });
       return { dept: dept, rows: tiles };
     });
+  }
+
+  // ---- Drive photo fetch queue (pure) -------------------------------------
+  // Bounds concurrent mode=image fetches: the avatar grid holds ~460
+  // tiles and every Drive-photo holder used to fire a GAS fetch on
+  // render. run(fn, priority) executes fn when a slot frees; lower
+  // priority runs first (0 = explicitly opened detail photo,
+  // 1 = viewport-visible thumb), FIFO within a priority so visible
+  // tiles load in scroll order. Rejections propagate to the caller
+  // and still release the slot.
+  function createPhotoFetchQueue(limit) {
+    var max = Math.max(1, parseInt(limit, 10) || 1);
+    var active = 0;
+    var waiting = [];
+    var seq = 0;
+    function pump() {
+      while (active < max && waiting.length) {
+        waiting.sort(function(a, b) {
+          return (a.priority - b.priority) || (a.seq - b.seq);
+        });
+        var job = waiting.shift();
+        active++;
+        var result;
+        try { result = job.fn(); } catch (err) { result = Promise.reject(err); }
+        Promise.resolve(result).then(
+          function(value) { active--; job.resolve(value); pump(); },
+          function(err) { active--; job.reject(err); pump(); });
+      }
+    }
+    return {
+      run: function(fn, priority) {
+        return new Promise(function(resolve, reject) {
+          waiting.push({ fn: fn, priority: priority || 0, seq: seq++,
+                         resolve: resolve, reject: reject });
+          pump();
+        });
+      },
+      activeCount: function() { return active; },
+      queuedCount: function() { return waiting.length; }
+    };
   }
 
   var api = {
@@ -2619,8 +2696,10 @@
     CURRENT_RANKS: CURRENT_RANKS,
     CURRENT_RANK_OTHER: CURRENT_RANK_OTHER,
     postRankOf: postRankOf,
+    deptDisplaySpellings: deptDisplaySpellings,
     filterCurrentRows: filterCurrentRows,
     groupCurrentRowsByDept: groupCurrentRowsByDept,
+    createPhotoFetchQueue: createPhotoFetchQueue,
     METADATA_CATEGORIES: METADATA_CATEGORIES
   };
 
