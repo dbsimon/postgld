@@ -647,13 +647,39 @@ function getOccupancySnapshot(asOfDate) {
     var holder = holderFromMovement(movement);
 
     /*
-     * Retitling and redeployment establish post metadata but do not assign
-     * the named person as a holder.
+     * Retitling and redeployment carry the named incumbent into the
+     * post under its new title / in its new home: the movement IS
+     * their appointment to the destination (e.g. PSO(SV) -> PSO(Audit)
+     * 'Post retitled', PN 14/2025). Treating it as metadata-only
+     * vacated the from-post and appointed nobody, so every retitled
+     * post showed Vacant. 'To continue acting ... and post retitled'
+     * keeps the acting appointment; otherwise substantive.
      */
     if (
       remarkType === 'retitled' ||
       remarkType === 'redeployed'
     ) {
+      if (/\b(?:continue|continues|continuing)\s+acting\b|\bto\s+act\b|\bacting\s+as\b/i
+          .test(movement.remark || '')) {
+        assignActingHolder(
+          state,
+          actingPostByPerson,
+          toKey,
+          entry,
+          holder,
+          movement,
+          'continue-acting'
+        );
+      } else {
+        assignSubstantiveHolder(
+          state,
+          substantivePostByPerson,
+          toKey,
+          entry,
+          holder,
+          movement
+        );
+      }
       continue;
     }
 
