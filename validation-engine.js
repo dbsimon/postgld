@@ -307,6 +307,24 @@ function _validationRemarkType(rec) {
   return 'general';
 }
 
+// What kind of appointment a movement represents, mirroring the C07 /
+// as-of-date model: acting appointments sit alongside a substantive
+// holding, and no-pay-leave / transfer-out / retitled / redeployed /
+// cease-acting rows appoint nobody to their destination. C02/C03 used
+// to ignore this and counted every destination as a substantive
+// holding, so e.g. a cease-acting row plus a same-day successor, or an
+// acting appointment alongside a substantive post, errored as a
+// multi-holder / same-date conflict.
+function _validationAppointmentKind(rec) {
+  if (valIsDeparture(rec)) return 'none';
+  var t = _validationRemarkType(rec);
+  if (t === 'acting' || t === 'continue-acting' || t === 'fill-temporary-post') return 'acting';
+  if (t === 'no-pay-leave' || t === 'transfer-out' || t === 'retitled' ||
+      t === 'redeployed' || t === 'cease-acting') return 'none';
+  if (t === 'attachment') return 'attachment';
+  return 'substantive';
+}
+
 function _isActiveValidationRecord(rec) {
   if (!rec || rec.cancelledFlag || rec.supersededFlag) return false;
   var noticeStatus = String(rec.noticeStatus || '').toLowerCase();
@@ -487,13 +505,15 @@ function validateAllRecords(records, options) {
     // ---- C02: Person same-date conflict -----------------------------------
     var pdKey = nk + '||' + dateK;
     var sameDayRecs = (idx.byPersonDate[pdKey] || []).filter(function(ri) { return activeFlags[ri]; });
-    if (activeFlags[i] && sameDayRecs.length > 1) {
+    if (activeFlags[i] && sameDayRecs.length > 1 &&
+        _validationAppointmentKind(rec) === 'substantive') {
       var postsOnDate = {};
       for (var s = 0; s < sameDayRecs.length; s++) {
         var si = sameDayRecs[s];
-        // A same-day departure + posting (or departure alone) is not a
-        // person conflict: only destination posts count.
-        if (valIsDeparture(records[si])) continue;
+        // Only substantive destination posts count: a same-day departure,
+        // acting appointment, attachment or cease-acting row alongside a
+        // substantive posting is not a person holding two posts.
+        if (_validationAppointmentKind(records[si]) !== 'substantive') continue;
         var sp = normalizeKey(records[si].to_post || '') + '||' + normalizeKey(records[si].to_dept || '');
         postsOnDate[sp] = true;
       }
@@ -510,12 +530,19 @@ function validateAllRecords(records, options) {
 
     // ---- C03: Post multi-holder conflict ----------------------------------
     var postDK = pk + '||' + dk + '||' + dateK;
-    if (activeFlags[i] && pk && dateK) {
+    var currentKind = _validationAppointmentKind(rec);
+    if (activeFlags[i] && pk && dateK &&
+        (currentKind === 'substantive' || currentKind === 'attachment')) {
       var postDayRecs = (idx.byPostDate[postDK] || []).filter(function(ri) { return activeFlags[ri]; });
       if (postDayRecs.length > 1) {
         var holdersOnDate = {};
         for (var p = 0; p < postDayRecs.length; p++) {
           var pi = postDayRecs[p];
+          // Acting and no-appointment rows (cease-acting, retitled, ...)
+          // are not holders of the destination post; an acting holder
+          // alongside the substantive holder is normal, not a conflict.
+          var holderKind = _validationAppointmentKind(records[pi]);
+          if (holderKind !== 'substantive' && holderKind !== 'attachment') continue;
           holdersOnDate[personNormalizeKey(records[pi].name || '')] = true;
         }
         if (Object.keys(holdersOnDate).length > 1) {
@@ -534,10 +561,8 @@ function validateAllRecords(records, options) {
     // A different person posted into a post does not implicitly prove that
     // the prior holder departed. Require an explicit end before the new start.
     if (pk && dk && dateK && _isActiveValidationRecord(rec)) {
-      var currentType = _validationRemarkType(rec);
-      var isActingAppointment = currentType === 'acting' || currentType === 'continue-acting' || currentType === 'fill-temporary-post';
-      var isNoAppointment = currentType === 'no-pay-leave' || currentType === 'transfer-out' || currentType === 'retitled' || currentType === 'redeployed' || currentType === 'cease-acting';
-      if (!isActingAppointment && !isNoAppointment) {
+      var tenureKind = _validationAppointmentKind(rec);
+      if (tenureKind === 'substantive' || tenureKind === 'attachment') {
         var roleKey = pk + '||' + dk;
         var priorIncoming = idx.byPost[roleKey] || [];
         // Only the IMMEDIATE prior holder matters: an earlier holder whose
@@ -550,8 +575,8 @@ function validateAllRecords(records, options) {
           var pdk = valParseDateKey(pr.date || '');
           if (!pdk || pdk >= dateK || personNormalizeKey(pr.name || '') === nk) return;
           if (!_isActiveValidationRecord(pr)) return;
-          var pt = _validationRemarkType(pr);
-          if (pt === 'acting' || pt === 'continue-acting' || pt === 'fill-temporary-post' || pt === 'no-pay-leave' || pt === 'transfer-out' || pt === 'retitled' || pt === 'redeployed' || pt === 'cease-acting') return;
+          var pt = _validationAppointmentKind(pr);
+          if (pt !== 'substantive' && pt !== 'attachment') return;
           if (pdk > latestPriorDateKey) latestPriorDateKey = pdk;
         });
         for (var priorPos = 0; priorPos < priorIncoming.length; priorPos++) {
@@ -561,8 +586,8 @@ function validateAllRecords(records, options) {
           var priorDateKey = valParseDateKey(prior.date || '');
           if (!priorDateKey || priorDateKey !== latestPriorDateKey || personNormalizeKey(prior.name || '') === nk) continue;
           if (!_isActiveValidationRecord(prior)) continue;
-          var priorType = _validationRemarkType(prior);
-          if (priorType === 'acting' || priorType === 'continue-acting' || priorType === 'fill-temporary-post' || priorType === 'no-pay-leave' || priorType === 'transfer-out' || priorType === 'retitled' || priorType === 'redeployed' || priorType === 'cease-acting') continue;
+          var priorType = _validationAppointmentKind(prior);
+          if (priorType !== 'substantive' && priorType !== 'attachment') continue;
           if (_hasEndedPostTenure(idx, priorIndex, roleKey, dateK)) continue;
           issues.push({ ruleId: 'C07', counterpartId: prior._movementId || prior.movementId || validationRecordKey(prior), counterpartDate: priorDateKey, message: 'Possible overlapping tenure: ' + prior.name + ' was assigned to "' + rec.to_post + '" (' + rec.to_dept + ') before ' + rec.name + ', with no effective departure recorded.', severity: VALIDATION_SEVERITY.ERROR });
           break;
