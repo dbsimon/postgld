@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3s-20261216'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3s-20261216'));
+  assert.ok(bootstrap.includes("'3t-20261216'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3t-20261216'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1365,10 +1365,41 @@ test('date-fix: _remoteDate converts UTC instants to Hong Kong date (source + be
   // 1 Apr 2027 00:00 HKT as serialised by older GAS.
   assert.strictEqual(ctx._remoteDate('2027-03-31T16:00:00.000Z'), '01.04.2027');
   assert.strictEqual(ctx._remoteDate('2027-04-01'), '01.04.2027', 'date-only unchanged');
-  assert.strictEqual(ctx._remoteDate('1.4.2027'), '1.4.2027', 'text cell unchanged');
+  assert.strictEqual(ctx._remoteDate('1.4.2027'), '01.04.2027', 'text cell canonicalised padded');
+  assert.strictEqual(ctx._remoteDate('18.04.2023'), '18.04.2023', 'canonical text unchanged');
   assert.ok(app.includes('sys_base_snapshot_hash'), 'drift hash stored');
   assert.ok(app.includes('_hashDrift'), 'revision shortcut gated on hash');
   assert.ok(app.includes('_manualSheetDrift'), 'same-revision retention gated on hash');
+});
+
+test('date-text 3t: format variants never patch Effective Date; instant normalises HKT; Excel serial', () => {
+  // Base from Sheet text, local from ISO/dateISO: same calendar date.
+  const base = { records: [rec({ date: '18.04.2023', version: 2 })] };
+  const localSame = { records: [rec({ date: '18.04.2023', dateISO: '2023-04-18', version: 2 })] };
+  assert.deepStrictEqual(sync.buildOps(base, localSame).ops, [],
+    'dd.MM.yyyy vs ISO same date is not a change');
+  const localRemark = { records: [rec({ date: '2023-04-18', remark: 'Edited', version: 2 })] };
+  const built = sync.buildOps(base, localRemark);
+  assert.strictEqual(built.ops.length, 1);
+  assert.ok(!('Effective Date' in built.ops[0].patch),
+    'unrelated edit must not patch the date: ' + JSON.stringify(built.ops[0].patch));
+  // Instant from old GAS (HKT midnight) normalises to the HKT date.
+  const snap = sync.normaliseSnapshot(
+    { records: [rec({ date: '2023-04-17T16:00:00.000Z' })] });
+  assert.strictEqual(snap.records[0].date, '2023-04-18');
+  // Excel serial -> calendar date, timezone-free (extract helper).
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const start = app.indexOf('function _excelDateText(value)');
+  assert.ok(start >= 0, '_excelDateText present');
+  const src = app.slice(start, app.indexOf('\n}\n', start) + 3);
+  const ctx = {};
+  vm.createContext(ctx);
+  vm.runInContext(src, ctx);
+  // Serial for 18 Apr 2023 (days since 1899-12-30).
+  const serial = Math.round((Date.UTC(2023, 3, 18) - Date.UTC(1899, 11, 30)) / 86400000);
+  assert.strictEqual(ctx._excelDateText(serial), '18.04.2023');
+  assert.strictEqual(ctx._excelDateText('18.4.2023'), '18.4.2023', 'text passes through');
+  assert.ok(app.includes("_excelDateText(item['生效日期']"), 'Excel import uses serial conversion');
 });
 
 test('force-resync: pre-hash baseline cannot shortcut sync (still-shifted recovery)', () => {
@@ -1434,7 +1465,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3s-20261216'") && idx.includes('login-bootstrap.js?v=3s-20261216'));
+  assert.ok(boot.includes("'3t-20261216'") && idx.includes('login-bootstrap.js?v=3t-20261216'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
