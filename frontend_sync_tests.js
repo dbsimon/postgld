@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3t-20261216'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3t-20261216'));
+  assert.ok(bootstrap.includes("'3u-20261216'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3u-20261216'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1465,7 +1465,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3t-20261216'") && idx.includes('login-bootstrap.js?v=3t-20261216'));
+  assert.ok(boot.includes("'3u-20261216'") && idx.includes('login-bootstrap.js?v=3u-20261216'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -1798,12 +1798,33 @@ test('post retitle: tenure continuity across titles in validation', () => {
     mk('b-in', 'Ms BBB Two', '', '', 'ASO(Jud)', 'OTHER', '01.04.2024', '2/2024')
   ], { postRetitleLinks: links });
   assert.strictEqual(c07(r, 1).length, 0, 'same title different dept distinct');
+  // & is meaningful: SO(SD) holder never out does not block SO(S&D)
+  // successor, but does block an SO(SD) successor.
+  r = ctx.validateAllRecords([
+    mk('a-in', 'Mr AAA One', '', '', 'SO(SD)', 'GLD', '01.01.2022', '1/2022'),
+    mk('b-in', 'Ms BBB Two', '', '', 'SO(S&D)', 'GLD', '01.04.2024', '2/2024')
+  ]);
+  assert.strictEqual(c07(r, 1).length, 0, 'SO(S&D) is a different post from SO(SD)');
+  r = ctx.validateAllRecords([
+    mk('a-in', 'Mr AAA One', '', '', 'SO(SD)', 'GLD', '01.01.2022', '1/2022'),
+    mk('b-in', 'Ms BBB Two', '', '', 'SO(SD)', 'GLD', '01.04.2024', '2/2024')
+  ]);
+  assert.ok(c07(r, 1).length > 0, 'same SO(SD) overlap still errors');
 });
 
 test('post identity: punctuation/space variants merge, boundaries and dept stay distinct', () => {
   assert.strictEqual(sync.postIdentityKey('ASO(A1)||GLD'), 'ASOA1||GLD');
   assert.ok(sync.samePostIdentity('ASO(A1)||GLD', 'ASO(A)1||GLD'));
-  assert.ok(sync.samePostIdentity('SO(S&D)||GLD', 'SO(SD)||GLD'));
+  assert.ok(!sync.samePostIdentity('SO(S&D)||GLD', 'SO(SD)||GLD'),
+    '& is meaningful: SO(SD) and SO(S&D) are different posts');
+  assert.ok(sync.samePostIdentity('ASO(P&IA)||GLD', 'ASO(P&I)A||GLD'),
+    'parenthesis placement around & still merges');
+  assert.ok(!sync.samePostIdentity('SO(LF/D)||GLD', 'SO(LFD)||GLD'),
+    '/ is meaningful');
+  assert.ok(sync.samePostIdentity('ASO(PM-2)||GLD', 'ASO(PM)2||GLD'),
+    'hyphen is formatting only');
+  assert.ok(!sync.samePostIdentity('SO||C&SD', 'SO||CSD'),
+    '& in department is meaningful too');
   assert.ok(sync.samePostIdentity('SO||Plan D', 'SO||PlanD'));
   assert.ok(!sync.samePostIdentity('ASO(A1)||X', 'ASO(A)||1X'),
     'title/department boundary cannot collide');
