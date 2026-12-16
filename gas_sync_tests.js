@@ -1000,7 +1000,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.11-validation-dismissals');
+  assert.strictEqual(ping.version, '3.12-post-retitle');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1715,7 +1715,7 @@ test('ID backfill: blank/duplicate IDs in all masters get UUIDs, idempotent', ()
   assert.deepStrictEqual(mov.getDataRange().getValues().slice(1).map((r) => r[0]), ids);
   // Ping reports the new version.
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.11-validation-dismissals');
+  assert.strictEqual(ping.version, '3.12-post-retitle');
 });
 
 test('busy: readable trigger skips when lock held, keeps dirty flag, tryLock(0)', () => {
@@ -1840,7 +1840,7 @@ test('departure migration: legacy fake-post rows converted, idempotent, revision
   const mig2 = sandbox.migrateToSchemaV3_();
   assert.strictEqual(mig2.departuresConverted, 0);
   assert.strictEqual(parseInt(scriptProperties.WORKBOOK_REVISION, 10), revBefore + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.11-validation-dismissals');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.12-post-retitle');
 });
 
 test('departure applyOps: type/reason patch stored, destination cleared server-side', () => {
@@ -1982,7 +1982,7 @@ test('records-reconcile: compare matching, delta distribution, ambiguous skip, i
   assert.strictEqual(again.success, true);
   assert.strictEqual(again.changed, 0);
   assert.strictEqual(again.revision, rev + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.11-validation-dismissals');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.12-post-retitle');
 });
 
 test('records-reconcile: missing Records tab and header mismatch are clear errors', () => {
@@ -2029,5 +2029,42 @@ test('validation dismissal: link op stored, canonical returns it, un-ignore/re-i
   canonical = get(sandbox, { mode: 'canonical' });
   assert.ok(canonical.validationDismissals['m0|C07|abc123'],
     'dismissal survives restore link rebuild');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.11-validation-dismissals');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.12-post-retitle');
+});
+
+test('post retitle: link stored, canonical returns it, cycle rejected, unlink/resurrect, restore preserves', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  seedMovements(sandbox, 2);
+  const oldKey = 'ASO(Judiciary)||JUD', newKey = 'ASO(Jud)||JUD';
+  const entityId = 'post-retitle|' + encodeURIComponent(oldKey) + '|' + encodeURIComponent(newKey);
+  const patch = { Kind: 'post-retitle', FromId: oldKey, ToId: newKey, EffectiveDate: '2024-04-01' };
+  const r1 = applyOps(sandbox, 'retitle-1', [
+    { opId: 'r1', entityType: 'link', entityId, kind: 'upsert', baseVersion: 0, patch }]);
+  assert.deepStrictEqual(r1.conflicts, [], JSON.stringify(r1));
+  let canonical = get(sandbox, { mode: 'canonical' });
+  assert.strictEqual(canonical.postRetitleLinks[oldKey].retitledToKey, newKey);
+  assert.strictEqual(canonical.postRetitleLinks[oldKey].effectiveDate, '2024-04-01');
+  // Cycle back-link rejected, not written.
+  const backId = 'post-retitle|' + encodeURIComponent(newKey) + '|' + encodeURIComponent(oldKey);
+  const r2 = applyOps(sandbox, 'retitle-2', [
+    { opId: 'r2', entityType: 'link', entityId: backId, kind: 'upsert', baseVersion: 0,
+      patch: { Kind: 'post-retitle', FromId: newKey, ToId: oldKey, EffectiveDate: '' } }]);
+  assert.strictEqual(r2.conflicts.length, 1, JSON.stringify(r2));
+  assert.strictEqual(r2.conflicts[0].reason, 'post-retitle-cycle');
+  // Restore link rebuild preserves retitle edges.
+  sandbox.syncLinksFromConfigMaps_();
+  canonical = get(sandbox, { mode: 'canonical' });
+  assert.ok(canonical.postRetitleLinks[oldKey], 'retitle survives restore rebuild');
+  // Unlink then re-link (version-agnostic).
+  const r3 = applyOps(sandbox, 'retitle-3', [
+    { opId: 'r3', entityType: 'link', entityId, kind: 'delete', baseVersion: 0, patch: {} }]);
+  assert.deepStrictEqual(r3.conflicts, [], JSON.stringify(r3));
+  canonical = get(sandbox, { mode: 'canonical' });
+  assert.ok(!canonical.postRetitleLinks[oldKey], 'unlink hides edge');
+  const r4 = applyOps(sandbox, 'retitle-4', [
+    { opId: 'r4', entityType: 'link', entityId, kind: 'upsert', baseVersion: 0, patch }]);
+  assert.deepStrictEqual(r4.conflicts, [], JSON.stringify(r4));
+  canonical = get(sandbox, { mode: 'canonical' });
+  assert.ok(canonical.postRetitleLinks[oldKey], 're-link resurrects');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.12-post-retitle');
 });
