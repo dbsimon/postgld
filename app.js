@@ -1935,7 +1935,7 @@ function _collapseCurrentRows(rows) {
 }
 
 // Memoized current-table rows
-var _memoCurrent = { search: '', key: '', dir: '', dateKey: '', result: null, recordsLen: -1 };
+var _memoCurrent = { search: '', key: '', dir: '', dateKey: '', result: null, allResult: null, recordsLen: -1 };
 function _getMemoCurrentRows() {
     var search = (document.getElementById('currentSearch')?.value || '').toLowerCase();
     var asOfDate = getAsOfDateKey();
@@ -2000,12 +2000,13 @@ function _getMemoCurrentRows() {
             });
         }
         rows = _collapseCurrentRows(rows);
+        var allRows = rows;
         if (search) {
             rows = rows.filter(function(r) {
                 return _searchMatches(_currentRowSearchText(r), search);
             });
         }
-        _memoCurrent = { search: search, key: currentSortState.key, dir: currentSortState.direction, dateKey: asOfDate, result: rows, recordsLen: records.length };
+        _memoCurrent = { search: search, key: currentSortState.key, dir: currentSortState.direction, dateKey: asOfDate, result: rows, allResult: allRows, recordsLen: records.length };
         _renderDirty.current = false;
     }
     return _memoCurrent.result;
@@ -5639,13 +5640,317 @@ function _insertHtmlChunked(el, parts, token) {
     requestAnimationFrame(next);
 }
 
+// ---- 現任 avatar grid + dept/rank filters (3w) ---------------------------
+// View/filter state persists per device. Default view is the avatar
+// grid grouped by department; 列表 restores the previous table/cards.
+var _currentView = 'avatar';
+var _currentDeptFilter = '';
+var _currentRankFilter = [];
+(function _loadCurrentViewState() {
+    try {
+        var v = localStorage.getItem('sys_current_view_pro');
+        if (v === 'avatar' || v === 'list') _currentView = v;
+        _currentDeptFilter = localStorage.getItem('sys_current_dept_filter_pro') || '';
+        var ranks = JSON.parse(localStorage.getItem('sys_current_rank_filter_pro') || '[]');
+        if (Array.isArray(ranks)) {
+            var valid = (typeof PostgldSync !== 'undefined' && PostgldSync.CURRENT_RANKS) || [];
+            _currentRankFilter = ranks.filter(function(r) {
+                return valid.indexOf(r) >= 0 || r === '其他';
+            });
+        }
+    } catch (e) {}
+})();
+function _saveCurrentViewState() {
+    try {
+        localStorage.setItem('sys_current_view_pro', _currentView);
+        localStorage.setItem('sys_current_dept_filter_pro', _currentDeptFilter || '');
+        localStorage.setItem('sys_current_rank_filter_pro', JSON.stringify(_currentRankFilter));
+    } catch (e) {}
+}
+function setCurrentView(view) {
+    _currentView = view === 'list' ? 'list' : 'avatar';
+    _saveCurrentViewState();
+    renderCurrentTable();
+}
+function onCurrentDeptFilterChange() {
+    var sel = document.getElementById('currentDeptFilter');
+    _currentDeptFilter = sel ? sel.value : '';
+    _saveCurrentViewState();
+    renderCurrentTable();
+}
+function toggleCurrentRank(rank) {
+    var i = _currentRankFilter.indexOf(rank);
+    if (i >= 0) _currentRankFilter.splice(i, 1);
+    else _currentRankFilter.push(rank);
+    _saveCurrentViewState();
+    renderCurrentTable();
+}
+function clearCurrentFilters() {
+    _currentDeptFilter = '';
+    _currentRankFilter = [];
+    _saveCurrentViewState();
+    renderCurrentTable();
+}
+function _currentRankOf(post) {
+    return (typeof PostgldSync !== 'undefined' && PostgldSync.postRankOf)
+        ? PostgldSync.postRankOf(post) : '其他';
+}
+function _applyCurrentFilters(rows) {
+    if (typeof PostgldSync !== 'undefined' && PostgldSync.filterCurrentRows) {
+        return PostgldSync.filterCurrentRows(rows, {
+            depts: _currentDeptFilter ? [_currentDeptFilter] : [],
+            ranks: _currentRankFilter
+        });
+    }
+    return rows;
+}
+
+// Generic avatar follows Title: Mr = male, Miss/Ms/Mrs/Madam = female,
+// Dr/unknown = neutral. Flat inline-SVG silhouette (distinct hair and
+// clothing), coloured disc from a name hash, initials pill underneath.
+// Real photo (or pending Drive thumb) always takes precedence.
+var _AVATAR_PALETTE = [
+    ['#dbeafe', '#2563eb'], ['#dcfce7', '#059669'], ['#fef3c7', '#d97706'],
+    ['#fce7f3', '#db2777'], ['#ede9fe', '#7c3aed'], ['#cffafe', '#0891b2'],
+    ['#fee2e2', '#dc2626'], ['#e0e7ff', '#4f46e5'], ['#ccfbf1', '#0d9488'],
+    ['#ffedd5', '#ea580c']
+];
+function _genericAvatarHtml(name) {
+    var bare = _bareName(name);
+    var title = _personTitle(name);
+    var variant = title === 'Mr' ? 'male'
+        : (title === 'Miss' || title === 'Ms' || title === 'Mrs' || title === 'Madam')
+            ? 'female' : 'neutral';
+    var hash = 0;
+    for (var i = 0; i < bare.length; i++) hash = ((hash << 5) - hash + bare.charCodeAt(i)) | 0;
+    var pal = _AVATAR_PALETTE[Math.abs(hash) % _AVATAR_PALETTE.length];
+    var words = bare.replace(/,.*$/, '').split(/\s+/).filter(Boolean);
+    var initials = words.length
+        ? (words[0][0] + (words.length > 1 ? words[1][0] : '')).toUpperCase() : '?';
+    var skin = '#f2c9a0', hair = '#475569';
+    var head, body;
+    if (variant === 'female') {
+        // Long hair framing the face + blouse with collar notch.
+        head = '<path d="M32 7c-8.5 0-14 6.5-14 16 0 6 1.5 12 4 16l3.5-1.5C24 34 23.2 29 23.8 24.5 24.5 19 27.5 16 32 16s7.5 3 8.2 8.5c.6 4.5-.2 9.5-1.7 13L42 39c2.5-4 4-10 4-16 0-9.5-5.5-16-14-16z" fill="' + hair + '"/>' +
+               '<circle cx="32" cy="24" r="8.5" fill="' + skin + '"/>' +
+               '<path d="M23.5 22c.5-6 4-9.5 8.5-9.5s8 3.5 8.5 9.5c-2.5-3-5.5-4.5-8.5-4.5s-6 1.5-8.5 4.5z" fill="' + hair + '"/>';
+        body = '<path d="M14 64c1-11 8-17 18-17s17 6 18 17z" fill="' + pal[1] + '"/>' +
+               '<path d="M27 47l5 6 5-6-2.5-1.2L32 49l-2.5-3.2z" fill="#fff" opacity=".85"/>';
+    } else if (variant === 'male') {
+        // Short hair cap + shirt with tie.
+        head = '<circle cx="32" cy="24" r="9" fill="' + skin + '"/>' +
+               '<path d="M23 21.5c0-5 4-8.5 9-8.5s9 3.5 9 8.5l-.2 2.5c-2-3.2-5-4.8-8.8-4.8s-6.8 1.6-8.8 4.8z" fill="' + hair + '"/>';
+        body = '<path d="M13 64c1-11 9-17 19-17s18 6 19 17z" fill="' + pal[1] + '"/>' +
+               '<path d="M27.5 47L32 53l4.5-6-2-1-2.5 3-2.5-3z" fill="#fff" opacity=".9"/>' +
+               '<path d="M30.8 52h2.4l-.6 9h-1.2z" fill="#1e293b" opacity=".55"/>';
+    } else {
+        head = '<circle cx="32" cy="24" r="9" fill="' + skin + '"/>' +
+               '<path d="M23.5 21c1-5.5 4.5-8.5 8.5-8.5s7.5 3 8.5 8.5c-2.5-3-5.5-4.5-8.5-4.5s-6 1.5-8.5 4.5z" fill="' + hair + '"/>';
+        body = '<path d="M13 64c1-11 9-17 19-17s18 6 19 17z" fill="' + pal[1] + '"/>';
+    }
+    return '<span class="tile-avatar tile-avatar-svg" style="position:relative;display:inline-block;background:' + pal[0] + '">' +
+        '<svg viewBox="0 0 64 64" width="100%" height="100%" role="img" aria-label="' + escapeHtml(_displayName(name)) + '">' +
+        head + body + '</svg>' +
+        '<span style="position:absolute;right:-2px;bottom:-2px;background:' + pal[1] + ';color:#fff;font-size:9px;font-weight:800;line-height:1;padding:2.5px 4.5px;border-radius:999px;border:1.5px solid #fff">' +
+        escapeHtml(initials) + '</span></span>';
+}
+function _tileAvatarHtml(name) {
+    var bare = _bareName(name);
+    var src = _personPhotoSrc(bare, 'thumb');
+    var meta = _personMeta(bare);
+    var hasDrive = meta && meta.personId && !_photoDeletedLocally(bare) &&
+        typeof PostgldSync !== 'undefined' && PostgldSync.metaHasDrivePhoto(meta);
+    if (src || hasDrive) {
+        return _avatarHtml(name, 'tile-avatar',
+            'tile-avatar bg-blue-100 text-blue-600 text-xl font-bold inline-flex items-center justify-center',
+            'span');
+    }
+    return _genericAvatarHtml(name);
+}
+function _vacantAvatarHtml(obsolete) {
+    var bg = obsolete ? '#f1f5f9' : '#fef3c7';
+    var fg = obsolete ? '#94a3b8' : '#d97706';
+    return '<span class="tile-avatar tile-avatar-svg" style="display:inline-block;background:' + bg + '">' +
+        '<svg viewBox="0 0 64 64" width="100%" height="100%" role="img" aria-label="' + (obsolete ? '已撤銷' : '空缺') + '">' +
+        '<circle cx="32" cy="24" r="9" fill="none" stroke="' + fg + '" stroke-width="2.5" stroke-dasharray="4 3"/>' +
+        '<path d="M14 62c2-10 9-15 18-15s16 5 18 15" fill="none" stroke="' + fg + '" stroke-width="2.5" stroke-dasharray="4 3"/>' +
+        '<text x="32" y="29" text-anchor="middle" font-size="13" font-weight="800" fill="' + fg + '">?</text>' +
+        '</svg></span>';
+}
+
+function _currentTileHtml(r) {
+    var occupied = !r.isVacant && !r.isDeleted && !!r.name;
+    var nick = occupied ? (_personMapGet(personNicknames, r.name) || '') : '';
+    var badges = '';
+    if (r.isDeleted) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-600">已撤銷 Obsolete</span>';
+    if (r.isActing && !isActingTagOverridden(r)) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-100 text-purple-700">署任</span>';
+    if (r.onAttachment) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-cyan-100 text-cyan-700">借調</span>';
+    if (r.isFutureIncoming) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-700">到任</span>';
+    var avatar, nameHtml;
+    if (occupied || (r.isDeleted && r.name)) {
+        avatar = _tileAvatarHtml(r.name);
+        nameHtml = escapeHtml(_displayName(r.name)) +
+            (nick ? ' <span class="tile-nick">(' + escapeHtml(nick) + ')</span>' : '');
+    } else if (r.isDeleted) {
+        avatar = _vacantAvatarHtml(true);
+        nameHtml = '已撤銷';
+    } else {
+        avatar = _vacantAvatarHtml(false);
+        nameHtml = '空缺 Vacant';
+    }
+    var click = (occupied || (r.isDeleted && r.name))
+        ? 'viewHistory(\'name\', \'' + escapeJsHtml(r.name) + '\')'
+        : 'viewHistory(\'role\', \'' + escapeJsHtml(r.to_post) + '\', \'' + escapeJsHtml(r.to_dept) + '\')';
+    var cls = 'current-tile' + (r.isDeleted ? ' is-obsolete' : r.isVacant ? ' is-vacant'
+        : r.isFutureIncoming ? ' is-future' : r.isActing ? ' is-acting' : '');
+    return '<div class="' + cls + '" role="button" tabindex="0" onclick="' + click + '"' +
+        ' onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();' + click + '}"' +
+        ' title="' + escapeHtml((r.name ? _displayName(r.name) + ' · ' : '') + r.to_post + (r.to_dept ? ' (' + r.to_dept + ')' : '')) + '">' +
+        avatar +
+        '<div class="tile-name">' + nameHtml + '</div>' +
+        '<div class="tile-post" onclick="event.stopPropagation(); viewHistory(\'role\', \'' +
+            escapeJsHtml(r.to_post) + '\', \'' + escapeJsHtml(r.to_dept) + '\')">' +
+            escapeHtml(r.to_post) + '</div>' +
+        ((r.date || r.posting_notice)
+            ? '<div class="tile-meta">' + escapeHtml(r.date || '') +
+              (r.posting_notice ? ' · PN ' + escapeHtml(r.posting_notice) : '') + '</div>' : '') +
+        (badges ? '<div class="tile-badges">' + badges + '</div>' : '') +
+        '</div>';
+}
+
+// Filter bar: dept dropdown (single-select; ~70 depts make chips
+// unwieldy) + rank chips (multi-toggle). Counts reflect the other
+// active filters + search, so each control shows what it would yield.
+var _currentDeptOptionsSig = '';
+function _renderCurrentFilterBar(allRows, searchedRows, filteredRows) {
+    var bar = document.getElementById('currentFilterBar');
+    if (!bar) return;
+    var avatarBtn = document.getElementById('currentViewAvatarBtn');
+    var listBtn = document.getElementById('currentViewListBtn');
+    if (avatarBtn) avatarBtn.classList.toggle('active', _currentView === 'avatar');
+    if (listBtn) listBtn.classList.toggle('active', _currentView === 'list');
+
+    var rankOnly = (typeof PostgldSync !== 'undefined' && PostgldSync.filterCurrentRows)
+        ? PostgldSync.filterCurrentRows(searchedRows, { depts: [], ranks: _currentRankFilter })
+        : searchedRows;
+    var deptOnly = _currentDeptFilter
+        ? searchedRows.filter(function(r) { return String(r.to_dept || '') === _currentDeptFilter; })
+        : searchedRows;
+
+    var deptCounts = {};
+    rankOnly.forEach(function(r) {
+        var d = String(r.to_dept || '');
+        deptCounts[d] = (deptCounts[d] || 0) + 1;
+    });
+    var depts = Object.keys(deptCounts).sort(function(a, b) {
+        if (!a) return 1;
+        if (!b) return -1;
+        return a.localeCompare(b, 'en');
+    });
+    if (_currentDeptFilter && depts.indexOf(_currentDeptFilter) < 0) {
+        depts.push(_currentDeptFilter);
+        deptCounts[_currentDeptFilter] = 0;
+    }
+    var sel = document.getElementById('currentDeptFilter');
+    if (sel) {
+        var sig = depts.map(function(d) { return d + ':' + deptCounts[d]; }).join('|');
+        if (sig !== _currentDeptOptionsSig) {
+            _currentDeptOptionsSig = sig;
+            sel.innerHTML = '<option value="">全部部門 (' + rankOnly.length + ')</option>' +
+                depts.map(function(d) {
+                    return '<option value="' + escapeHtml(d) + '">' +
+                        escapeHtml(d || '未填部門') + ' (' + deptCounts[d] + ')</option>';
+                }).join('');
+        }
+        if (sel.value !== _currentDeptFilter) sel.value = _currentDeptFilter;
+    }
+
+    var chipsEl = document.getElementById('currentRankChips');
+    if (chipsEl) {
+        var rankCounts = {};
+        deptOnly.forEach(function(r) {
+            var rk = _currentRankOf(r.to_post);
+            rankCounts[rk] = (rankCounts[rk] || 0) + 1;
+        });
+        var ranks = ((typeof PostgldSync !== 'undefined' && PostgldSync.CURRENT_RANKS) ||
+            ['C', 'PSO', 'CSO', 'SSO', 'SO', 'ASO']).slice();
+        if (rankCounts['其他'] || _currentRankFilter.indexOf('其他') >= 0) ranks.push('其他');
+        chipsEl.innerHTML = ranks.map(function(rk) {
+            var active = _currentRankFilter.indexOf(rk) >= 0;
+            return '<button type="button" class="current-rank-chip' + (active ? ' active' : '') +
+                '" aria-pressed="' + active + '" onclick="toggleCurrentRank(\'' + rk + '\')">' +
+                rk + '<small>' + (rankCounts[rk] || 0) + '</small></button>';
+        }).join('');
+    }
+
+    var clearBtn = document.getElementById('currentFilterClearBtn');
+    if (clearBtn) {
+        clearBtn.classList.toggle('hidden', !_currentDeptFilter && !_currentRankFilter.length);
+    }
+    var countEl = document.getElementById('currentFilterCount');
+    if (countEl) {
+        countEl.textContent = '顯示 ' + filteredRows.length + ' / ' + allRows.length + ' 個職位';
+    }
+}
+
+// Avatar grid grouped by department. Section shells render at once;
+// tiles fill in 60-per-frame slices so ~460 tiles never block input.
+function _renderCurrentAvatarGrid(rows, token) {
+    var grid = document.getElementById('currentAvatarGrid');
+    if (!grid) return;
+    if (!rows.length) {
+        grid.innerHTML = '<div class="current-avatar-empty">暫無符合條件的職位</div>';
+        return;
+    }
+    var groups = (typeof PostgldSync !== 'undefined' && PostgldSync.groupCurrentRowsByDept)
+        ? PostgldSync.groupCurrentRowsByDept(rows)
+        : [{ dept: '', rows: rows }];
+    grid.innerHTML = groups.map(function(g, gi) {
+        var occupied = g.rows.filter(function(r) { return !r.isVacant && !r.isDeleted && r.name; }).length;
+        var vacant = g.rows.filter(function(r) { return r.isVacant; }).length;
+        var obsolete = g.rows.filter(function(r) { return r.isDeleted; }).length;
+        var summary = g.rows.length + ' 個職位 · ' + occupied + ' 有人在任' +
+            (vacant ? ' · ' + vacant + ' 空缺' : '') +
+            (obsolete ? ' · ' + obsolete + ' 已撤銷' : '');
+        return '<section class="current-dept-section">' +
+            '<div class="current-dept-header"' +
+            (g.dept ? ' onclick="viewHistory(\'dept\', \'' + escapeJsHtml(g.dept) + '\')" title="查看部門頁"' : '') + '>' +
+            '<h5>' + escapeHtml(g.dept || '未填部門') + '</h5>' +
+            '<span class="dept-count">' + summary + '</span></div>' +
+            '<div class="current-tile-grid" id="currentTileGrid' + gi + '"></div></section>';
+    }).join('');
+    var queue = [];
+    groups.forEach(function(g, gi) {
+        var el = document.getElementById('currentTileGrid' + gi);
+        if (el) queue.push({ el: el, parts: g.rows.map(_currentTileHtml), cursor: 0 });
+    });
+    function fill() {
+        if (token !== _curRenderToken) return;
+        var budget = 60;
+        while (queue.length && budget > 0) {
+            var job = queue[0];
+            var take = Math.min(budget, job.parts.length - job.cursor);
+            job.el.insertAdjacentHTML('beforeend',
+                job.parts.slice(job.cursor, job.cursor + take).join(''));
+            job.cursor += take;
+            budget -= take;
+            if (job.cursor >= job.parts.length) queue.shift();
+        }
+        if (queue.length) requestAnimationFrame(fill);
+    }
+    fill();
+}
+
 function renderCurrentTable() {
     var curToken = ++_curRenderToken;
     var search = (document.getElementById('currentSearch')?.value || '').toLowerCase();
     var clearBtn = document.getElementById('currentSearchClearBtn');
     if (clearBtn) { search ? clearBtn.classList.remove('hidden') : clearBtn.classList.add('hidden'); }
 
-    var rows = _getMemoCurrentRows();
+    var searchedRows = _getMemoCurrentRows();
+    var allRows = _memoCurrent.allResult || searchedRows;
+    var rows = _applyCurrentFilters(searchedRows);
+    _renderCurrentFilterBar(allRows, searchedRows, rows);
     var asOfKey = getAsOfDateKey();
     var occupancySummary = typeof getOccupancySummary === 'function'
         ? getOccupancySummary(asOfKey)
@@ -5663,6 +5968,21 @@ function renderCurrentTable() {
     var tbody = document.getElementById('currentTableBody');
     if (!tbody) return;
     tbody.innerHTML = '';
+
+    var avatarGrid = document.getElementById('currentAvatarGrid');
+    var tableWrap = document.getElementById('currentTableWrap');
+    if (_currentView === 'avatar') {
+        if (tableWrap) tableWrap.style.display = 'none';
+        var cardBodyHide = document.getElementById('currentCardBody');
+        if (cardBodyHide) { cardBodyHide.style.display = 'none'; cardBodyHide.innerHTML = ''; }
+        if (avatarGrid) avatarGrid.style.display = '';
+        _renderCurrentAvatarGrid(rows, curToken);
+        return;
+    }
+    if (avatarGrid) { avatarGrid.style.display = 'none'; avatarGrid.innerHTML = ''; }
+    if (tableWrap) tableWrap.style.display = '';
+    var cardBodyShow = document.getElementById('currentCardBody');
+    if (cardBodyShow) cardBodyShow.style.display = '';
 
     var mobile = _isMobileViewport();
     if (rows.length === 0) {
