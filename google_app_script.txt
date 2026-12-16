@@ -194,10 +194,13 @@ var V3_COLUMNS = {
 };
 
 SCHEMAS.Links = {
-  headers: ['LinkId','Kind','FromId','ToId','Version','UpdatedBy','DeletedAt','LastOpId','CreatedAt','UpdatedAt'],
-  widths:  [200,90,140,140,80,140,160,160,160,160],
+  // EffectiveDate (additive tail, 3.12): post-retitle edges only —
+  // optional date the retitle takes effect; '' for every other kind.
+  // Old rows simply pad with ''.
+  headers: ['LinkId','Kind','FromId','ToId','Version','UpdatedBy','DeletedAt','LastOpId','CreatedAt','UpdatedAt','EffectiveDate'],
+  widths:  [200,90,140,140,80,140,160,160,160,160,110],
   hidden:  [],
-  textCols: [1,3,4]
+  textCols: [1,3,4,11]
 };
 
 SCHEMAS.SyncOps = {
@@ -458,9 +461,69 @@ function readValidationDismissals_() {
   return out;
 }
 
+/**
+ * Post-retitle edges (3.12): Links rows Kind='post-retitle',
+ * FromId = old post key 'OldTitle||Dept', ToId = new post key
+ * 'NewTitle||Dept', optional EffectiveDate. Returns
+ * { oldKey: { retitledToKey: newKey, effectiveDate, version } } for
+ * alive rows. The field's mere presence in a response signals to the
+ * frontend that this GAS understands post-retitle links.
+ */
+function readPostRetitleLinks_() {
+  var out = {};
+  try {
+    var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Links');
+    if (sheet && sheet.getLastRow() > 1) {
+      var data = sheet.getRange(2, 1, sheet.getLastRow() - 1,
+        SCHEMAS.Links.headers.length).getValues();
+      data.forEach(function(row) {
+        if (row[6]) return;  // tombstone = link removed
+        if (String(row[1]) !== 'post-retitle') return;
+        var oldKey = String(row[2] || '');
+        var newKey = String(row[3] || '');
+        if (!oldKey || !newKey || oldKey === newKey) return;
+        var eff = row[10];
+        out[oldKey] = {
+          retitledToKey: newKey,
+          effectiveDate: eff instanceof Date && !isNaN(eff)
+            ? sheetDateToIso(eff) : String(eff || '').trim(),
+          version: parseInt(row[4], 10) || 0
+        };
+      });
+    }
+  } catch (e) { /* Links absent pre-migration: no retitle links */ }
+  return out;
+}
+
+/**
+ * Follow the post-retitle chain from a post key ('Title||Dept') to its
+ * canonical (current) key. Cycle-safe: stops before revisiting a key,
+ * so a hand-edited cyclic Links sheet cannot hang readable generation
+ * (applyOps rejects creating cycles in the first place).
+ */
+function canonicalPostKey_(key, retitleLinks) {
+  var links = retitleLinks || {};
+  var seen = {};
+  var cur = String(key || '');
+  while (links[cur] && links[cur].retitledToKey && !seen[cur]) {
+    seen[cur] = true;
+    cur = String(links[cur].retitledToKey);
+  }
+  return cur;
+}
+
+/** Split a post key 'Title||Dept' (dept is after the LAST '||'). */
+function splitPostKey_(key) {
+  var s = String(key || '');
+  var sep = s.lastIndexOf('||');
+  if (sep < 0) return { post: s, dept: '' };
+  return { post: s.substring(0, sep), dept: s.substring(sep + 2) };
+}
+
 function addWorkbookMetadata(result) {
   result.revision = getWorkbookRevision();
   result.validationDismissals = readValidationDismissals_();
+  result.postRetitleLinks = readPostRetitleLinks_();
   result.supersessionLinks = readPersistedJsonConfig('SUPERSESSION_LINKS');
   result.movementSupersessionLinks = readPersistedJsonConfig('MOVEMENT_SUPERSESSION_LINKS');
   result.snapshotHash = workbookContentHash_();
@@ -742,13 +805,17 @@ function refreshAllReadableSheets() {
   var col = readSheetData('Colleagues');
   var notices = readSheetData('Notices');
   var today = todayKey();
-  var occupancy = computeOccupancy(mov, posts, today);
+  // Post-retitle links (3.12): readable sheets show each retitled post
+  // once, under its current title. Movements rows keep their original
+  // title strings; only the readable projection canonicalises.
+  var retitleLinks = readPostRetitleLinks_();
+  var occupancy = computeOccupancy(mov, posts, today, retitleLinks);
   var colMap = buildColleagueMap(col);
 
-  refreshCurrentView(mov, posts, col, occupancy, colMap, today);
-  refreshFutureMovements(mov, today, colMap);
+  refreshCurrentView(mov, posts, col, occupancy, colMap, today, retitleLinks);
+  refreshFutureMovements(mov, today, colMap, retitleLinks);
   refreshNoticeReview(notices);
-  refreshDepartmentSummary(mov, posts, occupancy, today);
+  refreshDepartmentSummary(mov, posts, occupancy, today, retitleLinks);
   refreshExceptions(mov);
   deleteProp_(READABLES_DIRTY_KEY);
 }
@@ -817,37 +884,86 @@ function installReadableRefreshTrigger() {
   return true;
 }
 
-function refreshCurrentView(mov, posts, col, occupancy, colMap, today) {
+function refreshCurrentView(mov, posts, col, occupancy, colMap, today, retitleLinks) {
   mov = mov || readSheetData('Movements');
   posts = posts || readSheetData('Posts');
   col = col || readSheetData('Colleagues');
   today = today || todayKey();
-  occupancy = occupancy || computeOccupancy(mov, posts, today);
+  if (retitleLinks === undefined) retitleLinks = readPostRetitleLinks_();
+  occupancy = occupancy || computeOccupancy(mov, posts, today, retitleLinks);
   colMap = colMap || buildColleagueMap(col);
 
-  var rows = [];
+  // Collapse retitled posts: old-title and current-title Posts rows
+  // group under the canonical key and show once, under the current
+  // title/dept. Occupancy is movement-derived and already keyed by
+  // canonical key (computeOccupancy), so the holder follows the post
+  // across titles. The canonical row (when present) supplies the role
+  // note; the group is Obsolete only when every row in it is deleted.
+  var groups = {};   // canonicalKey -> { rows: [], canonicalRow, retitled: bool }
+  var groupOrder = [];
   for (var i = 0; i < posts.length; i++) {
     var p = posts[i];
     var key = (p.post || '') + '||' + (p.dept || '');
-    var occ = occupancy[key] || {};
-    var personRec = occ.holder ? colMap[occ.holder] : null;
+    var canonKey = canonicalPostKey_(key, retitleLinks);
+    if (!groups[canonKey]) {
+      groups[canonKey] = { rows: [], canonicalRow: null, retitled: false };
+      groupOrder.push(canonKey);
+    }
+    groups[canonKey].rows.push(p);
+    if (key === canonKey) groups[canonKey].canonicalRow = p;
+    else groups[canonKey].retitled = true;
+  }
+
+  var rows = [];
+  groupOrder.forEach(function(canonKey) {
+    var g = groups[canonKey];
+    var canon = splitPostKey_(canonKey);
+    var rep = g.canonicalRow || g.rows[0];
+    var roleNote = rep.roleNote || '';
+    if (!roleNote) {
+      for (var r = 0; r < g.rows.length; r++) {
+        if (g.rows[r].roleNote) { roleNote = g.rows[r].roleNote; break; }
+      }
+    }
+    var allDeleted = g.rows.every(function(row) { return row.status === 'deleted'; });
+    var occ = occupancy[canonKey];
+    var holder = occ ? (occ.holder || '') : '';
+    var since = occ ? (occ.since || '') : '';
+    var status = occ ? (occ.status || 'Vacant') : 'Vacant';
+    // Fallback only when movements say nothing about this post at all
+    // (no occupancy entry — an explicit Vacant entry wins) and a
+    // retitle collapsed rows: merge holder/since from whichever Posts
+    // row carries them (canonical row first).
+    if (!occ && g.retitled) {
+      var ordered = (g.canonicalRow ? [g.canonicalRow] : []).concat(g.rows);
+      for (var h = 0; h < ordered.length; h++) {
+        if (ordered[h].holder) {
+          holder = stripTitlePrefix_(ordered[h].holder);
+          since = cellStr(ordered[h].since);
+          status = 'Occupied';
+          break;
+        }
+      }
+    }
+    occ = occ || {};
+    var personRec = holder ? colMap[holder] : null;
     var nick = personRec ? (personRec.nickname || '') : '';
     var pNote = personRec ? (personRec.notes || '') : '';
     var futureRec = occ.futureIncoming ? colMap[stripTitlePrefix_(occ.futureIncoming)] : null;
     rows.push([
-      p.post || '',
-      p.dept || '',
-      composeDisplayName_(personRec ? personRec.title : '', occ.holder || ''),
+      canon.post,
+      canon.dept,
+      composeDisplayName_(personRec ? personRec.title : '', holder),
       nick,
-      p.status === 'deleted' ? 'Obsolete' : (occ.status || 'Vacant'),
-      occ.since || '',
+      allDeleted ? 'Obsolete' : status,
+      since,
       occ.pn || '',
       occ.holderType || '',
       occ.onAttachment || '',
       composeDisplayName_(futureRec ? futureRec.title : '', occ.futureIncoming || ''),
-      (p.roleNote || '') + (pNote ? '  |  ' + pNote : '')
+      roleNote + (pNote ? '  |  ' + pNote : '')
     ]);
-  }
+  });
   rows.sort(function(a, b) { return (a[1] || '').localeCompare(b[1] || '') || (a[0] || '').localeCompare(b[0] || ''); });
 
   writeReadableSheet('Current View',
@@ -855,19 +971,24 @@ function refreshCurrentView(mov, posts, col, occupancy, colMap, today) {
     rows, [180,160,190,130,100,105,95,110,100,160,280], currentViewConditionalRules());
 }
 
-function refreshFutureMovements(mov, today, colMap) {
+function refreshFutureMovements(mov, today, colMap, retitleLinks) {
   mov = mov || readSheetData('Movements');
   today = today || todayKey();
+  if (retitleLinks === undefined) retitleLinks = readPostRetitleLinks_();
   var rows = [];
   for (var i = 0; i < mov.length; i++) {
     var m = mov[i];
     var dk = m.dateKey || '';
     if (!dk || dk <= today) continue;
     var depFut = departureInfo_(m.movementType, m.departureReason, m.toPost, m.toDept);
+    // Destination shown under its current (canonical) title; the
+    // Movements row itself keeps the original strings.
+    var dest = depFut.movementType === 'Departure' ? null
+      : splitPostKey_(canonicalPostKey_((m.toPost || '') + '||' + (m.toDept || ''), retitleLinks));
     rows.push([
       composeDisplayName_((colMap && colMap[stripTitlePrefix_(m.name || '')] || {}).title || '', m.name || ''),
-      depFut.movementType === 'Departure' ? depFut.departureReason : (m.toPost || ''),
-      depFut.movementType === 'Departure' ? '' : (m.toDept || ''),
+      depFut.movementType === 'Departure' ? depFut.departureReason : dest.post,
+      depFut.movementType === 'Departure' ? '' : dest.dept,
       m.effDate || '',
       m.pn || '',
       m.remarkType || '',
@@ -900,26 +1021,35 @@ function refreshNoticeReview(not) {
     rows, [100,65,105,90,120,115,220], noticeReviewConditionalRules());
 }
 
-function refreshDepartmentSummary(mov, posts, occupancy, today) {
+function refreshDepartmentSummary(mov, posts, occupancy, today, retitleLinks) {
   posts = posts || readSheetData('Posts');
   mov = mov || readSheetData('Movements');
   today = today || todayKey();
-  occupancy = occupancy || computeOccupancy(mov, posts, today);
+  if (retitleLinks === undefined) retitleLinks = readPostRetitleLinks_();
+  occupancy = occupancy || computeOccupancy(mov, posts, today, retitleLinks);
 
-  var depts = {};
+  // Count each retitled post once, under its canonical dept: group
+  // Posts rows by canonical key first (old + current title = one post).
+  var groups = {};   // canonicalKey -> { allDeleted: bool }
   for (var i = 0; i < posts.length; i++) {
     var p = posts[i];
-    var d = p.dept || '(Unknown)';
+    var canonKey = canonicalPostKey_((p.post || '') + '||' + (p.dept || ''), retitleLinks);
+    if (!groups[canonKey]) groups[canonKey] = { allDeleted: true };
+    if (p.status !== 'deleted') groups[canonKey].allDeleted = false;
+  }
+
+  var depts = {};
+  Object.keys(groups).forEach(function(canonKey) {
+    var d = splitPostKey_(canonKey).dept || '(Unknown)';
     if (!depts[d]) depts[d] = { total:0, occupied:0, vacant:0, acting:0, future:0, obsolete:0 };
     depts[d].total++;
-    if (p.status === 'deleted') { depts[d].obsolete++; continue; }
-    var key = (p.post || '') + '||' + (p.dept || '');
-    var occ = occupancy[key] || {};
+    if (groups[canonKey].allDeleted) { depts[d].obsolete++; return; }
+    var occ = occupancy[canonKey] || {};
     if (occ.status === 'Occupied') depts[d].occupied++;
     else if (occ.status === 'Acting') depts[d].acting++;
     else depts[d].vacant++;
     if (occ.futureIncoming) depts[d].future++;
-  }
+  });
 
   var rows = Object.keys(depts).sort().map(function(d) {
     var c = depts[d];
@@ -1113,7 +1243,8 @@ function readSheetData(name) {
 
 // ---- occupy engine (used by readable sheet generation) --------------------
 
-function computeOccupancy(mov, posts, today) {
+function computeOccupancy(mov, posts, today, retitleLinks) {
+  if (retitleLinks === undefined) retitleLinks = readPostRetitleLinks_();
   var state = {};
   var sorted = mov.slice().sort(function(a, b) {
     if ((a.dateKey || '') !== (b.dateKey || '')) return (a.dateKey || '').localeCompare(b.dateKey || '');
@@ -1126,12 +1257,15 @@ function computeOccupancy(mov, posts, today) {
     var dk = m.dateKey || '';
     var isPast = dk <= today;
 
-    var fromKey = (m.fromPost || '') + '||' + (m.fromDept || '');
+    // Post-retitle (3.12): occupancy is keyed by canonical post key, so
+    // a movement recorded under the old title appoints/vacates the
+    // current-title post. Movement strings themselves are untouched.
+    var fromKey = canonicalPostKey_((m.fromPost || '') + '||' + (m.fromDept || ''), retitleLinks);
     var depOcc = departureInfo_(m.movementType, m.departureReason, m.toPost, m.toDept);
     // Departures vacate the from-post and appoint nobody (also legacy
     // fake-post rows not yet converted).
     var toKey = depOcc.movementType === 'Departure'
-      ? '||' : (m.toPost || '') + '||' + (m.toDept || '');
+      ? '||' : canonicalPostKey_((m.toPost || '') + '||' + (m.toDept || ''), retitleLinks);
     var rt = (m.remarkType || '').toLowerCase();
     // Leave alone does not release a post. A different explicit destination
     // represents a redeployment and is replayed as a substantive move below.
@@ -2205,21 +2339,25 @@ function syncLinksFromConfigMaps_() {
       'link-' + hashIdLocal(key), d.kind, d.fromId, d.toId,
       prev && prev[4] !== '' ? prev[4] : 1,
       prev ? prev[5] : '', '', prev ? prev[7] : '',
-      prev && prev[8] ? prev[8] : nowIso, nowIso
+      prev && prev[8] ? prev[8] : nowIso, nowIso, ''
     ]);
     delete existing[key];
   });
   // Edges no longer in the maps: keep as tombstones (history for Step 2b).
   Object.keys(existing).sort().forEach(function(key) {
     var prev = existing[key];
-    // Validation dismissals live in Links too and are not supersession
-    // edges: a restore must never tombstone them.
-    if (String(prev[1]) === 'validation-dismissal' && !prev[6]) {
-      out.push(prev.slice(0, SCHEMAS.Links.headers.length));
+    // Validation dismissals and post-retitle edges live in Links too
+    // and are not supersession edges: a restore must never tombstone
+    // them. Alive rows are preserved verbatim, EffectiveDate included.
+    if ((String(prev[1]) === 'validation-dismissal' ||
+         String(prev[1]) === 'post-retitle') && !prev[6]) {
+      var kept = prev.slice(0, SCHEMAS.Links.headers.length);
+      while (kept.length < SCHEMAS.Links.headers.length) kept.push('');
+      out.push(kept);
       return;
     }
     out.push([prev[0], prev[1], prev[2], prev[3], prev[4], prev[5],
-              prev[6] || nowIso, prev[7], prev[8], prev[9]]);
+              prev[6] || nowIso, prev[7], prev[8], prev[9], prev[10] || '']);
   });
 
   if (sheet.getLastRow() > 1) {
@@ -2362,6 +2500,7 @@ function buildSnapshotResponse_(ss) {
   result.supersessionLinks = readPersistedJsonConfig('SUPERSESSION_LINKS');
   result.movementSupersessionLinks = readPersistedJsonConfig('MOVEMENT_SUPERSESSION_LINKS');
   result.validationDismissals = readValidationDismissals_();
+  result.postRetitleLinks = readPostRetitleLinks_();
   result.snapshotHash = workbookContentHash_();
   return result;
 }
@@ -2480,7 +2619,11 @@ function validateApplyOpsStructure_(payload) {
     if (seenOpIds[op.opId]) return 'duplicate opId in batch: ' + op.opId;
     seenOpIds[op.opId] = true;
     if (!OP_ENTITY_CONFIG_[op.entityType]) return 'ops[' + i + '] unknown entityType: ' + op.entityType;
-    if (!op.entityId || typeof op.entityId !== 'string' || op.entityId.length > 300) {
+    // Link entityIds embed both edge ends; post-retitle ids are
+    // 'post-retitle|'+encodeURIComponent(oldKey)+'|'+encodeURIComponent(newKey),
+    // which exceeds 300 chars for ordinary Chinese titles/depts.
+    var maxEntityId = op.entityType === 'link' ? 2000 : 300;
+    if (!op.entityId || typeof op.entityId !== 'string' || op.entityId.length > maxEntityId) {
       return 'ops[' + i + '].entityId must be a non-empty string';
     }
     if (op.kind !== 'upsert' && op.kind !== 'delete') return 'ops[' + i + '].kind must be upsert or delete';
@@ -2559,7 +2702,12 @@ function recordProcessedBatch_(batchId, result, action) {
   ]]);
 }
 
-/** Rebuild Config supersession maps from the Links sheet (after link ops). */
+/**
+ * Rebuild Config supersession maps from the Links sheet (after link ops).
+ * Only notice/movement edges feed the Config maps; validation-dismissal
+ * and post-retitle rows are ignored here (they are read directly from
+ * Links by readValidationDismissals_/readPostRetitleLinks_).
+ */
 function syncConfigMapsFromLinks_() {
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Links');
   var noticeLinks = {}, movementLinks = {};
@@ -2633,6 +2781,13 @@ function applyOpsUnderLock_(payload) {
       if (row[0] !== '' && row[0] !== null && row[0] !== undefined) byId[String(row[0])] = i;
       if (entityType === 'link') {
         byId[String(row[1]) + '|' + String(row[2]) + '|' + String(row[3])] = i;
+        // Post-retitle entityIds encode both post keys (they contain
+        // '||' themselves): register that form too, or a repeat
+        // upsert/delete would miss the existing row and duplicate it.
+        if (String(row[1]) === 'post-retitle') {
+          byId['post-retitle|' + encodeURIComponent(String(row[2] || '')) +
+               '|' + encodeURIComponent(String(row[3] || ''))] = i;
+        }
       }
     });
     tables[name] = { sheet: sheet, headers: headers, rows: rows, byId: byId,
@@ -2669,7 +2824,7 @@ function applyOpsUnderLock_(payload) {
   var linksTouched = false;
   var pendingPhotoTrash = [];  // stale Drive fileIds, trashed after row writes
 
-  payload.ops.forEach(function(op) {
+  payload.ops.forEach(function(op, opIndex) {
     var table = tableFor(op.entityType);
     var headers = table.headers;
     var idx = {};
@@ -2740,6 +2895,65 @@ function applyOpsUnderLock_(payload) {
         serverEntity: serverEntity });
     }
 
+    // Post-retitle guard (3.12): a self-edge, or an edge that closes a
+    // cycle in the retitle chain, is rejected as a conflict and never
+    // written. The edge set checked is the alive Links rows as mutated
+    // by earlier ops in this batch, with later ops in the batch folded
+    // in (a later delete can break a would-be cycle; a later upsert
+    // can complete one). The row being upserted is excluded — it is
+    // being replaced by this edge.
+    if (op.entityType === 'link' && op.kind === 'upsert' && op.patch) {
+      var prKind = op.patch.Kind !== undefined ? String(op.patch.Kind)
+        : (row ? String(row[idx.Kind] || '') : '');
+      if (prKind === 'post-retitle') {
+        var prFrom = op.patch.FromId !== undefined ? String(op.patch.FromId || '')
+          : (row ? String(row[idx.FromId] || '') : '');
+        var prTo = op.patch.ToId !== undefined ? String(op.patch.ToId || '')
+          : (row ? String(row[idx.ToId] || '') : '');
+        if (prFrom && prFrom === prTo) { conflict('post-retitle-self'); return; }
+        if (prFrom && prTo) {
+          var prEdges = {};
+          var prAdd = function(f, t) {
+            if (!f || !t) return;
+            if (!prEdges[f]) prEdges[f] = [];
+            if (prEdges[f].indexOf(t) === -1) prEdges[f].push(t);
+          };
+          var prRemove = function(f, t) {
+            if (prEdges[f]) prEdges[f] = prEdges[f].filter(function(x) { return x !== t; });
+          };
+          table.rows.forEach(function(r, ri) {
+            if (ri === rowIndex || r[idx.DeletedAt]) return;
+            if (String(r[idx.Kind]) !== 'post-retitle') return;
+            prAdd(String(r[idx.FromId] || ''), String(r[idx.ToId] || ''));
+          });
+          for (var bi = opIndex + 1; bi < payload.ops.length; bi++) {
+            var bop = payload.ops[bi];
+            if (!bop || bop.entityType !== 'link') continue;
+            if (bop.kind === 'upsert' && bop.patch &&
+                String(bop.patch.Kind || '') === 'post-retitle') {
+              prAdd(String(bop.patch.FromId || ''), String(bop.patch.ToId || ''));
+            } else if (bop.kind === 'delete') {
+              var bParts = String(bop.entityId || '').split('|');
+              if (bParts[0] === 'post-retitle' && bParts.length === 3) {
+                try {
+                  prRemove(decodeURIComponent(bParts[1]), decodeURIComponent(bParts[2]));
+                } catch (e) { /* malformed entityId: nothing to remove */ }
+              }
+            }
+          }
+          var prSeen = {}, prStack = [prTo], prCyclic = false;
+          while (prStack.length) {
+            var prCur = prStack.pop();
+            if (prCur === prFrom) { prCyclic = true; break; }
+            if (prSeen[prCur]) continue;
+            prSeen[prCur] = true;
+            (prEdges[prCur] || []).forEach(function(n) { prStack.push(n); });
+          }
+          if (prCyclic) { conflict('post-retitle-cycle'); return; }
+        }
+      }
+    }
+
     // Idempotent no-op: patch already equals server content (derived
     // defaults, a retry after a lost response, another client writing the
     // same values). Apply at the current version instead of conflicting,
@@ -2796,7 +3010,8 @@ function applyOpsUnderLock_(payload) {
     }
     if (!row && baseVersion !== 0) { conflict('unknown-entity'); return; }
     // Link edges are presence/absence facts (supersession, validation
-    // dismissal): upsert/delete is idempotent and version-agnostic, so
+    // dismissal, post-retitle): upsert/delete is idempotent and
+    // version-agnostic, so
     // re-ignoring after an un-ignore (tombstone row, stale baseVersion)
     // applies instead of conflicting forever.
     if (op.entityType !== 'link') {
@@ -2887,6 +3102,10 @@ function applyOpsUnderLock_(payload) {
       }
       if (op.entityType === 'link') {
         table.byId[String(row[1]) + '|' + String(row[2]) + '|' + String(row[3])] = rowIndex;
+        if (String(row[1]) === 'post-retitle') {
+          table.byId['post-retitle|' + encodeURIComponent(String(row[2] || '')) +
+                     '|' + encodeURIComponent(String(row[3] || ''))] = rowIndex;
+        }
       }
     }
     var newVersion = serverVersion + 1;
@@ -4009,7 +4228,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.11-validation-dismissals',
+        version: '3.12-post-retitle',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
