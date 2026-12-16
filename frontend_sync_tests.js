@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3o-20261215'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3o-20261215'));
+  assert.ok(bootstrap.includes("'3p-20261216'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3p-20261216'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1434,7 +1434,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3o-20261215'") && idx.includes('login-bootstrap.js?v=3o-20261215'));
+  assert.ok(boot.includes("'3p-20261216'") && idx.includes('login-bootstrap.js?v=3p-20261216'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -1622,4 +1622,43 @@ test('C07: notice-level superseded-by link does not erase tenure chain', () => {
   const r2 = ctx.validateAllRecords(rows2);
   assert.ok(r2.results[4].issues.some((x) => x.ruleId === 'C07' && /AAA One/.test(x.message)),
     'status-superseded chain still errors: ' + JSON.stringify(r2.results[4].issues));
+});
+
+test('C07: no-pay leave to another post ends tenure; same-post no-pay leave does not', () => {
+  const ctx = loadValidationEngine();
+  const mk = (id, name, fp, fd, tp, td, date, pn, remark) => ({
+    _movementId: id, name, from_post: fp, from_dept: fd, to_post: tp, to_dept: td,
+    date, remark: remark || '', posting_notice: pn });
+  const c07 = (r, i) => r.results[i].issues.filter(
+    (x) => x.ruleId === 'C07' && /overlapping/.test(x.message));
+  // Reported chain (fictionalised): A in 2017 (no out recorded), B in 2022,
+  // B out on no-pay leave to a DIFFERENT post/dept + C in same day 2025.
+  // Only B-in errors (naming A, genuine data gap); C-in must be clean.
+  const rows = [
+    mk('a-in', 'Mr AAA One', 'New appointee', '', 'ASO(SV-IA)', 'GLD', '10.11.2017', '11/2017'),
+    mk('b-in', 'Mr BBB Two', 'ASO(Proc1)', 'C&ED', 'ASO(SV-IA)', 'GLD', '22.08.2022', '6/2022', 'To fill a vacant post'),
+    mk('b-out', 'Mr BBB Two', 'ASO(SV-IA)', 'GLD', 'SO(CAC)', 'ICAC', '16.06.2025', '8/2025', 'On no pay leave to ICAC'),
+    mk('c-in', 'Ms CCC Three', 'ASO', 'CEDD', 'ASO(SV-IA)', 'GLD', '16.06.2025', '8/2025', 'Vice Mr BBB Two')
+  ];
+  const r = ctx.validateAllRecords(rows);
+  assert.ok(c07(r, 1).some((x) => /AAA One/.test(x.message)),
+    'genuine gap still errors on B-in: ' + JSON.stringify(r.results[1].issues));
+  assert.strictEqual(c07(r, 3).length, 0,
+    'same-day successor after no-pay-leave-out is clean: ' + JSON.stringify(r.results[3].issues));
+  // No-pay leave staying in the same post does NOT end tenure.
+  const rows2 = [
+    mk('a-in', 'Mr AAA One', '', '', 'ASO(SV-IA)', 'GLD', '01.01.2020', '1/2020'),
+    mk('a-npl', 'Mr AAA One', 'ASO(SV-IA)', 'GLD', 'ASO(SV-IA)', 'GLD', '01.06.2021', '2/2021', 'On no pay leave from 1.6.2021.'),
+    mk('b-in', 'Mr BBB Two', '', '', 'ASO(SV-IA)', 'GLD', '01.07.2021', '3/2021')
+  ];
+  assert.ok(c07(ctx.validateAllRecords(rows2), 2).length > 0,
+    'same-post no-pay leave still overlaps');
+  // Successor BEFORE the no-pay-leave-out date: genuine overlap.
+  const rows3 = [
+    mk('b-in', 'Mr BBB Two', '', '', 'ASO(SV-IA)', 'GLD', '22.08.2022', '6/2022'),
+    mk('b-out', 'Mr BBB Two', 'ASO(SV-IA)', 'GLD', 'SO(CAC)', 'ICAC', '16.06.2025', '8/2025', 'On no pay leave to ICAC'),
+    mk('c-in', 'Ms CCC Three', '', '', 'ASO(SV-IA)', 'GLD', '01.06.2025', '7/2025')
+  ];
+  assert.ok(c07(ctx.validateAllRecords(rows3), 2).length > 0,
+    'successor before no-pay-leave-out still errors');
 });
