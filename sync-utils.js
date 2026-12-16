@@ -645,6 +645,113 @@
     return out;
   }
 
+  // ---- post retitle links -------------------------------------------------
+  // A post renamed over time keeps its original title strings on every
+  // movement; the link map { "OldTitle||Dept": {retitledToKey:
+  // "NewTitle||Dept", effectiveDate, version} } is the only place the
+  // rename is recorded. Canonical resolution follows the chain
+  // (old -> ... -> current title); movements are never rewritten.
+  function normalisePostKey(key) {
+    var parts = str(key).split('||');
+    var title = str(parts[0]).trim();
+    if (!title) return '';
+    var dept = parts.slice(1).join('||').trim();
+    return title + '||' + dept;
+  }
+  function normalisePostRetitleLinks(map) {
+    var out = {};
+    Object.keys(map || {}).sort().forEach(function(key) {
+      var oldKey = normalisePostKey(key);
+      var entry = map[key];
+      if (!oldKey || !entry) return;
+      var rawNew = (typeof entry === 'object')
+        ? (entry.retitledToKey || entry.toKey || entry.newKey || '')
+        : entry;
+      var newKey = normalisePostKey(rawNew);
+      if (!newKey || newKey === oldKey) return;
+      var eff = (typeof entry === 'object') ? str(entry.effectiveDate).trim() : '';
+      var m = eff.match(/^(\d{4}-\d{2}-\d{2})/);
+      eff = m ? m[1] : '';
+      out[oldKey] = {
+        retitledToKey: newKey,
+        effectiveDate: eff,
+        version: (typeof entry === 'object')
+          ? (parseInt(entry.version, 10) || 0) : 0
+      };
+    });
+    return out;
+  }
+  // Chain from key to its canonical (current) title, cycle-safe: a
+  // corrupt cycle stops before revisiting a key, so the last element is
+  // still a deterministic canonical.
+  function postRetitleChain(key, links) {
+    var norm = normalisePostRetitleLinks(links);
+    var start = normalisePostKey(key) || str(key);
+    var chain = [start];
+    var seen = {};
+    seen[start] = 1;
+    var cur = start;
+    while (norm[cur] && norm[cur].retitledToKey) {
+      var next = norm[cur].retitledToKey;
+      if (seen[next]) break;
+      chain.push(next);
+      seen[next] = 1;
+      cur = next;
+    }
+    return chain;
+  }
+  function canonicalPostKey(key, links) {
+    var chain = postRetitleChain(key, links);
+    return chain[chain.length - 1];
+  }
+  // Every key resolving to the same canonical title (all old titles in
+  // every branch feeding it), plus key's own chain to canonical.
+  function postRetitleAliases(key, links) {
+    var norm = normalisePostRetitleLinks(links);
+    var chain = postRetitleChain(key, norm);
+    var canonical = chain[chain.length - 1];
+    var out = chain.slice();
+    var seen = {};
+    out.forEach(function(k) { seen[k] = 1; });
+    var extra = [];
+    Object.keys(norm).forEach(function(k) {
+      if (!seen[k] && canonicalPostKey(k, norm) === canonical) {
+        extra.push(k); seen[k] = 1;
+      }
+      var target = norm[k].retitledToKey;
+      if (!seen[target] && canonicalPostKey(target, norm) === canonical) {
+        extra.push(target); seen[target] = 1;
+      }
+    });
+    extra.sort().forEach(function(k) { out.push(k); });
+    return out;
+  }
+  function validatePostRetitleLink(links, oldKey, newKey) {
+    var norm = normalisePostRetitleLinks(links);
+    var oldK = normalisePostKey(oldKey);
+    var newK = normalisePostKey(newKey);
+    if (!oldK || !newK) {
+      return { ok: false, error: '請選擇舊崗位及新崗位 (old and new post are required).' };
+    }
+    if (oldK === newK) {
+      return { ok: false, error: '不能將崗位連結至自己 (cannot link a post to itself / self-link).' };
+    }
+    var existing = norm[oldK];
+    if (existing && existing.retitledToKey !== newK) {
+      return { ok: false, error: oldK.split('||')[0] + ' 已連結至 ' +
+        existing.retitledToKey.split('||')[0] +
+        '，請先解除該連結 (already linked; unlink it first).' };
+    }
+    if (existing && existing.retitledToKey === newK) return { ok: true };
+    if (postRetitleChain(newK, norm).indexOf(oldK) >= 0) {
+      return { ok: false, error: '此連結會造成循環 (would create a cycle): ' +
+        postRetitleChain(newK, norm).map(function(k) {
+          return k.split('||')[0];
+        }).join(' → ') + ' → ' + newK.split('||')[0] };
+    }
+    return { ok: true };
+  }
+
   function normaliseSnapshot(snapshot, options) {
     var s = snapshot || {};
     var presenceOnly = !!(options && options.imagePresenceOnly);
@@ -671,6 +778,8 @@
       adminOverrides: cleanMap(s.adminOverrides),
       validationDismissals: normaliseDismissals(s.validationDismissals),
       validationDismissalsSupported: s.validationDismissalsSupported === true,
+      postRetitleLinks: normalisePostRetitleLinks(s.postRetitleLinks),
+      postRetitleSupported: s.postRetitleSupported === true,
       actingTagOverrides: cleanMap(s.actingTagOverrides),
       colleaguesMeta: cleanMetaMap(personMaps.colleaguesMeta),
       postsMeta: cleanMetaMap(s.postsMeta),
@@ -742,6 +851,10 @@
     Object.keys(snap.validationDismissals || {}).forEach(function(k) {
       delete snap.validationDismissals[k].version;
     });
+    delete snap.postRetitleSupported;
+    Object.keys(snap.postRetitleLinks || {}).forEach(function(k) {
+      delete snap.postRetitleLinks[k].version;
+    });
     return snap;
   }
 
@@ -753,6 +866,7 @@
     'nicknames', 'notes', 'images', 'roleNotes', 'overrides',
     'supersessionLinks', 'movementSupersessionLinks',
     'adminOverrides', 'actingTagOverrides', 'validationDismissals',
+    'postRetitleLinks',
     'colleaguesMeta', 'postsMeta', 'noticesMeta'
   ];
 
@@ -1008,6 +1122,15 @@
       edges['validation-dismissal|' + d.movementId + '|' + toId] =
         { kind: 'validation-dismissal', fromId: d.movementId, toId: toId,
           version: parseInt(d.version, 10) || 0 };
+    });
+    Object.keys(snap.postRetitleLinks || {}).forEach(function(oldKey) {
+      var link = snap.postRetitleLinks[oldKey] || {};
+      if (!link.retitledToKey) return;
+      edges['post-retitle|' + encodeURIComponent(oldKey) + '|' +
+            encodeURIComponent(link.retitledToKey)] =
+        { kind: 'post-retitle', fromId: oldKey, toId: link.retitledToKey,
+          effectiveDate: link.effectiveDate || '',
+          version: parseInt(link.version, 10) || 0 };
     });
     return edges;
   }
@@ -1389,19 +1512,40 @@
     Object.keys(localEdges).forEach(function(k) { edgeKeys[k] = 1; });
     var dismissalsSupported = options.dismissalsSupported === true ||
       base.validationDismissalsSupported === true;
+    var postRetitleSupported = options.postRetitleSupported === true ||
+      base.postRetitleSupported === true;
     Object.keys(edgeKeys).sort().forEach(function(key) {
       var b = baseEdges[key], l = localEdges[key];
-      if (b && l) return;
+      // Same edge on both sides is normally no op — except a post-retitle
+      // link whose only change is its effective date.
+      if (b && l && !(l.kind === 'post-retitle' &&
+          (b.effectiveDate || '') !== (l.effectiveDate || ''))) return;
       var edge = l || b;
       // Old GAS does not return dismissals in canonical metadata; sending
       // them would store rows the next sync cannot read back (and a
       // restore could tombstone them). Keep them local until GAS 3.11.
       if (edge.kind === 'validation-dismissal' && !dismissalsSupported) return;
+      // Same old-GAS compat for post-retitle links: keep them local
+      // until the server proves support (canonical field / change feed).
+      if (edge.kind === 'post-retitle' && !postRetitleSupported) return;
+      var patch = {};
+      if (l) {
+        patch = { Kind: edge.kind, FromId: edge.fromId, ToId: edge.toId };
+        if (edge.kind === 'post-retitle') {
+          patch.EffectiveDate = edge.effectiveDate || '';
+        }
+      }
+      var baseValues = b ? { ToId: b.toId } : {};
+      var localValues = l ? { ToId: l.toId } : {};
+      if (edge.kind === 'post-retitle') {
+        if (b) baseValues.EffectiveDate = b.effectiveDate || '';
+        if (l) localValues.EffectiveDate = l.effectiveDate || '';
+      }
       push({ entityType: 'link', entityId: key, kind: l ? 'upsert' : 'delete',
              baseVersion: b ? (parseInt(b.version, 10) || 0) : 0,
-             patch: l ? { Kind: edge.kind, FromId: edge.fromId, ToId: edge.toId } : {},
-             label: key, baseValues: b ? { ToId: b.toId } : {},
-             localValues: l ? { ToId: l.toId } : {} });
+             patch: patch,
+             label: key, baseValues: baseValues,
+             localValues: localValues });
     });
 
     return { ops: ops, unsupported: unsupported,
@@ -1459,6 +1603,19 @@
       // wrong for other edges, so rebuild: drop edge, re-add from source.
       var parts = String(op.entityId).split('|');
       var kind = parts[0], fromId = parts[1], toId = parts[2];
+      if (kind === 'post-retitle') {
+        // entityId parts are encodeURIComponent'd (keys contain '||').
+        var oldKey = fromId, newKey = toId;
+        try { oldKey = decodeURIComponent(fromId || ''); } catch (e) {}
+        try { newKey = decodeURIComponent(toId || ''); } catch (e) {}
+        if (source.postRetitleLinks[oldKey]) {
+          target.postRetitleLinks[oldKey] = source.postRetitleLinks[oldKey];
+        } else {
+          delete target.postRetitleLinks[oldKey];
+        }
+        if (source.postRetitleSupported) target.postRetitleSupported = true;
+        return normaliseSnapshot(target);
+      }
       if (kind === 'validation-dismissal') {
         var dKey = fromId + '|' + String(toId).replace(':', '|');
         if (source.validationDismissals[dKey]) {
@@ -1608,6 +1765,33 @@
         snap.noticesMeta[pn] = nmeta;
       } else if (op.entityType === 'link') {
         var edgeKey = op.entityId;
+        var edgeParts = String(edgeKey).split('|');
+        if (edgeParts[0] === 'post-retitle' || patch.Kind === 'post-retitle') {
+          // Patch FromId/ToId/EffectiveDate win; entityId (encoded keys)
+          // is the fallback, e.g. a bare delete tombstone.
+          var dec = function(v) {
+            try { return decodeURIComponent(v || ''); } catch (e) { return v || ''; }
+          };
+          var prOld = str(patch.FromId || dec(edgeParts[1]));
+          var prNew = str(patch.ToId || dec(edgeParts[2]));
+          snap.postRetitleSupported = true;
+          if (op.kind === 'delete') {
+            if (prOld) delete snap.postRetitleLinks[normalisePostKey(prOld) || prOld];
+            var entOld = dec(edgeParts[1]);
+            if (entOld && entOld !== prOld) {
+              delete snap.postRetitleLinks[normalisePostKey(entOld) || entOld];
+            }
+          } else if (prOld && prNew) {
+            var prev = snap.postRetitleLinks[normalisePostKey(prOld)] || {};
+            snap.postRetitleLinks[prOld] = {
+              retitledToKey: prNew,
+              effectiveDate: patch.EffectiveDate !== undefined
+                ? str(patch.EffectiveDate) : (prev.effectiveDate || ''),
+              version: parseInt(op.newVersion, 10) || prev.version || 0
+            };
+          }
+          return;
+        }
         var src = normaliseSnapshot({});
         if (op.kind !== 'delete') {
           var parts = String(edgeKey).split('|');
@@ -1867,6 +2051,11 @@
     parseRemarkDepartureMentions: parseRemarkDepartureMentions,
     isDuplicateDepartureRecord: isDuplicateDepartureRecord,
     synthesizeRemarkDepartures: synthesizeRemarkDepartures,
+    normalisePostRetitleLinks: normalisePostRetitleLinks,
+    canonicalPostKey: canonicalPostKey,
+    postRetitleChain: postRetitleChain,
+    postRetitleAliases: postRetitleAliases,
+    validatePostRetitleLink: validatePostRetitleLink,
     normaliseSnapshot: normaliseSnapshot,
     fingerprintSnapshot: fingerprintSnapshot,
     contentSnapshot: contentSnapshot,
