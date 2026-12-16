@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Posting Manager</title>
     <link rel="preconnect" href="https://cdn.tailwindcss.com" crossorigin>
-    <link rel="stylesheet" href="styles.css?v=3v-20261216">
+    <link rel="stylesheet" href="styles.css?v=3w-20261216">
 </head>
 <body class="bg-slate-50 min-h-screen" style="overflow:hidden">
 
@@ -308,8 +308,24 @@
                         <button type="button" onclick="resolveSyncConflict('local')" class="conflict-local-btn">以本機版本還原雲端（管理員）</button>
                     </div>
                 </div>
+                <!-- Filter bar: view toggle + department + rank filters -->
+                <div id="currentFilterBar" class="current-filter-bar px-4 md:px-6 py-3">
+                    <div class="current-view-toggle" role="group" aria-label="現任顯示方式">
+                        <button type="button" id="currentViewAvatarBtn" onclick="setCurrentView('avatar')">頭像</button>
+                        <button type="button" id="currentViewListBtn" onclick="setCurrentView('list')">列表</button>
+                    </div>
+                    <label class="current-dept-filter">
+                        <span>部門</span>
+                        <select id="currentDeptFilter" onchange="onCurrentDeptFilterChange()" aria-label="部門篩選"></select>
+                    </label>
+                    <div id="currentRankChips" class="current-rank-chips" role="group" aria-label="職級篩選"></div>
+                    <button type="button" id="currentFilterClearBtn" class="current-filter-clear hidden" onclick="clearCurrentFilters()">清除篩選</button>
+                    <span id="currentFilterCount" class="current-filter-count"></span>
+                </div>
+                <!-- Avatar tile grid grouped by department (default view) -->
+                <div id="currentAvatarGrid" class="current-avatar-grid px-4 md:px-6 pb-6"></div>
                 <!-- Desktop table -->
-                <div class="hidden md:block overflow-x-auto">
+                <div id="currentTableWrap" class="hidden md:block overflow-x-auto">
                     <table class="w-full text-left border-collapse">
                         <thead>
                             <tr class="bg-slate-50 text-slate-500 text-xs font-bold uppercase tracking-wider border-b border-slate-100">
@@ -649,7 +665,7 @@
         </div>
     </div>
 
-    <script src="login-bootstrap.js?v=3v-20261216"></script>
+    <script src="login-bootstrap.js?v=3w-20261216"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
