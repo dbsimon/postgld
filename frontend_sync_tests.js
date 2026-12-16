@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3p-20261216'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3p-20261216'));
+  assert.ok(bootstrap.includes("'3q-20261216'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=3q-20261216'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1434,7 +1434,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3p-20261216'") && idx.includes('login-bootstrap.js?v=3p-20261216'));
+  assert.ok(boot.includes("'3q-20261216'") && idx.includes('login-bootstrap.js?v=3q-20261216'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -1661,4 +1661,46 @@ test('C07: no-pay leave to another post ends tenure; same-post no-pay leave does
   ];
   assert.ok(c07(ctx.validateAllRecords(rows3), 2).length > 0,
     'successor before no-pay-leave-out still errors');
+});
+
+test('C02/C03: acting and no-appointment rows are not substantive holders', () => {
+  const ctx = loadValidationEngine();
+  const mk = (id, name, fp, tp, remark) => ({
+    _movementId: id, name, from_post: fp, from_dept: 'GLD', to_post: tp, to_dept: 'GLD',
+    date: '01.02.2027', remark: remark || '', posting_notice: '1/2027' });
+  const codes = (r, i) => r.results[i].issues.map((x) => x.ruleId);
+  // Cease-acting + same-day substantive successor: no multi-holder error.
+  let r = ctx.validateAllRecords([
+    mk('a', 'Mr AAA One', 'ASO(X)', 'ASO(X)', 'To cease acting as ASO(X)'),
+    mk('b', 'Ms BBB Two', 'ASO(Y)', 'ASO(X)', 'Vice Mr AAA One')]);
+  assert.ok(!codes(r, 0).includes('C03') && !codes(r, 1).includes('C03'),
+    'cease-acting + successor: ' + JSON.stringify(r.results.map((x) => x.issues)));
+  // Acting holder alongside the substantive holder: normal, no C03.
+  r = ctx.validateAllRecords([
+    mk('a', 'Mr AAA One', 'ASO(Y)', 'ASO(X)', 'To act as ASO(X)'),
+    mk('b', 'Ms BBB Two', 'ASO(Z)', 'ASO(X)', '')]);
+  assert.ok(!codes(r, 0).includes('C03') && !codes(r, 1).includes('C03'),
+    'acting + substantive: ' + JSON.stringify(r.results.map((x) => x.issues)));
+  // Same person: substantive post + acting appointment same day, no C02.
+  r = ctx.validateAllRecords([
+    mk('a', 'Mr AAA One', 'ASO(Z)', 'SO(Y)', ''),
+    mk('b', 'Mr AAA One', 'SO(Y)', 'ASO(X)', 'To act as ASO(X)')]);
+  assert.ok(!codes(r, 0).includes('C02') && !codes(r, 1).includes('C02'),
+    'substantive + acting same person: ' + JSON.stringify(r.results.map((x) => x.issues)));
+  // Same person: cease-acting + substantive elsewhere same day, no C02.
+  r = ctx.validateAllRecords([
+    mk('a', 'Mr AAA One', 'ASO(X)', 'ASO(X)', 'To cease acting as ASO(X)'),
+    mk('b', 'Mr AAA One', 'ASO(X)', 'SO(Y)', '')]);
+  assert.ok(!codes(r, 0).includes('C02') && !codes(r, 1).includes('C02'),
+    'cease-acting + substantive same person: ' + JSON.stringify(r.results.map((x) => x.issues)));
+  // Genuine conflicts still error: two substantive holders, and one
+  // person with two substantive posts, same day.
+  r = ctx.validateAllRecords([
+    mk('a', 'Mr AAA One', 'ASO(Y)', 'ASO(X)', ''),
+    mk('b', 'Ms BBB Two', 'ASO(Z)', 'ASO(X)', ''),
+    mk('c', 'Mr AAA One', 'ASO(Y)', 'SO(W)', '')]);
+  assert.ok(codes(r, 0).includes('C03') && codes(r, 1).includes('C03'),
+    'two substantive holders still C03');
+  assert.ok(codes(r, 0).includes('C02') && codes(r, 2).includes('C02'),
+    'two substantive posts still C02');
 });
