@@ -465,6 +465,8 @@ function _localSyncSnapshot() {
         adminOverrides: (typeof _adminOverrides === 'object' ? _adminOverrides : {}),
         validationDismissals: _validationDismissals,
         validationDismissalsSupported: _dismissalsSupported,
+        postRetitleLinks: _postRetitleLinks,
+        postRetitleSupported: _postRetitleSupported,
         actingTagOverrides: actingTagOverrides,
         colleaguesMeta: colleaguesMeta, postsMeta: postsMeta, noticesMeta: noticesMeta
     };
@@ -493,6 +495,9 @@ function _remoteSyncSnapshot(data) {
         adminOverrides: (typeof _adminOverrides === 'object' ? _adminOverrides : {}),
         validationDismissals: data.validationDismissals || {},
         validationDismissalsSupported: data.validationDismissalsSupported === true,
+        postRetitleLinks: data.postRetitleLinks || {},
+        // Presence of the field is the support signal (old GAS omits it).
+        postRetitleSupported: data.postRetitleLinks !== undefined,
         actingTagOverrides: actingTagOverrides,
         colleaguesMeta: data.colleaguesMeta || {}, postsMeta: data.postsMeta || {},
         noticesMeta: data.noticesMeta || {}
@@ -1292,6 +1297,118 @@ function _mergeRemoteDismissals(remote) {
     return out;
 }
 
+// Post retitle links { "OldTitle||Dept": {retitledToKey:"NewTitle||Dept",
+// effectiveDate, version} }: a renamed post keeps its original title
+// strings on movements; this map alone records old -> current title.
+// Synced as Links edges (kind post-retitle) once GAS supports it; until
+// then links persist locally and push on the first save after support.
+// Bare global for validation/as-of engines, mirrored on window.
+let _postRetitleLinks = {};
+try { _postRetitleLinks = JSON.parse(localStorage.getItem('sys_post_retitle_links_pro') || '{}') || {}; } catch(e) { _postRetitleLinks = {}; }
+if (typeof PostgldSync !== 'undefined' && PostgldSync.normalisePostRetitleLinks) {
+    _postRetitleLinks = PostgldSync.normalisePostRetitleLinks(_postRetitleLinks);
+}
+let _postRetitleSupported = false;
+window._postRetitleLinks = _postRetitleLinks;
+window._postRetitleSupported = _postRetitleSupported;
+function _setPostRetitleLinks(map) {
+    _postRetitleLinks = (typeof PostgldSync !== 'undefined' &&
+        PostgldSync.normalisePostRetitleLinks)
+        ? PostgldSync.normalisePostRetitleLinks(map || {}) : (map || {});
+    window._postRetitleLinks = _postRetitleLinks;
+    return _postRetitleLinks;
+}
+function _setPostRetitleSupported(v) {
+    _postRetitleSupported = v === true;
+    window._postRetitleSupported = _postRetitleSupported;
+}
+function _persistPostRetitleLinks() {
+    window._postRetitleLinks = _postRetitleLinks;
+    try { localStorage.setItem('sys_post_retitle_links_pro', JSON.stringify(_postRetitleLinks)); } catch(e) {}
+}
+function _mergeRemotePostRetitleLinks(remote) {
+    // Mirror _mergeRemoteDismissals: remote authoritative, plus local
+    // pending changes vs base — additions and effective-date/retarget
+    // edits survive, deletions stay deleted. No base = union (local
+    // wins) so first sync after upgrade cannot wipe pending links. A
+    // base stored before server support (postRetitleSupported false)
+    // never reached the server, so it counts as no base.
+    var norm = function(m) {
+        return (typeof PostgldSync !== 'undefined' &&
+            PostgldSync.normalisePostRetitleLinks)
+            ? PostgldSync.normalisePostRetitleLinks(m || {}) : (m || {});
+    };
+    var out = norm(remote);
+    var base = (_baseSnapshot && _baseSnapshot.postRetitleSupported === true)
+        ? norm(_baseSnapshot.postRetitleLinks) : null;
+    var local = norm(_postRetitleLinks);
+    var sameLink = function(a, b) {
+        return !!a && !!b && a.retitledToKey === b.retitledToKey &&
+            (a.effectiveDate || '') === (b.effectiveDate || '');
+    };
+    Object.keys(local).forEach(function(k) {
+        if (!base || !sameLink(base[k], local[k])) out[k] = local[k];
+    });
+    if (base) {
+        Object.keys(base).forEach(function(k) {
+            if (!local[k]) delete out[k];
+        });
+    }
+    return out;
+}
+// Apply a supported remote/snapshot link map to global state. Callers
+// (_applySnapshotToLocal / applyRemoteDataToLocal) mark dirty and
+// invalidate occupancy/validation/search caches right after.
+function _applyRemotePostRetitleLinks(remote) {
+    _setPostRetitleSupported(true);
+    _setPostRetitleLinks(_mergeRemotePostRetitleLinks(remote || {}));
+    _persistPostRetitleLinks();
+}
+function _canonicalPostKey(key) {
+    if (typeof PostgldSync !== 'undefined' && PostgldSync.canonicalPostKey) {
+        return PostgldSync.canonicalPostKey(key, _postRetitleLinks);
+    }
+    return key || '';
+}
+function _postRetitleChain(key) {
+    if (typeof PostgldSync !== 'undefined' && PostgldSync.postRetitleChain) {
+        return PostgldSync.postRetitleChain(key, _postRetitleLinks);
+    }
+    return [key || ''];
+}
+function _postRetitleAliases(key) {
+    if (typeof PostgldSync !== 'undefined' && PostgldSync.postRetitleAliases) {
+        return PostgldSync.postRetitleAliases(key, _postRetitleLinks);
+    }
+    return [key || ''];
+}
+function _postKeyLabel(key) {
+    var parts = String(key || '').split('||');
+    var title = parts[0] || '';
+    var dept = parts.slice(1).join('||');
+    return dept ? title + ' (' + dept + ')' : title;
+}
+// Longest old->canonical chain ending at key's canonical title, for the
+// focus header (target may itself be the canonical end of the chain).
+function _postRetitleDisplayChain(key) {
+    var chain = _postRetitleChain(key);
+    if (chain.length > 1) return chain;
+    var canonical = chain[0];
+    var best = chain;
+    Object.keys(_postRetitleLinks || {}).forEach(function(oldKey) {
+        var c = _postRetitleChain(oldKey);
+        if (c[c.length - 1] === canonical && c.length > best.length) best = c;
+    });
+    return best;
+}
+// Search text for every alias title/dept of a post key.
+function _postRetitleSearchText(key) {
+    if (!key || key === '||') return '';
+    return _postRetitleAliases(key).map(function(k) {
+        return k.split('||').join(' ');
+    }).join('\0');
+}
+
 // Notice-status badge helpers — used across all table renderers
 function _renderNoticeStatusBadge(pnRaw, record) {
     var status = 'valid';
@@ -1438,7 +1555,9 @@ function _recordSearchText(r) {
     var text = [r.name, bare, 'miss ' + bare, 'ms ' + bare, 'mrs ' + bare,
         'mr ' + bare, 'dr ' + bare, r.from_post, r.from_dept, r.to_post, r.to_dept,
         _isDeparture(r) ? ('departure ' + _departureLabel(r) + ' ' + _departureInfo(r).departureReason) : '',
-        _personMapGet(personNicknames, r.name), _personMapGet(personNotes, r.name)]
+        _personMapGet(personNicknames, r.name), _personMapGet(personNotes, r.name),
+        _postRetitleSearchText(getRoleKey(r.from_post, r.from_dept)),
+        _postRetitleSearchText(getRoleKey(r.to_post, r.to_dept))]
         .map(function(v) { return (v || '').toLowerCase(); }).join('\0');
     _searchTextCache.set(r, text);
     return text;
@@ -1453,6 +1572,7 @@ function _currentRowSearchText(r) {
         'mr ' + bare2, 'dr ' + bare2, r.to_post, r.to_dept, r.posting_notice,
         _personMapGet(personNicknames, r.name), _personMapGet(personNotes, r.name),
         roleNotes[getRoleKey(r.to_post, r.to_dept)],
+        _postRetitleSearchText(getRoleKey(r.to_post, r.to_dept)),
         r.isVacant ? 'vacant' : '', r.isDeleted ? 'obsolete' : '',
         r.isActing ? 'acting' : '', r.isFutureIncoming ? 'future' : '',
         r.onAttachment ? 'attachment' : '']
@@ -1498,6 +1618,57 @@ function _getMemoDbRows() {
     return _memoDb.result;
 }
 
+function _splitPostKey(key) {
+    var parts = String(key || '').split('||');
+    return { title: parts[0] || '', dept: parts.slice(1).join('||') };
+}
+// Old-title rows collapse into the canonical (current) title once, even
+// if the occupancy engine still emits both alias rows: latest-dated row
+// wins the group (a later leave from the new title vacates, a later join
+// occupies), ties prefer occupied, then the canonical-title row itself.
+function _collapseCurrentRows(rows) {
+    if (!rows || !Object.keys(_postRetitleLinks || {}).length) return rows;
+    var groups = {};
+    var order = [];
+    rows.forEach(function(r) {
+        var key = getRoleKey(r.to_post, r.to_dept);
+        var canonical = key === '||' ? key : _canonicalPostKey(key);
+        if (!groups[canonical]) { groups[canonical] = []; order.push(canonical); }
+        groups[canonical].push(r);
+    });
+    var score = function(r, canonical) {
+        return [
+            _cachedDateKey(r.date) || '',
+            (!r.isVacant && !r.isDeleted) ? '1' : '0',
+            getRoleKey(r.to_post, r.to_dept) === canonical ? '1' : '0'
+        ].join('\0');
+    };
+    var out = order.map(function(canonical) {
+        var group = groups[canonical];
+        if (group.length === 1 &&
+            getRoleKey(group[0].to_post, group[0].to_dept) === canonical) {
+            return group[0];
+        }
+        var winner = group.slice().sort(function(a, b) {
+            return score(b, canonical).localeCompare(score(a, canonical));
+        })[0];
+        var parts = _splitPostKey(canonical);
+        var clone = Object.assign({}, winner);
+        clone.to_post = parts.title;
+        clone.to_dept = parts.dept;
+        if (postOverrides[canonical] === 'deleted') clone.isDeleted = true;
+        return clone;
+    });
+    if (currentSortState.key === 'role') {
+        out.sort(function(a, b) {
+            var c = (a.to_post || '').localeCompare(b.to_post || '', 'en') ||
+                (a.to_dept || '').localeCompare(b.to_dept || '', 'en');
+            return currentSortState.direction === 'asc' ? c : -c;
+        });
+    }
+    return out;
+}
+
 // Memoized current-table rows
 var _memoCurrent = { search: '', key: '', dir: '', dateKey: '', result: null, recordsLen: -1 };
 function _getMemoCurrentRows() {
@@ -1533,13 +1704,17 @@ function _getMemoCurrentRows() {
                 if (dv > asOfDate) continue;
                 var fk = getRoleKey(r.from_post, r.from_dept);
                 if (fk !== '||') {
+                    fk = _canonicalPostKey(fk);
+                    var fParts = _splitPostKey(fk);
                     var ex = postState.get(fk);
-                    if (!ex || dv >= ex.dateVal) postState.set(fk, { status: 'vacant', action: 'LEAVE', dateVal: dv, record: r, to_post: r.from_post, to_dept: r.from_dept, lastDate: r.date });
+                    if (!ex || dv >= ex.dateVal) postState.set(fk, { status: 'vacant', action: 'LEAVE', dateVal: dv, record: r, to_post: fParts.title, to_dept: fParts.dept, lastDate: r.date });
                 }
                 var tk = getRoleKey(r.to_post, r.to_dept);
                 if (tk !== '||') {
+                    tk = _canonicalPostKey(tk);
+                    var tParts = _splitPostKey(tk);
                     var ex2 = postState.get(tk);
-                    if (!ex2 || dv >= ex2.dateVal) postState.set(tk, { status: 'occupied', action: 'JOIN', dateVal: dv, record: r, to_post: r.to_post, to_dept: r.to_dept, lastDate: r.date });
+                    if (!ex2 || dv >= ex2.dateVal) postState.set(tk, { status: 'occupied', action: 'JOIN', dateVal: dv, record: r, to_post: tParts.title, to_dept: tParts.dept, lastDate: r.date });
                 }
             }
             rows = Array.from(postState.entries()).map(function(e) {
@@ -1557,6 +1732,7 @@ function _getMemoCurrentRows() {
                 return 0;
             });
         }
+        rows = _collapseCurrentRows(rows);
         if (search) {
             rows = rows.filter(function(r) {
                 return _currentRowSearchText(r).indexOf(search) >= 0;
@@ -1582,7 +1758,19 @@ function _getMemoHistoryRows() {
         } else {
             filtered = records.filter(function(r) {
                 if (historyTarget.type === 'name') return _samePerson(r.name, historyTarget.value);
-                if (historyTarget.type === 'role') return (r.to_post === historyTarget.value && (r.to_dept || '') === (historyTarget.dept || ''));
+                if (historyTarget.type === 'role') {
+                    // Whole retitle chain, both directions: joins under any
+                    // alias title and leaves from any alias title, in date
+                    // order; rows keep their original title strings.
+                    var targetCanonical = _canonicalPostKey(
+                        getRoleKey(historyTarget.value, historyTarget.dept || ''));
+                    var toKey = getRoleKey(r.to_post, r.to_dept);
+                    var fromKey = getRoleKey(r.from_post, r.from_dept);
+                    return (toKey !== '||' &&
+                            _canonicalPostKey(toKey) === targetCanonical) ||
+                           (fromKey !== '||' &&
+                            _canonicalPostKey(fromKey) === targetCanonical);
+                }
                 if (historyTarget.type === 'pn') return r.posting_notice === historyTarget.value;
                 return false;
             }).sort(function(a, b) { return _cachedDateKey(b.date).localeCompare(_cachedDateKey(a.date)); });
@@ -1686,7 +1874,8 @@ function revalidateAll(force) {
         _adminOverrides = stored;
     } catch(e) { _adminOverrides = {}; }
     var overridesKey = JSON.stringify(_adminOverrides) + '|' +
-        JSON.stringify(_validationDismissals);
+        JSON.stringify(_validationDismissals) + '|' +
+        JSON.stringify(_postRetitleLinks);
     if (!force && _validationCache &&
         _validatedDataVersion === _dataVersion &&
         _validatedOverridesKey === overridesKey) {
@@ -2296,7 +2485,8 @@ function _hasLocalSyncChanges(precomputedLocalFp) {
         return (records || []).length > 0 || Object.keys(personNotes || {}).length > 0 ||
             Object.keys(personImages || {}).length > 0 || Object.keys(personNicknames || {}).length > 0 ||
             Object.keys(roleNotes || {}).length > 0 || Object.keys(postOverrides || {}).length > 0 ||
-            Object.keys(_supersessionLinks || {}).length > 0 || Object.keys(_movementSupersessionLinks || {}).length > 0;
+            Object.keys(_supersessionLinks || {}).length > 0 || Object.keys(_movementSupersessionLinks || {}).length > 0 ||
+            Object.keys(_postRetitleLinks || {}).length > 0;
     }
     return baseline !== (precomputedLocalFp || _syncFingerprint());
 }
@@ -2585,6 +2775,21 @@ function _setEntityVersionInSnapshot(snapshot, op, newVersion) {
                 snapshot.noticesMeta[pn].version = newVersion;
             }
         });
+    } else if (op.entityType === 'link') {
+        var parts = String(op.entityId || '').split('|');
+        if (parts[0] === 'post-retitle') {
+            var oldKey = parts[1] || '';
+            try { oldKey = decodeURIComponent(oldKey); } catch (e) {}
+            if (snapshot.postRetitleLinks && snapshot.postRetitleLinks[oldKey]) {
+                snapshot.postRetitleLinks[oldKey].version = newVersion;
+            }
+        } else if (parts[0] === 'validation-dismissal') {
+            var dKey = parts[1] + '|' + String(parts[2] || '').replace(':', '|');
+            if (snapshot.validationDismissals &&
+                snapshot.validationDismissals[dKey]) {
+                snapshot.validationDismissals[dKey].version = newVersion;
+            }
+        }
     }
 }
 
@@ -2640,6 +2845,9 @@ function _applySnapshotToLocal(snapshot) {
         _dismissalsSupported = true;
         _validationDismissals = _mergeRemoteDismissals(snap.validationDismissals || {});
         _persistDismissals();
+    }
+    if (snap.postRetitleSupported) {
+        _applyRemotePostRetitleLinks(snap.postRetitleLinks || {});
     }
     if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
     if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
@@ -2788,7 +2996,22 @@ function _cloudSnapshotForConflict(entry) {
         };
     } else if (op.entityType === 'link') {
         var parts = String(op.entityId).split('|');
-        if (parts[0] === 'notice') snap.supersessionLinks[parts[1]] = { supersededByNoticeId: parts[2] };
+        if (parts[0] === 'post-retitle') {
+            var dec = function(v) {
+                try { return decodeURIComponent(v || ''); } catch (e) { return v || ''; }
+            };
+            var prOld = server.FromId || dec(parts[1]);
+            var prNew = server.ToId || dec(parts[2]);
+            if (prOld && prNew) {
+                snap.postRetitleLinks[prOld] = {
+                    retitledToKey: prNew,
+                    effectiveDate: server.EffectiveDate || '',
+                    version: entry.conflict.serverVersion || 0
+                };
+            }
+            snap.postRetitleSupported = true;
+        }
+        else if (parts[0] === 'notice') snap.supersessionLinks[parts[1]] = { supersededByNoticeId: parts[2] };
         else snap.movementSupersessionLinks[parts[1]] = { supersededByMovementId: parts[2] };
     }
     return PostgldSync.normaliseSnapshot(snap);
@@ -2803,6 +3026,16 @@ async function resolveOpConflict(index, choice) {
         var mergedLocal = PostgldSync.snapshotWithEntityFrom(_localSyncSnapshot(), cloudSnap, op);
         var mergedBase = PostgldSync.snapshotWithEntityFrom(_baseSnapshot || {}, cloudSnap, op);
         _applySnapshotToLocal(mergedLocal);
+        if (op.entityType === 'link' &&
+            String(op.entityId || '').indexOf('post-retitle|') === 0) {
+            // Adopt-cloud must win for this link: the snapshot-apply merge
+            // above would otherwise resurrect the local pending version.
+            _setPostRetitleSupported(true);
+            _setPostRetitleLinks(mergedLocal.postRetitleLinks || {});
+            _persistPostRetitleLinks();
+            _markAllDirty();
+            _invalidateAllCaches();
+        }
         _pendingOpConflicts.splice(index, 1);
         _rememberSyncBaseline(_tabBaseRevision, mergedBase, mergedBase);
         _renderOpConflicts();
@@ -2869,6 +3102,8 @@ async function _tryDeltaSave(url, manualSave, options) {
         imageBodies: personImages,
         titleFieldSupported: _titleFieldSupported(),
         departureFieldSupported: _departureFieldSupported(),
+        dismissalsSupported: _dismissalsSupported,
+        postRetitleSupported: _postRetitleSupported,
         idGen: function() { return _newOperationId(); }
     });
     // Stamp deterministic IDs assigned to legacy id-less local creations
@@ -3136,7 +3371,8 @@ async function _restoreLocalSnapshotToCloud(options) {
             actorId: actor.actorId, actorName: actor.actorName,
             sheets: sheets, auditEvents: _unsyncedAuditEvents(),
             supersessionLinks: (typeof _supersessionLinks === 'object') ? _supersessionLinks : {},
-            movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object') ? _movementSupersessionLinks : {}
+            movementSupersessionLinks: (typeof _movementSupersessionLinks === 'object') ? _movementSupersessionLinks : {},
+            postRetitleLinks: _postRetitleLinks || {}
         };
         if (options.allowMassDelete) payloadObj.allowMassDelete = true;
         const result = await _postAppsScriptJson(url, payloadObj, '還原');
@@ -3392,6 +3628,12 @@ function readRemoteData(json) {
         result.validationDismissals = json.validationDismissals;
         result.validationDismissalsSupported = true;
     }
+    if (json.postRetitleLinks !== undefined) {
+        result.postRetitleLinks =
+            (json.postRetitleLinks && typeof json.postRetitleLinks === 'object')
+                ? json.postRetitleLinks : {};
+        result.postRetitleSupported = true;
+    }
     return result;
 }
 
@@ -3433,6 +3675,9 @@ function applyRemoteDataToLocal(data) {
         _dismissalsSupported = true;
         _validationDismissals = _mergeRemoteDismissals(data.validationDismissals || {});
         _persistDismissals();
+    }
+    if (data.postRetitleSupported || data.postRetitleLinks !== undefined) {
+        _applyRemotePostRetitleLinks(data.postRetitleLinks || {});
     }
     if (typeof syncCanonicalStores === 'function') syncCanonicalStores(records);
     if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
@@ -3753,6 +3998,10 @@ async function autoSyncFromGdrive(rawLink, opts) {
         clearTimeout(timeoutId);
         await new Promise(function(resolve) { setTimeout(resolve, 0); });
         var data = readRemoteData(json, rawLink);
+        // Canonical field presence proves server support even when local
+        // pending edits are retained below without applying remote data:
+        // the next delta save may then push pending retitle links.
+        if (data.postRetitleLinks !== undefined) _setPostRetitleSupported(true);
         var localFp = _syncFingerprint();
         var localDirty = _hasLocalSyncChanges(localFp);
         var sameSnapshot = _syncFingerprint(data) === localFp;
@@ -3903,8 +4152,12 @@ function getLatestRecordByName(name) {
 }
 
 function getCurrentHolderByRole(post, dept) {
+    var canonical = _canonicalPostKey(getRoleKey(post, dept || ''));
     return (records || [])
-        .filter(r => (r.to_post || '') === (post || '') && (r.to_dept || '') === (dept || ''))
+        .filter(function(r) {
+            var k = getRoleKey(r.to_post, r.to_dept);
+            return k !== '||' && _canonicalPostKey(k) === canonical;
+        })
         .sort((a, b) => parseDateKey(b.date).localeCompare(parseDateKey(a.date)))[0] || null;
 }
 
@@ -3955,6 +4208,8 @@ function updateSelectionRemarkPanel() {
 
     if (!isAdmin()) {
         panel.classList.add('hidden');
+        var prPanel0 = document.getElementById('postRetitlePanel');
+        if (prPanel0) prPanel0.classList.add('hidden');
         return;
     }
 
@@ -3974,6 +4229,8 @@ function updateSelectionRemarkPanel() {
 
         const delBtn = document.getElementById('toggleDeletePostBtn');
         if (delBtn) delBtn.classList.add('hidden');
+        var prPanel1 = document.getElementById('postRetitlePanel');
+        if (prPanel1) prPanel1.classList.add('hidden');
         return;
     }
 
@@ -3999,10 +4256,197 @@ function updateSelectionRemarkPanel() {
                 delBtn.className = 'w-full bg-red-50 hover:bg-red-100 text-red-600 text-xs font-bold py-2 rounded-lg transition-all border border-red-200 mt-2';
             }
         }
+        renderPostRetitlePanel();
         return;
     }
 
     panel.classList.add('hidden');
+    var prPanel2 = document.getElementById('postRetitlePanel');
+    if (prPanel2) prPanel2.classList.add('hidden');
+}
+
+// ---- post retitle link UI (admin, role history panel) --------------------
+// Pick old + new post (searchable datalist of known posts; a brand-new
+// title may be typed free-text and inherits the old dept), optional
+// effective date. Movements keep their original title strings.
+function _knownPostKeys() {
+    var keys = {};
+    var add = function(k) { if (k && k !== '||') keys[k] = 1; };
+    (records || []).forEach(function(r) {
+        add(getRoleKey(r.from_post, r.from_dept));
+        if (!_isDeparture(r)) add(getRoleKey(r.to_post, r.to_dept));
+    });
+    Object.keys(roleNotes || {}).forEach(add);
+    Object.keys(postOverrides || {}).forEach(add);
+    if (_lastRemoteMeta && _lastRemoteMeta.postsMeta) {
+        Object.keys(_lastRemoteMeta.postsMeta).forEach(add);
+    }
+    try {
+        if (typeof getCurrentOccupancy === 'function') {
+            Object.keys(getCurrentOccupancy() || {}).forEach(add);
+        }
+    } catch (e) {}
+    Object.keys(_postRetitleLinks || {}).forEach(function(oldKey) {
+        add(oldKey);
+        add((_postRetitleLinks[oldKey] || {}).retitledToKey);
+    });
+    if (historyTarget && historyTarget.type === 'role') {
+        add(getRoleKey(historyTarget.value, historyTarget.dept || ''));
+    }
+    return Object.keys(keys).sort(function(a, b) {
+        return _postKeyLabel(a).localeCompare(_postKeyLabel(b), 'en');
+    });
+}
+function _parsePostKeyInput(value, fallbackDept) {
+    var text = String(value || '').trim();
+    if (!text) return '';
+    if (text.indexOf('||') >= 0) {
+        var parts = text.split('||');
+        var title = (parts[0] || '').trim();
+        var dept = parts.slice(1).join('||').trim();
+        return title ? getRoleKey(title, dept) : '';
+    }
+    var known = _knownPostKeys();
+    for (var i = 0; i < known.length; i++) {
+        if (_postKeyLabel(known[i]) === text || known[i] === text) return known[i];
+    }
+    // Free-text new title (not yet in any movement): same dept as old.
+    return getRoleKey(text, fallbackDept || '');
+}
+function renderPostRetitlePanel() {
+    var panel = document.getElementById('postRetitlePanel');
+    if (!panel) return;
+    if (!isAdmin() || !historyTarget || historyTarget.type !== 'role') {
+        panel.classList.add('hidden');
+        return;
+    }
+    panel.classList.remove('hidden');
+    var currentKey = getRoleKey(historyTarget.value, historyTarget.dept || '');
+    var canonical = _canonicalPostKey(currentKey);
+    var currentEl = document.getElementById('postRetitleCurrent');
+    if (currentEl) {
+        var note = '目前崗位：' + _postKeyLabel(currentKey);
+        if (_postRetitleLinks[currentKey]) {
+            note += '；已連結至新名稱 ' + _postKeyLabel(canonical) +
+                '，清單將以新名稱顯示。';
+        } else if (_postRetitleAliases(currentKey).length > 1) {
+            note += '；舊名稱 ' + _postRetitleDisplayChain(currentKey)
+                .slice(0, -1).map(_postKeyLabel).join(' \u2192 ') +
+                ' 已連結至此崗位。';
+        }
+        if (!_postRetitleSupported) {
+            note += '（雲端尚未支援改名連結：先存本機，部署新版 Apps Script 後同步上載。）';
+        }
+        currentEl.textContent = note;
+    }
+    var datalist = document.getElementById('postRetitlePostOptions');
+    if (datalist) {
+        datalist.innerHTML = _knownPostKeys().map(function(k) {
+            var parts = _splitPostKey(k);
+            return '<option value="' + escapeHtml(parts.title + ' || ' + parts.dept) +
+                '" label="' + escapeHtml(_postKeyLabel(k)) + '"></option>';
+        }).join('');
+    }
+    var oldInput = document.getElementById('postRetitleOldInput');
+    var newInput = document.getElementById('postRetitleNewInput');
+    var dateInput = document.getElementById('postRetitleEffectiveDate');
+    // Prefill old = current post; never clobber typing for same target.
+    if (oldInput && oldInput.dataset.forKey !== currentKey) {
+        var cp = _splitPostKey(currentKey);
+        oldInput.value = cp.title + ' || ' + cp.dept;
+        oldInput.dataset.forKey = currentKey;
+        if (newInput) newInput.value = '';
+        if (dateInput) dateInput.value = '';
+    }
+    var listEl = document.getElementById('postRetitleLinksList');
+    if (listEl) {
+        var oldKeys = Object.keys(_postRetitleLinks || {}).sort();
+        if (!oldKeys.length) {
+            listEl.innerHTML = '<p class="text-[11px] text-slate-400">尚無改名連結。</p>';
+        } else {
+            listEl.innerHTML = oldKeys.map(function(oldKey) {
+                var link = _postRetitleLinks[oldKey] || {};
+                var inChain = _canonicalPostKey(oldKey) === canonical;
+                return '<div class="flex items-center gap-2 text-[11px] ' +
+                    (inChain ? 'text-slate-700 font-bold' : 'text-slate-500') + '">' +
+                    '<span class="flex-1 min-w-0">' +
+                    escapeHtml(_postKeyLabel(oldKey)) + ' \u2192 ' +
+                    escapeHtml(_postKeyLabel(link.retitledToKey)) +
+                    (link.effectiveDate
+                        ? '（' + escapeHtml(link.effectiveDate) + '）' : '') +
+                    '</span>' +
+                    '<button type="button" onclick="unlinkPostRetitle(\'' +
+                    escapeJsHtml(oldKey) + '\')" ' +
+                    'class="shrink-0 bg-white hover:bg-red-50 text-red-600 font-bold px-2 py-1 rounded-md border border-red-200">解除連結</button>' +
+                    '</div>';
+            }).join('');
+        }
+    }
+}
+function _afterPostRetitleChange(message) {
+    _persistPostRetitleLinks();
+    _markAllDirty();
+    _invalidateAllCaches();
+    renderPostRetitlePanel();
+    _renderVisibleTab();
+    showToast(message, 'success', 4000);
+    // Trigger save like togglePostDeletion does.
+    _scheduleIdle(function() {
+        var gdriveUrl = document.getElementById('gdriveLink') ? document.getElementById('gdriveLink').value.trim() : '';
+        if (gdriveUrl && gdriveUrl.includes('script.google.com')) { saveAllToSheets(); }
+    });
+}
+function linkPostRetitle() {
+    if (!isAdmin()) return;
+    if (!historyTarget || historyTarget.type !== 'role') return;
+    var currentKey = getRoleKey(historyTarget.value, historyTarget.dept || '');
+    var oldInput = document.getElementById('postRetitleOldInput');
+    var newInput = document.getElementById('postRetitleNewInput');
+    var dateInput = document.getElementById('postRetitleEffectiveDate');
+    var oldKey = _parsePostKeyInput(oldInput ? oldInput.value : '',
+        historyTarget.dept || '') || currentKey;
+    var newKey = _parsePostKeyInput(newInput ? newInput.value : '',
+        _splitPostKey(oldKey).dept || historyTarget.dept || '');
+    var effectiveDate = dateInput ? String(dateInput.value || '').trim() : '';
+    if (!newKey) {
+        showToast('請選擇或輸入新崗位名稱。', 'warning');
+        return;
+    }
+    if (typeof PostgldSync !== 'undefined' && PostgldSync.validatePostRetitleLink) {
+        var check = PostgldSync.validatePostRetitleLink(
+            _postRetitleLinks, oldKey, newKey);
+        if (!check.ok) {
+            showToast(check.error, 'error', 6000);
+            return;
+        }
+    }
+    var existing = _postRetitleLinks[oldKey];
+    if (existing && existing.retitledToKey === newKey &&
+        (existing.effectiveDate || '') === effectiveDate) {
+        showToast('此改名連結已存在。', 'info');
+        return;
+    }
+    var next = Object.assign({}, _postRetitleLinks);
+    next[oldKey] = {
+        retitledToKey: newKey,
+        effectiveDate: effectiveDate,
+        version: existing ? (existing.version || 0) : 0
+    };
+    _setPostRetitleLinks(next);
+    addLog('崗位改名連結：' + _postKeyLabel(oldKey) + ' \u2192 ' +
+        _postKeyLabel(newKey) +
+        (effectiveDate ? '（' + effectiveDate + '）' : ''), 'info');
+    _afterPostRetitleChange('已連結改名：' + _postKeyLabel(oldKey) +
+        ' \u2192 ' + _postKeyLabel(newKey) + '（儲存後同步至雲端）');
+}
+function unlinkPostRetitle(oldKey) {
+    if (!isAdmin()) return;
+    if (!_postRetitleLinks[oldKey]) return;
+    var next = Object.assign({}, _postRetitleLinks);
+    delete next[oldKey];
+    _setPostRetitleLinks(next);
+    addLog('解除崗位改名連結：' + _postKeyLabel(oldKey), 'info');
+    _afterPostRetitleChange('已解除改名連結：' + _postKeyLabel(oldKey));
 }
 
 function togglePostDeletion() {
@@ -5067,10 +5511,14 @@ function renderHistoryView() {
 
     if (historyTarget.type === 'role') {
         var key = getRoleKey(historyTarget.value, historyTarget.dept || '');
-        var isDeleted = postOverrides[key] === 'deleted';
-        var baseName = historyTarget.dept
-            ? historyTarget.value + ' (' + historyTarget.dept + ')'
-            : historyTarget.value;
+        var isDeleted = postOverrides[key] === 'deleted' ||
+            postOverrides[_canonicalPostKey(key)] === 'deleted';
+        var displayChain = _postRetitleDisplayChain(key);
+        var baseName = displayChain.length > 1
+            ? displayChain.map(_postKeyLabel).join(' \u2192 ')
+            : (historyTarget.dept
+                ? historyTarget.value + ' (' + historyTarget.dept + ')'
+                : historyTarget.value);
         if (isDeleted) {
             focusNameEl.innerHTML = escapeHtml(baseName) + ' <span class="ml-2 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-500 text-sm font-bold border border-slate-200 align-middle"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636"></path></svg>已撤銷 (Obsolete)</span>';
         } else {
@@ -5207,6 +5655,9 @@ function _computeDerivedStatuses(filtered, targetType) {
     })();
 
     var bestPastIdx = -1, bestPastDk = '', latestDepartureDk = '';
+    var roleCanonical = (targetType === 'role' && historyTarget)
+        ? _canonicalPostKey(getRoleKey(historyTarget.value, historyTarget.dept || ''))
+        : '';
     for (var i = 0; i < filtered.length; i++) {
         var r = filtered[i];
         var dk = _cachedDateKey(r.date) || '';
@@ -5228,6 +5679,19 @@ function _computeDerivedStatuses(filtered, targetType) {
         if (_isDeparture(r)) {
             if (dk > latestDepartureDk) latestDepartureDk = dk;
             continue;
+        }
+        // Role timeline also carries leaves FROM the post (any alias
+        // title): a leave ends tenure like a departure and is never the
+        // VALID holder. A move within the chain (from and to both
+        // canonicalise here) is a join, not a leave.
+        if (roleCanonical) {
+            var toK = getRoleKey(r.to_post, r.to_dept);
+            var joinsHere = toK !== '||' &&
+                _canonicalPostKey(toK) === roleCanonical;
+            if (!joinsHere) {
+                if (dk > latestDepartureDk) latestDepartureDk = dk;
+                continue;
+            }
         }
         if (dk > bestPastDk) {
             bestPastDk = dk;
@@ -5255,12 +5719,20 @@ function _getMemoHistoryDeptRows(deptName) {
         if (_isDeparture(r)) continue;  // departed: not a current holder
         var d = (r.to_dept || '').trim();
         var p = (r.to_post || '').trim();
-        if (d !== deptName || !p) continue;
-        var rk = p + '||' + d;
+        if (!p) continue;
+        // Collapse alias titles into the canonical post once; the row
+        // belongs to the canonical dept (and stays findable from the
+        // old dept name), displayed under the current title.
+        var canonical = _canonicalPostKey(p + '||' + d);
+        var cParts = _splitPostKey(canonical);
+        if (d !== deptName && cParts.dept !== deptName) continue;
         var dk = _cachedDateKey(r.date || '');
-        var ex = latestByRole[rk];
+        var ex = latestByRole[canonical];
         if (!ex || dk > _cachedDateKey(ex.date || '')) {
-            latestByRole[rk] = r;
+            var clone = Object.assign({}, r);
+            clone.to_post = cParts.title;
+            clone.to_dept = cParts.dept;
+            latestByRole[canonical] = clone;
         }
     }
     var rows = Object.values(latestByRole);
@@ -5455,28 +5927,39 @@ async function exportToExcel() {
             (parseDateKey(a.date) || '').localeCompare(parseDateKey(b.date) || '')
         );
         chronoRecords.forEach(r => {
+            // Post-state dedupes by canonical key: alias titles are one
+            // post. Records sheet above keeps original title strings.
             const fromKey = getRoleKey(r.from_post, r.from_dept);
             const toKey = getRoleKey(r.to_post, r.to_dept);
-            if (fromKey !== '||') postState.set(fromKey, { status: 'vacant', holder: '', record: r });
-            if (!_isDeparture(r) && toKey !== '||') postState.set(toKey, { status: 'occupied', holder: r.name, record: r });
+            if (fromKey !== '||') postState.set(_canonicalPostKey(fromKey), { status: 'vacant', holder: '', record: r });
+            if (!_isDeparture(r) && toKey !== '||') postState.set(_canonicalPostKey(toKey), { status: 'occupied', holder: r.name, record: r });
         });
 
-        const allPostKeys = new Set([...postState.keys(), ...Object.keys(roleNotes||{}), ...Object.keys(postOverrides||{})]);
+        const allPostKeys = new Set([...postState.keys(),
+            ...Object.keys(roleNotes||{}).map(k => _canonicalPostKey(k)),
+            ...Object.keys(postOverrides||{}).map(k => _canonicalPostKey(k))]);
         allPostKeys.delete('||');
 
         const postRows = [...allPostKeys].map(key => {
             const parts = key.split('||');
             const post = parts[0] || '';
-            const dept = parts[1] || '';
+            const dept = parts.slice(1).join('||');
             const computed = postState.get(key) || { status: 'vacant', holder: '' };
             let status = computed.status;
-            if (postOverrides[key] === 'deleted') status = 'deleted';
+            const aliasKeys = _postRetitleAliases(key);
+            if (postOverrides[key] === 'deleted' ||
+                aliasKeys.some(k => postOverrides[k] === 'deleted')) status = 'deleted';
+            let note = (roleNotes||{})[key] || '';
+            if (!note) {
+                const notedAlias = aliasKeys.find(k => (roleNotes||{})[k]);
+                if (notedAlias) note = roleNotes[notedAlias];
+            }
             return {
                 '職位 (Post)': post,
                 '部門 (Department)': dept,
                 '狀態 (Status)': status,
                 '現任 (Holder)': status === 'occupied' ? _displayName(computed.holder) : '',
-                '崗位備註 (Remark)': (roleNotes||{})[key] || ''
+                '崗位備註 (Remark)': note
             };
         });
 
