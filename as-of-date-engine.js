@@ -26,11 +26,20 @@
 var OCCUPANCY_CACHE = {};
 var OCCUPANCY_CACHE_DATE = '';
 var MOVEMENTS_SORTED = null;
+// Cache of the retitle alias maps built from the global
+// _postRetitleLinks object (see postKey). Keyed by object identity;
+// invalidateOccupancyCache() also clears it, so an in-place mutation
+// of the link map is picked up whenever the app invalidates on a
+// link change.
+var _occupancyRetitleCacheSource = null;
+var _occupancyRetitleAlias = null;
 
 function invalidateOccupancyCache() {
   OCCUPANCY_CACHE = {};
   OCCUPANCY_CACHE_DATE = '';
   MOVEMENTS_SORTED = null;
+  _occupancyRetitleCacheSource = null;
+  _occupancyRetitleAlias = null;
 }
 
 // ---- date and sorting helpers ---------------------------------------------
@@ -127,8 +136,124 @@ function getSortedMovements() {
 
 // ---- post helpers ----------------------------------------------------------
 
+// Post-retitle links (global _postRetitleLinks, set by the app):
+//   { "OldTitle||Dept": { retitledToKey: "NewTitle||Dept", ... } }
+// A retitled post is ONE occupancy entry under its canonical (new)
+// title/dept. Matching is normalised per part (trim, lower-case,
+// collapse whitespace, mirroring validation's normalizeKey), the
+// old->new chain is followed cycle-safely, and a link may change the
+// department. The same title in a different department stays a
+// distinct post unless linked. With no links postKey is byte-identical
+// to the pre-link trim-only key, and an unlinked post keeps its own
+// recorded casing even when links exist for other posts.
+
+function _occupancyNormalizePart(value) {
+  return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function _occupancySplitKey(key) {
+  var s = String(key || '');
+  var sep = s.indexOf('||');
+  if (sep < 0) return null;
+  return [s.slice(0, sep), s.slice(sep + 2)];
+}
+
+function _occupancyKeyNorm(key) {
+  var parts = _occupancySplitKey(key);
+  if (!parts) return '';
+  var post = _occupancyNormalizePart(parts[0]);
+  var dept = _occupancyNormalizePart(parts[1]);
+  if (!post || !dept) return '';
+  return post + '||' + dept;
+}
+
+// { alias: {normOld: {norm: normNew, display: "NewTitle||Dept"}},
+//   targetDisplay: {normNew: "NewTitle||Dept"} }
+// targetDisplay lets a movement already stated under the new title
+// (any casing) land on the same canonical entry as one stated under
+// the old title. Malformed entries are skipped; first entry wins on
+// a normalised-key collision.
+function _occupancyRetitleMaps() {
+  var links = (typeof _postRetitleLinks !== 'undefined')
+    ? _postRetitleLinks : null;
+  if (!links || typeof links !== 'object') {
+    _occupancyRetitleCacheSource = null;
+    _occupancyRetitleAlias = null;
+    return null;
+  }
+  if (_occupancyRetitleCacheSource === links && _occupancyRetitleAlias) {
+    return _occupancyRetitleAlias;
+  }
+
+  var alias = {};
+  var targetDisplay = {};
+  Object.keys(links).forEach(function(oldKey) {
+    var entry = links[oldKey];
+    var target = typeof entry === 'string'
+      ? entry : (entry && entry.retitledToKey);
+    var oldParts = _occupancySplitKey(oldKey);
+    var newParts = _occupancySplitKey(target);
+    if (!oldParts || !newParts) return;
+    var fromPost = _occupancyNormalizePart(oldParts[0]);
+    var fromDept = _occupancyNormalizePart(oldParts[1]);
+    var toPost = _occupancyNormalizePart(newParts[0]);
+    var toDept = _occupancyNormalizePart(newParts[1]);
+    if (!fromPost || !fromDept || !toPost || !toDept) return;
+    var from = fromPost + '||' + fromDept;
+    var to = toPost + '||' + toDept;
+    var display = String(newParts[0]).trim() + '||' +
+      String(newParts[1]).trim();
+    if (alias[from] === undefined) {
+      alias[from] = { norm: to, display: display };
+    }
+    if (targetDisplay[to] === undefined) targetDisplay[to] = display;
+  });
+
+  _occupancyRetitleCacheSource = links;
+  _occupancyRetitleAlias = { alias: alias, targetDisplay: targetDisplay };
+  return _occupancyRetitleAlias;
+}
+
+function _occupancyCanonicalNorm(norm, maps) {
+  var path = [];
+  var current = norm;
+  while (maps && maps.alias[current] !== undefined) {
+    var seenAt = path.indexOf(current);
+    if (seenAt >= 0) {
+      // Cycle (e.g. A->B->A): every member canonicalises to the
+      // lexicographically smallest member, so they share one entry.
+      return path.slice(seenAt).sort()[0];
+    }
+    path.push(current);
+    current = maps.alias[current].norm;
+  }
+  return current;
+}
+
 function postKey(post, dept) {
-  return String(post || '').trim() + '||' + String(dept || '').trim();
+  var rawKey = String(post || '').trim() + '||' + String(dept || '').trim();
+  var maps = _occupancyRetitleMaps();
+  if (!maps) return rawKey;
+  var normPost = _occupancyNormalizePart(post);
+  var normDept = _occupancyNormalizePart(dept);
+  if (!normPost || !normDept) return rawKey;
+  var norm = normPost + '||' + normDept;
+  if (maps.alias[norm] === undefined &&
+      maps.targetDisplay[norm] === undefined) {
+    return rawKey;
+  }
+  var finalNorm = _occupancyCanonicalNorm(norm, maps);
+  return maps.targetDisplay[finalNorm] || rawKey;
+}
+
+// Canonicalise an existing "Title||Dept" key string. With no retitle
+// links the key is returned exactly as passed.
+function _occupancyCanonicalKeyString(key) {
+  var maps = _occupancyRetitleMaps();
+  if (!maps || !Object.keys(maps.alias).length) return key;
+  var parts = _occupancySplitKey(key);
+  if (!parts) return key;
+  return postKey(parts[0], parts[1]);
 }
 
 function getPostPair(movement, direction) {
@@ -163,12 +288,42 @@ function getCurrentOverrideStatus(key, selectedDateKey) {
     return '';
   }
 
-  if (
-    typeof postOverrides !== 'undefined' &&
-    postOverrides &&
-    postOverrides[key] === 'deleted'
-  ) {
+  if (typeof postOverrides === 'undefined' || !postOverrides) {
+    return '';
+  }
+
+  var maps = _occupancyRetitleMaps();
+  var hasLinks = !!(maps && Object.keys(maps.alias).length);
+  var keyNorm = hasLinks ? _occupancyKeyNorm(key) : '';
+
+  // An obsolete override recorded under a retitled post's OLD key
+  // must not hide the canonical (new-title) entry: only the
+  // canonical key's own override applies.
+  if (keyNorm && _occupancyCanonicalNorm(keyNorm, maps) !== keyNorm) {
+    return '';
+  }
+
+  if (postOverrides[key] === 'deleted') {
     return 'deleted';
+  }
+
+  if (hasLinks && keyNorm &&
+      !Object.prototype.hasOwnProperty.call(postOverrides, key)) {
+    // Canonical key's override stored under a casing/whitespace
+    // variant of the canonical title/dept still applies; an
+    // old-title override (canonical norm differs) never does.
+    for (var overrideKey in postOverrides) {
+      if (!Object.prototype.hasOwnProperty.call(postOverrides, overrideKey)) {
+        continue;
+      }
+      if (postOverrides[overrideKey] !== 'deleted') continue;
+      var overrideNorm = _occupancyKeyNorm(overrideKey);
+      if (overrideNorm !== keyNorm) continue;
+      if (_occupancyCanonicalNorm(overrideNorm, maps) !== overrideNorm) {
+        continue;
+      }
+      return 'deleted';
+    }
   }
 
   return '';
@@ -176,13 +331,16 @@ function getCurrentOverrideStatus(key, selectedDateKey) {
 
 function ensureEntry(state, key, movement, selectedDateKey) {
   if (!state[key]) {
-    var parts = key.split('||');
+    // key is canonical (postKey), so title/dept shown are the new
+    // title/dept for a retitled post. Split on the first '||' so a
+    // department containing '||' is not truncated.
+    var sep = key.indexOf('||');
     var isObsolete = getCurrentOverrideStatus(key, selectedDateKey) === 'deleted';
 
     state[key] = {
       postKey: key,
-      postTitle: parts[0] || '',
-      deptName: parts[1] || '',
+      postTitle: sep >= 0 ? key.slice(0, sep) : key,
+      deptName: sep >= 0 ? key.slice(sep + 2) : '',
       substantiveHolder: null,
       actingHolder: null,
       futureIncoming: null,
@@ -384,8 +542,22 @@ function getOccupancySnapshot(asOfDate) {
     /*
      * The source post is vacated only when the moving person is its
      * recorded substantive or acting holder.
+     *
+     * Exception: a retitle/redeployment/cease-acting movement whose
+     * from- and to-posts are the same canonical post (old title ->
+     * new title of one retitled post) appoints nobody new and must
+     * not vacate the holder appointed under the old title; they
+     * remain holder of the canonical entry until an out-movement
+     * stated under either title. (Cease-acting still removes the
+     * acting holder in its own branch below.)
      */
-    if (fromKey) {
+    var isSameCanonicalPost = !!fromKey && fromKey === toKey;
+    var skipFromVacate = isSameCanonicalPost && (
+      remarkType === 'retitled' ||
+      remarkType === 'redeployed' ||
+      remarkType === 'cease-acting'
+    );
+    if (fromKey && !skipFromVacate) {
       var fromEntry = ensureEntry(
         state,
         fromKey,
@@ -567,6 +739,22 @@ function getOccupancySnapshot(asOfDate) {
     typeof postOverrides !== 'undefined' &&
     postOverrides
   ) {
+    /*
+     * Retitle links: an override recorded under a post's OLD key
+     * neither hides the canonical entry nor creates a separate
+     * old-title entry; only the canonical key's own override
+     * (any casing variant of it) applies, to the canonical entry.
+     * This also keeps department/occupancy summaries counting the
+     * retitled post once, under its canonical title/dept. When both
+     * the exact canonical key and a casing variant carry overrides,
+     * the exact key wins (applied last), matching
+     * getCurrentOverrideStatus().
+     */
+    var overrideEntries = [];
+    var retitleMaps = _occupancyRetitleMaps();
+    var hasRetitleLinks = !!(
+      retitleMaps && Object.keys(retitleMaps.alias).length
+    );
     for (var overrideKey in postOverrides) {
       if (
         !Object.prototype.hasOwnProperty.call(
@@ -577,23 +765,48 @@ function getOccupancySnapshot(asOfDate) {
         continue;
       }
 
-      if (!state[overrideKey]) {
+      var effectiveKey = overrideKey;
+      if (hasRetitleLinks) {
+        var overrideNorm = _occupancyKeyNorm(overrideKey);
+        if (overrideNorm) {
+          if (_occupancyCanonicalNorm(overrideNorm, retitleMaps) !==
+              overrideNorm) {
+            continue;
+          }
+          effectiveKey = _occupancyCanonicalKeyString(overrideKey);
+        }
+      }
+      overrideEntries.push({
+        overrideKey: overrideKey,
+        effectiveKey: effectiveKey,
+        exact: overrideKey === effectiveKey
+      });
+    }
+    overrideEntries.sort(function(a, b) {
+      return (a.exact ? 1 : 0) - (b.exact ? 1 : 0);
+    });
+
+    for (var o = 0; o < overrideEntries.length; o++) {
+      var entryKey = overrideEntries[o].overrideKey;
+      var stateKey = overrideEntries[o].effectiveKey;
+
+      if (!state[stateKey]) {
         ensureEntry(
           state,
-          overrideKey,
+          stateKey,
           null,
           selectedDateKey
         );
       }
 
-      if (postOverrides[overrideKey] === 'deleted') {
-        state[overrideKey].isObsolete = true;
-        state[overrideKey].isVacant = false;
-        state[overrideKey].substantiveHolder = null;
-        state[overrideKey].actingHolder = null;
+      if (postOverrides[entryKey] === 'deleted') {
+        state[stateKey].isObsolete = true;
+        state[stateKey].isVacant = false;
+        state[stateKey].substantiveHolder = null;
+        state[stateKey].actingHolder = null;
       } else {
-        state[overrideKey].isObsolete = false;
-        refreshVacancy(state[overrideKey]);
+        state[stateKey].isObsolete = false;
+        refreshVacancy(state[stateKey]);
       }
     }
   }
@@ -641,14 +854,18 @@ function getFutureEffectiveMovements() {
 function getPostTimeline(targetPostKey) {
   var movements = getSortedMovements();
   var timeline = [];
+  // A timeline asked for under the old title returns the canonical
+  // post's movements (stated under either title); each entry still
+  // shows the movement's original from/to title and dept strings.
+  var canonicalTargetKey = _occupancyCanonicalKeyString(targetPostKey);
 
   for (var i = 0; i < movements.length; i++) {
     var movement = movements[i];
     var fromPair = getPostPair(movement, 'from');
     var toPair = getPostPair(movement, 'to');
 
-    var isSource = fromPair && fromPair.key === targetPostKey;
-    var isDestination = toPair && toPair.key === targetPostKey;
+    var isSource = fromPair && fromPair.key === canonicalTargetKey;
+    var isDestination = toPair && toPair.key === canonicalTargetKey;
 
     if (!isSource && !isDestination) {
       continue;
