@@ -1000,7 +1000,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.12-post-retitle');
+  assert.strictEqual(ping.version, '3.13-post-identity');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1715,7 +1715,7 @@ test('ID backfill: blank/duplicate IDs in all masters get UUIDs, idempotent', ()
   assert.deepStrictEqual(mov.getDataRange().getValues().slice(1).map((r) => r[0]), ids);
   // Ping reports the new version.
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.12-post-retitle');
+  assert.strictEqual(ping.version, '3.13-post-identity');
 });
 
 test('busy: readable trigger skips when lock held, keeps dirty flag, tryLock(0)', () => {
@@ -1840,7 +1840,7 @@ test('departure migration: legacy fake-post rows converted, idempotent, revision
   const mig2 = sandbox.migrateToSchemaV3_();
   assert.strictEqual(mig2.departuresConverted, 0);
   assert.strictEqual(parseInt(scriptProperties.WORKBOOK_REVISION, 10), revBefore + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.12-post-retitle');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.13-post-identity');
 });
 
 test('departure applyOps: type/reason patch stored, destination cleared server-side', () => {
@@ -1982,7 +1982,7 @@ test('records-reconcile: compare matching, delta distribution, ambiguous skip, i
   assert.strictEqual(again.success, true);
   assert.strictEqual(again.changed, 0);
   assert.strictEqual(again.revision, rev + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.12-post-retitle');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.13-post-identity');
 });
 
 test('records-reconcile: missing Records tab and header mismatch are clear errors', () => {
@@ -2029,7 +2029,7 @@ test('validation dismissal: link op stored, canonical returns it, un-ignore/re-i
   canonical = get(sandbox, { mode: 'canonical' });
   assert.ok(canonical.validationDismissals['m0|C07|abc123'],
     'dismissal survives restore link rebuild');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.12-post-retitle');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.13-post-identity');
 });
 
 test('post retitle: link stored, canonical returns it, cycle rejected, unlink/resurrect, restore preserves', () => {
@@ -2066,5 +2066,129 @@ test('post retitle: link stored, canonical returns it, cycle rejected, unlink/re
   assert.deepStrictEqual(r4.conflicts, [], JSON.stringify(r4));
   canonical = get(sandbox, { mode: 'canonical' });
   assert.ok(canonical.postRetitleLinks[oldKey], 're-link resurrects');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.12-post-retitle');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.13-post-identity');
+});
+
+test('post identity: readable sheets merge variants; punct retitle no-op; duplicate post guard', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  const mov = (id, name, fp, fd, tp, td, date, pn) => [
+    id, name, fp, fd, tp, td, date, pn, 'general', '[]', 'Posting',
+    'person-' + id, '', '', '', '', 'notice-' + id, 'manual', 'unreviewed',
+    'ok', '[]', 'FALSE', 'FALSE', 'FALSE', '', ''];
+  const postRow = (id, title, dept, note, holder) => [
+    id, title, dept, 'OTHER', 'active', note, holder, '', '', ''];
+  const seed = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'restoreSnapshot',
+    confirm: 'RESTORE', baseRevision: 0,
+    sheets: {
+      Movements: [MOV_HEADERS.slice(),
+        mov('m1', 'AAA One', '', '', 'ASO(A1)', 'GLD', '2022-01-01', '1/2022'),
+        mov('m2', 'AAA One', 'ASO(A)1', 'GLD', 'SO(X)', 'GLD', '2024-04-01', '2/2024'),
+        mov('m3', 'BBB Two', '', '', 'ASO(A)1', 'GLD', '2024-04-01', '2/2024'),
+        mov('m4', 'CCC Three', '', '', 'SO', 'PlanD', '2023-01-01', '3/2023'),
+        mov('m5', 'CCC Three', 'SO', 'Plan D', 'SO(Y)', 'GLD', '2024-04-01', '2/2024'),
+        mov('m6', 'DDD Four', '', '', 'SO', 'Plan D', '2024-04-01', '2/2024')],
+      Posts: [
+        ['Post ID','Post Title','Department','Rank Group','Status','Role Note','Current Holder','Current Since','Created At','Updated At'],
+        postRow('p1', 'ASO(A1)', 'GLD', 'kept note', 'AAA One'),
+        postRow('p2', 'ASO(A)1', 'GLD', '', 'BBB Two'),
+        postRow('p3', 'SO', 'PlanD', '', 'CCC Three'),
+        postRow('p4', 'SO', 'Plan D', '', 'DDD Four'),
+        postRow('p5', 'SO(X)', 'GLD', '', 'AAA One'),
+        postRow('p6', 'SO(Y)', 'GLD', '', 'CCC Three')]
+    } });
+  assert.strictEqual(seed.success, true, JSON.stringify(seed));
+  get(sandbox, { mode: 'full' }); // regenerates dirty readables
+  const cur = ss.getSheetByName('Current View').getDataRange().getValues();
+  const aso = cur.filter((r) => /^ASO/.test(String(r[0])));
+  assert.strictEqual(aso.length, 1, 'one merged Current View entry: ' + JSON.stringify(cur));
+  assert.strictEqual(aso[0][0], 'ASO(A)1', 'most recent spelling displayed');
+  assert.strictEqual(aso[0][2], 'BBB Two', 'successor holds merged post');
+  assert.ok(String(aso[0][10]).includes('kept note'),
+    'role note from variant row retained');
+  const plan = cur.filter((r) => r[0] === 'SO' && /Plan/.test(String(r[1])));
+  assert.strictEqual(plan.length, 1, 'department spacing variants one entry');
+  assert.strictEqual(plan[0][1], 'Plan D');
+  assert.strictEqual(plan[0][2], 'DDD Four');
+  const dept = ss.getSheetByName('Department Summary').getDataRange().getValues();
+  const planDept = dept.filter((r) => /Plan/.test(String(r[0])));
+  assert.strictEqual(planDept.length, 1, 'department summary not split by spacing');
+  assert.strictEqual(planDept[0][1], 1, 'variant posts counted once');
+  const gld = dept.find((r) => r[0] === 'GLD');
+  assert.strictEqual(gld[1], 3, 'ASO variants + SO(X) + SO(Y) = 3 posts');
+
+  // Punctuation-only retitle: applied no-op, never stored, no cycle error.
+  const punctId = 'post-retitle|' + encodeURIComponent('ASO(A1)||GLD') +
+    '|' + encodeURIComponent('ASO(A)1||GLD');
+  const punct = applyOps(sandbox, 'punct-retitle', [
+    { opId: 'pr1', entityType: 'link', entityId: punctId, kind: 'upsert',
+      baseVersion: 0,
+      patch: { Kind: 'post-retitle', FromId: 'ASO(A1)||GLD',
+        ToId: 'ASO(A)1||GLD', EffectiveDate: '' } }]);
+  assert.deepStrictEqual(punct.conflicts, [], JSON.stringify(punct));
+  assert.strictEqual(punct.applied[0].noop, true);
+  let canonical = get(sandbox, { mode: 'canonical' });
+  assert.ok(!canonical.postRetitleLinks['ASO(A1)||GLD'],
+    'punctuation-only link not stored');
+
+  // Duplicate post create under a spelling variant conflicts, no new row.
+  const postsBefore = ss.getSheetByName('Posts').getDataRange().getValues().length;
+  const dup = applyOps(sandbox, 'dup-post', [
+    { opId: 'dp1', entityType: 'post', entityId: 'p-new', kind: 'upsert',
+      baseVersion: 0,
+      patch: { 'Post Title': 'ASO (A1)', Department: 'GLD',
+        Status: 'active', 'Role Note': '' } }]);
+  assert.strictEqual(dup.conflicts.length, 1, JSON.stringify(dup));
+  assert.strictEqual(dup.conflicts[0].reason, 'identity-exists');
+  assert.strictEqual(
+    ss.getSheetByName('Posts').getDataRange().getValues().length, postsBefore,
+    'no duplicate variant Posts row created');
+
+  // Genuine rename still stored; cycle through a spelling variant rejected.
+  const oldKey = 'ASO(Judiciary)||JUD', newKey = 'ASO(Jud)||JUD';
+  const linkId = 'post-retitle|' + encodeURIComponent(oldKey) + '|' +
+    encodeURIComponent(newKey);
+  const linked = applyOps(sandbox, 'genuine-retitle', [
+    { opId: 'gr1', entityType: 'link', entityId: linkId, kind: 'upsert',
+      baseVersion: 0,
+      patch: { Kind: 'post-retitle', FromId: oldKey, ToId: newKey,
+        EffectiveDate: '' } }]);
+  assert.deepStrictEqual(linked.conflicts, [], JSON.stringify(linked));
+  const cycleFrom = 'ASO (Jud)||JUD', cycleTo = 'ASO(Judiciary)||JUD';
+  const cycleId = 'post-retitle|' + encodeURIComponent(cycleFrom) + '|' +
+    encodeURIComponent(cycleTo);
+  const cycle = applyOps(sandbox, 'variant-cycle', [
+    { opId: 'vc1', entityType: 'link', entityId: cycleId, kind: 'upsert',
+      baseVersion: 0,
+      patch: { Kind: 'post-retitle', FromId: cycleFrom, ToId: cycleTo,
+        EffectiveDate: '' } }]);
+  assert.strictEqual(cycle.conflicts.length, 1, JSON.stringify(cycle));
+  assert.strictEqual(cycle.conflicts[0].reason, 'post-retitle-cycle');
+  canonical = get(sandbox, { mode: 'canonical' });
+  assert.strictEqual(canonical.postRetitleLinks[oldKey].retitledToKey, newKey);
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.13-post-identity');
+});
+
+test('post identity: Current View holder fallback merges variant Posts rows', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  const seed = post(sandbox, {
+    pwd: 'XXXX', schemaVersion: 3, action: 'restoreSnapshot',
+    confirm: 'RESTORE', baseRevision: 0,
+    sheets: {
+      Movements: [MOV_HEADERS.slice()],
+      Posts: [
+        ['Post ID','Post Title','Department','Rank Group','Status','Role Note','Current Holder','Current Since','Created At','Updated At'],
+        ['p1', 'ASO(A1)', 'GLD', 'OTHER', 'active', '', '', '', '', ''],
+        ['p2', 'ASO(A)1', 'GLD', 'OTHER', 'active', 'note', 'BBB Two', '01.04.2024', '', '']]
+    } });
+  assert.strictEqual(seed.success, true, JSON.stringify(seed));
+  get(sandbox, { mode: 'full' });
+  const cur = ss.getSheetByName('Current View').getDataRange().getValues()
+    .filter((r) => /^ASO/.test(String(r[0])));
+  assert.strictEqual(cur.length, 1, JSON.stringify(cur));
+  assert.strictEqual(cur[0][2], 'BBB Two',
+    'holder stored on variant row shows when movements say nothing');
+  assert.strictEqual(cur[0][4], 'Occupied');
 });
