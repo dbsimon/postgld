@@ -414,8 +414,11 @@ function _validationRemarkType(rec) {
 
 // What kind of appointment a movement represents, mirroring the C07 /
 // as-of-date model: acting appointments sit alongside a substantive
-// holding, and no-pay-leave / transfer-out / retitled / redeployed /
-// cease-acting rows appoint nobody to their destination. C02/C03 used
+// holding, and no-pay-leave / transfer-out / cease-acting rows appoint
+// nobody to their destination. Retitled / redeployed rows DO appoint
+// the named incumbent to the destination under its new title / home
+// (acting only when the remark says continue acting) — counting them
+// as 'none' left every retitled post vacant in occupancy. C02/C03 used
 // to ignore this and counted every destination as a substantive
 // holding, so e.g. a cease-acting row plus a same-day successor, or an
 // acting appointment alongside a substantive post, errored as a
@@ -424,8 +427,11 @@ function _validationAppointmentKind(rec) {
   if (valIsDeparture(rec)) return 'none';
   var t = _validationRemarkType(rec);
   if (t === 'acting' || t === 'continue-acting' || t === 'fill-temporary-post') return 'acting';
-  if (t === 'no-pay-leave' || t === 'transfer-out' || t === 'retitled' ||
-      t === 'redeployed' || t === 'cease-acting') return 'none';
+  if (t === 'retitled' || t === 'redeployed') {
+    return /\b(?:continue|continues|continuing)\s+acting\b|\bto\s+act\b|\bacting\s+as\b/i
+      .test(rec.remark || '') ? 'acting' : 'substantive';
+  }
+  if (t === 'no-pay-leave' || t === 'transfer-out' || t === 'cease-acting') return 'none';
   if (t === 'attachment') return 'attachment';
   return 'substantive';
 }
