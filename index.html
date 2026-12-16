@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Posting Manager</title>
     <link rel="preconnect" href="https://cdn.tailwindcss.com" crossorigin>
-    <link rel="stylesheet" href="styles.css?v=3b-20261214">
+    <link rel="stylesheet" href="styles.css?v=3r-20261216">
 </head>
 <body class="bg-slate-50 min-h-screen" style="overflow:hidden">
 
@@ -371,6 +371,20 @@
                                 <textarea id="selectionRemarkInput" rows="3" class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none" placeholder="可輸入聯絡提示或崗位備註..."></textarea>
                                 <button onclick="saveSelectionRemark()" class="w-full bg-amber-50 hover:bg-amber-100 text-amber-700 text-xs font-bold py-2 rounded-lg transition-all border border-amber-200 mb-2">保存資料</button>
                                 <button id="toggleDeletePostBtn" onclick="togglePostDeletion()" class="hidden w-full bg-red-50 hover:bg-red-100 text-red-600 text-xs font-bold py-2 rounded-lg transition-all border border-red-200">將此崗位標記為「已撤銷」 (Mark as Obsolete)</button>
+                                <div id="postRetitlePanel" class="hidden mt-3 pt-3 border-t border-slate-100 space-y-2">
+                                    <p class="text-xs font-bold text-slate-500 uppercase tracking-widest">崗位改名連結 (Post Retitle)</p>
+                                    <p id="postRetitleCurrent" class="text-[11px] text-slate-500 leading-relaxed"></p>
+                                    <label class="block text-xs font-bold text-slate-500" for="postRetitleOldInput">舊崗位 (Old post)</label>
+                                    <input type="text" id="postRetitleOldInput" list="postRetitlePostOptions" class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none" placeholder="舊名稱 || 部門">
+                                    <label class="block text-xs font-bold text-slate-500" for="postRetitleNewInput">新崗位 (New post)</label>
+                                    <input type="text" id="postRetitleNewInput" list="postRetitlePostOptions" class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none" placeholder="搜尋已知崗位，或輸入新名稱">
+                                    <datalist id="postRetitlePostOptions"></datalist>
+                                    <label class="block text-xs font-bold text-slate-500" for="postRetitleEffectiveDate">改名生效日期（可選）</label>
+                                    <input type="date" id="postRetitleEffectiveDate" class="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none">
+                                    <button type="button" onclick="linkPostRetitle()" class="w-full bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold py-2 rounded-lg transition-all border border-indigo-200">連結改名 (Link Retitle)</button>
+                                    <p class="text-[10px] text-slate-400 leading-relaxed">連結後，舊名稱的歷史與現職將併入新名稱顯示；調動紀錄的原有名稱不會被改寫。</p>
+                                    <div id="postRetitleLinksList" class="space-y-1"></div>
+                                </div>
                             </div>
 
                             <!-- Admin Supersession Panel -->
@@ -635,7 +649,7 @@
         </div>
     </div>
 
-    <script src="login-bootstrap.js?v=3q-20261216"></script>
+    <script src="login-bootstrap.js?v=3r-20261216"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
