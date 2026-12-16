@@ -2492,6 +2492,65 @@
     return stored === remote ? 'match' : 'drift';
   }
 
+  // ---- 現任 avatar grid: rank parsing + dept/rank filters (pure) ----
+  // Rank = leading letters of the post title, exact-prefix matched
+  // longest-first so SSO/CSO/PSO never collapse into SO, and a bare
+  // C only counts when it stands alone (C, C(GLD), C1) — CSD is 其他.
+  var CURRENT_RANKS = ['C', 'PSO', 'CSO', 'SSO', 'SO', 'ASO'];
+  var CURRENT_RANK_OTHER = '其他';
+  function postRankOf(postTitle) {
+    var t = String(postTitle || '').trim().toUpperCase();
+    var m = t.match(/^(PSO|CSO|SSO|ASO|SO|C)(?=$|[\s(\d\-\/])/);
+    return m ? m[1] : CURRENT_RANK_OTHER;
+  }
+  // rows: current-register rows ({to_post, to_dept, ...}).
+  // filters: {depts: [..], ranks: [..]} — empty array = no restriction;
+  // dept AND rank combine (AND), matching the search box behaviour.
+  function filterCurrentRows(rows, filters) {
+    var depts = (filters && filters.depts) || [];
+    var ranks = (filters && filters.ranks) || [];
+    if (!depts.length && !ranks.length) return (rows || []).slice();
+    return (rows || []).filter(function(r) {
+      if (depts.length && depts.indexOf(String(r.to_dept || '')) < 0) return false;
+      if (ranks.length && ranks.indexOf(postRankOf(r.to_post)) < 0) return false;
+      return true;
+    });
+  }
+  // Group rows by department for the avatar grid: departments A→Z
+  // (blank last), tiles seniority-first (C → ASO → 其他), then post,
+  // then holder name; vacant/obsolete sink within their rank.
+  function groupCurrentRowsByDept(rows) {
+    var rankOrder = {};
+    CURRENT_RANKS.forEach(function(r, i) { rankOrder[r] = i; });
+    rankOrder[CURRENT_RANK_OTHER] = CURRENT_RANKS.length;
+    var byDept = {};
+    var depts = [];
+    (rows || []).forEach(function(r) {
+      var dept = String(r.to_dept || '');
+      if (!byDept[dept]) { byDept[dept] = []; depts.push(dept); }
+      byDept[dept].push(r);
+    });
+    depts.sort(function(a, b) {
+      if (!a) return 1;
+      if (!b) return -1;
+      return a.localeCompare(b, 'en');
+    });
+    return depts.map(function(dept) {
+      var tiles = byDept[dept].slice().sort(function(a, b) {
+        var ra = rankOrder[postRankOf(a.to_post)];
+        var rb = rankOrder[postRankOf(b.to_post)];
+        if (ra !== rb) return ra - rb;
+        var pa = String(a.to_post || ''), pb = String(b.to_post || '');
+        if (pa !== pb) return pa.localeCompare(pb, 'en');
+        var va = (a.isVacant || a.isDeleted) ? 1 : 0;
+        var vb = (b.isVacant || b.isDeleted) ? 1 : 0;
+        if (va !== vb) return va - vb;
+        return String(a.name || '').localeCompare(String(b.name || ''), 'en');
+      });
+      return { dept: dept, rows: tiles };
+    });
+  }
+
   var api = {
     stripTitlePrefix: stripTitlePrefix,
     barePersonName: barePersonName,
@@ -2557,6 +2616,11 @@
     busyExhaustedMessage: busyExhaustedMessage,
     retryOnBusy: retryOnBusy,
     syncHashState: syncHashState,
+    CURRENT_RANKS: CURRENT_RANKS,
+    CURRENT_RANK_OTHER: CURRENT_RANK_OTHER,
+    postRankOf: postRankOf,
+    filterCurrentRows: filterCurrentRows,
+    groupCurrentRowsByDept: groupCurrentRowsByDept,
     METADATA_CATEGORIES: METADATA_CATEGORIES
   };
 
