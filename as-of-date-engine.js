@@ -1,8 +1,13 @@
 // ==========================================================================
 // Posting Manager — As-Of-Date Occupancy Engine
 // ==========================================================================
-// Reconstructs post occupancy at any selected date by replaying active
-// posting movements chronologically.
+// Reconstructs post occupancy at any selected date: the holder of a
+// post is ALWAYS the person of the latest LANDING movement into it
+// with effective date <= the selected date (Puk's rule, 2026-12-17).
+// Leaving / departure / out records never vacate a post in this view,
+// and earlier landers without a leave record are simply superseded
+// by the latest landing. A post is vacant only when no landing into
+// it exists on or before the selected date.
 //
 // Dependencies, loaded before this file:
 //   - data-model-4.js
@@ -434,97 +439,49 @@ function refreshVacancy(entry) {
     !entry.actingHolder;
 }
 
-function removeSubstantiveHolder(entry, personId) {
-  if (
-    entry.substantiveHolder &&
-    entry.substantiveHolder.personId === personId
-  ) {
+// Latest-landing assignment: the newest landing movement for a post
+// replaces whatever holder was there, of either kind. No person-level
+// bookkeeping: a person who is the latest lander of several posts
+// holds all of them in this view.
+function assignLatestLanding(entry, holder, movement, kind) {
+  if (kind === 'acting') {
+    holder.actingType = holder.actingType || 'acting';
+    entry.actingHolder = holder;
     entry.substantiveHolder = null;
-    refreshVacancy(entry);
-  }
-}
-
-function removeActingHolder(entry, personId) {
-  if (
-    entry.actingHolder &&
-    entry.actingHolder.personId === personId
-  ) {
-    entry.actingHolder = null;
-    refreshVacancy(entry);
-  }
-}
-
-function assignSubstantiveHolder(
-  state,
-  substantivePostByPerson,
-  destinationKey,
-  entry,
-  holder,
-  movement
-) {
-  var personId = holder.personId;
-  var previousKey = substantivePostByPerson[personId];
-
-  /*
-   * A person holds only one substantive post. A later substantive posting
-   * automatically vacates their earlier substantive post.
-   */
-  if (
-    previousKey &&
-    previousKey !== destinationKey &&
-    state[previousKey]
-  ) {
-    removeSubstantiveHolder(state[previousKey], personId);
-  }
-
-  entry.substantiveHolder = holder;
-  entry.isVacant = false;
-  entry.heldSince = movement.effectiveDate || '';
-
-  /*
-   * The substantive appointment supersedes the person's acting appointment
-   * only when both appointments are for the same post.
-   */
-  if (
-    entry.actingHolder &&
-    entry.actingHolder.personId === personId
-  ) {
+  } else {
+    if (kind === 'attachment') holder.onAttachment = true;
+    entry.substantiveHolder = holder;
     entry.actingHolder = null;
   }
-
-  substantivePostByPerson[personId] = destinationKey;
-}
-
-function assignActingHolder(
-  state,
-  actingPostByPerson,
-  destinationKey,
-  entry,
-  holder,
-  movement,
-  actingType
-) {
-  var personId = holder.personId;
-  var previousKey = actingPostByPerson[personId];
-
-  /*
-   * A person holds one acting appointment at a time. Their substantive
-   * appointment remains untouched.
-   */
-  if (
-    previousKey &&
-    previousKey !== destinationKey &&
-    state[previousKey]
-  ) {
-    removeActingHolder(state[previousKey], personId);
-  }
-
-  holder.actingType = actingType;
-  entry.actingHolder = holder;
   entry.isVacant = false;
   entry.heldSince = movement.effectiveDate || '';
+  entry.lastMovement = movement;
+}
 
-  actingPostByPerson[personId] = destinationKey;
+// Landing classification, mirroring validation's appointment kind
+// (validation tenure logic itself is unchanged): substantive /
+// acting / attachment appointments land; departure, transfer-out,
+// no-pay-leave and same-post cease-acting appoint nobody.
+function _landingKind(movement, fromKey, toKey) {
+  if (!toKey) return '';
+  var remarkType = String(
+    movement.parsedRemarkType || 'general').toLowerCase();
+  if (remarkType === 'acting' ||
+      remarkType === 'continue-acting' ||
+      remarkType === 'fill-temporary-post') return 'acting';
+  if (remarkType === 'retitled' || remarkType === 'redeployed') {
+    return /\b(?:continue|continues|continuing)\s+acting\b|\bto\s+act\b|\bacting\s+as\b/i
+      .test(movement.remark || '') ? 'acting' : 'substantive';
+  }
+  if (remarkType === 'cease-acting') {
+    // From = acting post given up, to = substantive post taken up;
+    // same canonical post only ends the acting assignment.
+    return fromKey === toKey ? '' : 'substantive';
+  }
+  if (remarkType === 'no-pay-leave' ||
+      remarkType === 'transfer-out') return '';
+  if (remarkType === 'attachment') return 'attachment';
+  return 'substantive';
 }
 
 // ---- snapshot replay ------------------------------------------------------
@@ -546,18 +503,16 @@ function getOccupancySnapshot(asOfDate) {
     movements, selectedDateKey);
 
   /*
-   * Tracks each person's currently held substantive and acting appointments.
+   * Latest landing wins. Movements are sorted by effective date,
+   * then PN (year, then number), then updated/created time; a full
+   * tie keeps source order and the later record in that order is
+   * the latest landing. Only landing movements at or before the
+   * selected date assign a holder; leaving/departure/out records
+   * are ignored entirely here.
    */
-  var substantivePostByPerson = {};
-  var actingPostByPerson = {};
-
   for (var i = 0; i < movements.length; i++) {
     var movement = movements[i];
     var movementDateKey = movement.effectiveDateKey || '';
-
-    /*
-     * Future movements do not exist in a historical snapshot.
-     */
     if (
       !/^\d{8}$/.test(movementDateKey) ||
       movementDateKey > selectedDateKey
@@ -566,211 +521,29 @@ function getOccupancySnapshot(asOfDate) {
     }
 
     var fromPair = getPostPair(movement, 'from');
-    // Departure movements vacate the from-post and appoint nobody:
-    // never a destination holder, never futureIncoming.
+    // Departure movements appoint nobody: destination blank, and a
+    // legacy fake destination (Retirement/Resignation) is not a post.
     var toPair = movement.movementType === 'Departure'
       ? null : getPostPair(movement, 'to');
-
     var fromKey = fromPair ? fromPair.key : '';
     var toKey = toPair ? toPair.key : '';
 
-    var remarkType = String(
-      movement.parsedRemarkType || 'general'
-    ).toLowerCase();
-
-    /*
-     * No-pay leave does not change substantive post ownership. A later
-     * substantive posting or an appointment of another person will update
-     * the holding through its own movement.
-     */
-    if (
-      remarkType === 'no-pay-leave' &&
-      (!toKey || toKey === fromKey)
-    ) {
-      continue;
-    }
-
-    /*
-     * The source post is vacated only when the moving person is its
-     * recorded substantive or acting holder.
-     *
-     * Exception: a retitle/redeployment/cease-acting movement whose
-     * from- and to-posts are the same canonical post (old title ->
-     * new title of one retitled post) appoints nobody new and must
-     * not vacate the holder appointed under the old title; they
-     * remain holder of the canonical entry until an out-movement
-     * stated under either title. (Cease-acting still removes the
-     * acting holder in its own branch below.)
-     */
-    var isSameCanonicalPost = !!fromKey && fromKey === toKey;
-    var skipFromVacate = isSameCanonicalPost && (
-      remarkType === 'retitled' ||
-      remarkType === 'redeployed' ||
-      remarkType === 'cease-acting'
-    );
-    if (fromKey && !skipFromVacate) {
-      var fromEntry = ensureEntry(
-        state,
-        fromKey,
-        movement,
-        selectedDateKey,
-        displaySpellings[fromKey]
-      );
-
-      removeSubstantiveHolder(fromEntry, movement.personId);
-      removeActingHolder(fromEntry, movement.personId);
-
-      if (substantivePostByPerson[movement.personId] === fromKey) {
-        delete substantivePostByPerson[movement.personId];
-      }
-
-      if (actingPostByPerson[movement.personId] === fromKey) {
-        delete actingPostByPerson[movement.personId];
-      }
-    }
-
-    /*
-     * A departure-only movement has no destination appointment.
-     */
-    if (!toKey) {
-      continue;
-    }
+    var kind = _landingKind(movement, fromKey, toKey);
+    if (!kind) continue;
 
     var entry = ensureEntry(
-      state,
-      toKey,
-      movement,
-      selectedDateKey,
-      displaySpellings[toKey]
-    );
-
+      state, toKey, movement, selectedDateKey,
+      displaySpellings[toKey]);
     var holder = holderFromMovement(movement);
-
-    /*
-     * Retitling and redeployment carry the named incumbent into the
-     * post under its new title / in its new home: the movement IS
-     * their appointment to the destination (e.g. PSO(SV) -> PSO(Audit)
-     * 'Post retitled', PN 14/2025). Treating it as metadata-only
-     * vacated the from-post and appointed nobody, so every retitled
-     * post showed Vacant. 'To continue acting ... and post retitled'
-     * keeps the acting appointment; otherwise substantive.
-     */
-    if (
-      remarkType === 'retitled' ||
-      remarkType === 'redeployed'
-    ) {
-      if (/\b(?:continue|continues|continuing)\s+acting\b|\bto\s+act\b|\bacting\s+as\b/i
-          .test(movement.remark || '')) {
-        assignActingHolder(
-          state,
-          actingPostByPerson,
-          toKey,
-          entry,
-          holder,
-          movement,
-          'continue-acting'
-        );
-      } else {
-        assignSubstantiveHolder(
-          state,
-          substantivePostByPerson,
-          toKey,
-          entry,
-          holder,
-          movement
-        );
-      }
-      continue;
+    if (kind === 'acting') {
+      var remarkType = String(
+        movement.parsedRemarkType || '').toLowerCase();
+      holder.actingType =
+        remarkType === 'fill-temporary-post' ? 'temporary'
+        : remarkType === 'retitled' || remarkType === 'redeployed'
+          ? 'continue-acting' : remarkType;
     }
-
-    /*
-     * Ending acting removes only the acting assignment. A substantive
-     * appointment at the same post remains in place.
-     */
-    if (remarkType === 'cease-acting') {
-      removeActingHolder(entry, movement.personId);
-
-      if (actingPostByPerson[movement.personId] === toKey) {
-        delete actingPostByPerson[movement.personId];
-      }
-
-      continue;
-    }
-
-    /*
-     * These movement types end a holding but do not appoint the colleague
-     * to the stated destination.
-     */
-    if (remarkType === 'transfer-out') {
-      removeSubstantiveHolder(entry, movement.personId);
-      removeActingHolder(entry, movement.personId);
-
-      if (substantivePostByPerson[movement.personId] === toKey) {
-        delete substantivePostByPerson[movement.personId];
-      }
-
-      if (actingPostByPerson[movement.personId] === toKey) {
-        delete actingPostByPerson[movement.personId];
-      }
-
-      continue;
-    }
-
-    /*
-     * Acting/temporary appointments are operational holders but do not
-     * replace the person's substantive appointment.
-     */
-    if (
-      remarkType === 'acting' ||
-      remarkType === 'continue-acting' ||
-      remarkType === 'fill-temporary-post'
-    ) {
-      assignActingHolder(
-        state,
-        actingPostByPerson,
-        toKey,
-        entry,
-        holder,
-        movement,
-        remarkType === 'fill-temporary-post'
-          ? 'temporary'
-          : remarkType
-      );
-
-      continue;
-    }
-
-    /*
-     * Attachment retains the substantive appointment and adds a display
-     * marker for the existing current-table UI.
-     */
-    if (remarkType === 'attachment') {
-      holder.onAttachment = true;
-
-      assignSubstantiveHolder(
-        state,
-        substantivePostByPerson,
-        toKey,
-        entry,
-        holder,
-        movement
-      );
-
-      continue;
-    }
-
-    /*
-     * General posting, promotion, transfer, fill-new-post and
-     * fill-vacant-post become substantive appointments.
-     */
-    assignSubstantiveHolder(
-      state,
-      substantivePostByPerson,
-      toKey,
-      entry,
-      holder,
-      movement
-    );
+    assignLatestLanding(entry, holder, movement, kind);
   }
 
   /*
@@ -800,13 +573,23 @@ function getOccupancySnapshot(asOfDate) {
         continue;
       }
 
-      ensureEntry(
+      // Known-post entry: vacant when no landing yet. Keep the
+      // latest mention as lastMovement for its date/PN display;
+      // an occupied entry keeps its landing movement instead.
+      var knownEntry = ensureEntry(
         state,
         pairs[p].key,
         null,
         selectedDateKey,
         displaySpellings[pairs[p].key]
       );
+      if (!knownEntry.substantiveHolder &&
+          !knownEntry.actingHolder &&
+          (!knownEntry.lastMovement ||
+            compareMovements(knownMovement, knownEntry.lastMovement) > 0)) {
+        knownEntry.lastMovement = knownMovement;
+        knownEntry.heldSince = knownMovement.effectiveDate || '';
+      }
     }
   }
 
@@ -866,10 +649,10 @@ function getOccupancySnapshot(asOfDate) {
       }
 
       if (overrideStatus[identity] === 'deleted') {
+        // Obsolete marking retained; the latest lander stays shown
+        // as holder (greyed in the UI), never vacant.
         state[identity].isObsolete = true;
         state[identity].isVacant = false;
-        state[identity].substantiveHolder = null;
-        state[identity].actingHolder = null;
       } else {
         state[identity].isObsolete = false;
         refreshVacancy(state[identity]);
