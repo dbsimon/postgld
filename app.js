@@ -503,8 +503,13 @@ function _localSyncSnapshot() {
             status: overrideStatus === 'deleted' ? 'deleted'
                 : overrideStatus === 'active' ? 'active'
                 : metaDeleted ? 'deleted' : (rm3.status || 'active'),
-            holder: holder ? (holder.name || '') : (rm3.holder || ''),
-            since: entry.heldSince || rm3.since || '',
+            // Holder/since derive from alive-movement occupancy ONLY.
+            // The Posts sheet's Current Holder is a stale legacy
+            // column (never maintained by delta saves; 34/299 rows
+            // disagreed with replay on 2026-12-17) — falling back to
+            // it resurrects deleted holders as ghosts.
+            holder: holder ? (holder.name || '') : '',
+            since: holder ? (entry.heldSince || '') : '',
             version: rm3.version || 0
         };
         if (variantPostIds.length > 1) {
@@ -6971,6 +6976,13 @@ function deleteRecord(name, pn) {
         records.splice(idx, 1);
         _markAllDirty();
         _invalidateAllCaches();
+        // Rebuild canonical stores NOW, before any render: occupancy
+        // replays MovementStore, so rendering first (store still
+        // holding the deleted movement) caches a ghost holder.
+        // Deletes are rare; the ~150ms seed is acceptable here.
+        if (typeof syncCanonicalStores === 'function') {
+            syncCanonicalStores(records, { skipMetadataPersist: true });
+        }
         saveAndSync();
         if (typeof resolveNoticeStatuses === 'function') resolveNoticeStatuses();
         _renderVisibleTab();
@@ -7095,6 +7107,9 @@ function clearAllRecords() {
         records = [];
         _markAllDirty();
         _invalidateAllCaches();
+        if (typeof syncCanonicalStores === 'function') {
+            syncCanonicalStores(records, { skipMetadataPersist: true });
+        }
         saveAndSync();
         updateUndoButton();
         _scheduleRender('db', renderDatabaseTable);
