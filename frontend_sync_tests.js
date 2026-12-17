@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'4d-20261217'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=4d-20261217'));
+  assert.ok(bootstrap.includes("'4f-20261217'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=4f-20261217'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1465,7 +1465,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'4d-20261217'") && idx.includes('login-bootstrap.js?v=4d-20261217'));
+  assert.ok(boot.includes("'4f-20261217'") && idx.includes('login-bootstrap.js?v=4f-20261217'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2524,4 +2524,57 @@ test('4d: holder derives from occupancy only; delete rebuilds first (source)', (
   const sync = dm.slice(dm.indexOf('function syncCanonicalStores'));
   assert.ok(sync.includes('invalidateOccupancyCache'),
     'canonical rebuild invalidates occupancy cache');
+});
+
+test('4f: 40 marker-only suffix photos + movement edit save clean', () => {
+  // 2026-12-17: base imghash vs local img: marker for same Drive photo,
+  // body cached under plain head only. Was 'photo body unavailable' x40,
+  // nothing saved. Unchanged photos must never emit ops/unsupported.
+  const base = { records: [rec()], images: {}, colleaguesMeta: {} };
+  const local = { records: [rec({ remark: 'Edited' })], images: {}, colleaguesMeta: {} };
+  for (let i = 0; i < 40; i++) {
+    const name = 'CHAN Kit-' + i + ', Nick' + i;
+    const meta = { personId: 'p' + i, version: 2, imageVersion: 1,
+      imageHash: 'H' + i, imageFileId: 'f' + i };
+    base.images[name] = 'imghash:H' + i;
+    base.colleaguesMeta[name] = meta;
+    local.images[name] = 'img:12345:abc' + i;
+    local.colleaguesMeta[name] = meta;
+  }
+  const built = sync.buildOps(base, local,
+    { imageBodies: {}, photoDirtyNames: {} });
+  assert.deepStrictEqual(built.unsupported, []);
+  assert.strictEqual(built.ops.length, 1, 'only the movement edit');
+  assert.strictEqual(built.ops[0].entityType, 'movement');
+  // Same without dirty info: body unavailable + server photo = noise.
+  const built2 = sync.buildOps(base, local, { imageBodies: {} });
+  assert.deepStrictEqual(built2.unsupported, []);
+  assert.strictEqual(built2.ops.length, 1);
+});
+
+test('4f: dirty photo upload remaps plain-head body; delete still ops', () => {
+  const meta = { personId: 'p1', version: 2, imageVersion: 1,
+    imageHash: 'H1', imageFileId: 'f1' };
+  const base = { images: { 'CHAN Kit-fung, Dennis': 'imghash:H1' },
+    colleaguesMeta: { 'CHAN Kit-fung, Dennis': meta } };
+  const body = 'data:image/jpeg;base64,NEWBODY';
+  const local = { images: { 'CHAN Kit-fung, Dennis': body },
+    colleaguesMeta: { 'CHAN Kit-fung, Dennis': meta } };
+  const built = sync.buildOps(base, local, {
+    imageBodies: { 'CHAN Kit-fung': body },
+    photoDirtyNames: { 'CHAN Kit-fung, Dennis': true } });
+  assert.deepStrictEqual(built.unsupported, []);
+  assert.strictEqual(built.ops.length, 1);
+  assert.strictEqual(built.ops[0].patch.imageData, body);
+  // Dirty but body truly gone: unsupported photo only (partial-saveable).
+  const gone = sync.buildOps(base, local, {
+    imageBodies: {}, photoDirtyNames: { 'CHAN Kit-fung, Dennis': true } });
+  assert.strictEqual(gone.unsupported.length, 1);
+  assert.strictEqual(gone.unsupportedDetails[0].kind, 'photo');
+  // Genuine delete with dirty flag still emits imageData:''.
+  const del = sync.buildOps(base,
+    { colleaguesMeta: { 'CHAN Kit-fung, Dennis': meta } },
+    { imageBodies: {}, photoDirtyNames: { 'CHAN Kit-fung, Dennis': true } });
+  assert.strictEqual(del.ops.length, 1);
+  assert.strictEqual(del.ops[0].patch.imageData, '');
 });
