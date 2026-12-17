@@ -315,6 +315,15 @@ function _setTabBaseRevision(revision) {
 }
 
 // ---- sync snapshots (Step 1b) ---------------------------------------------
+function _baseRecordVersion(id) {
+    if (!id || !_baseSnapshot || !_baseSnapshot.records) return 0;
+    for (var i = 0; i < _baseSnapshot.records.length; i++) {
+        if (_baseSnapshot.records[i].id === id) {
+            return _baseSnapshot.records[i].version || 0;
+        }
+    }
+    return 0;
+}
 function _localSyncSnapshot() {
     var meta = _lastRemoteMeta || {};
     var metaRecords = meta.recordsById || {};
@@ -355,7 +364,7 @@ function _localSyncSnapshot() {
             toPostId: (m && m.toPostId) || rm.toPostId || '',
             toDeptId: (m && m.toDeptId) || rm.toDeptId || '',
             noticeId: (m && m.noticeId) || rm.noticeId || '',
-            version: rm.version || 0
+            version: rm.version || _baseRecordVersion(id) || 0
         };
     });
     var colleaguesMeta = {};
@@ -3463,7 +3472,8 @@ async function resolveOpConflict(index, choice) {
     var rebased = JSON.parse(JSON.stringify(op));
     rebased.baseVersion = entry.conflict.serverVersion;
     rebased.opId = _newOperationId();
-    delete rebased.label; delete rebased.baseValues; delete rebased.localValues;
+    delete rebased.label; delete rebased.localValues;
+    if (rebased.baseValues) delete rebased.baseValues.imageData;
     var actor = _actorIdentity();
     try {
         var result = await _postAppsScriptJson(url, {
@@ -3561,14 +3571,20 @@ async function _tryDeltaSave(url, manualSave, options) {
     var auditEvents = _unsyncedAuditEvents();
     if (!built.ops.length && !auditEvents.length) {
         _lastSavePath = 'delta (no changes)';
-        _rememberSyncBaseline(_tabBaseRevision, localSnap, localSnap);
+        _rememberSyncBaseline(_tabBaseRevision,
+            PostgldSync.preserveSnapshotVersions(localSnap, _baseSnapshot),
+            localSnap);
         setSyncStatus('synced', records.length);
         setGdriveStatus('✓ 已同步至版本 #' + _tabBaseRevision + '（delta：無改動，未上載）', 'text-emerald-600');
         return true;
     }
     var wireOps = built.ops.map(function(op) {
         var copy = JSON.parse(JSON.stringify(op));
-        delete copy.label; delete copy.baseValues; delete copy.localValues;
+        // baseValues travel: GAS three-way check applies the op when
+        // the server fields still equal base (version bumped by
+        // derived churn, content untouched) instead of conflicting.
+        delete copy.label; delete copy.localValues;
+        if (copy.baseValues) delete copy.baseValues.imageData;
         copy.clientTs = new Date().toISOString();
         return copy;
     });
@@ -3619,7 +3635,9 @@ async function _tryDeltaSave(url, manualSave, options) {
     var conflictByOpId = {};
     (result.conflicts || []).forEach(function(c) { conflictByOpId[c.opId] = c; });
     // Fold applied ops into base; conflicting entities stay at base values.
-    var newBase = PostgldSync.normaliseSnapshot(localSnap);
+    // Untouched entities keep their old version tokens (localSnap may
+    // carry 0 for them — erasing tokens made every next edit conflict).
+    var newBase = PostgldSync.preserveSnapshotVersions(localSnap, _baseSnapshot);
     built.ops.forEach(function(op) {
         if (conflictByOpId[op.opId]) {
             newBase = PostgldSync.snapshotWithEntityFrom(newBase, _baseSnapshot, op);
@@ -5880,7 +5898,9 @@ function _vacantAvatarHtml(obsolete) {
 
 function _currentTileHtml(r) {
     var occupied = !r.isVacant && !r.isDeleted && !!r.name;
-    var nick = r.name ? String(_personMapGet(personNicknames, r.name) || '').trim() : '';
+    var nick = r.name ? String(_personMapGet(personNicknames, r.name) ||
+        (typeof PostgldSync !== 'undefined'
+            ? PostgldSync.extractNicknameSuffix(r.name) : '') || '').trim() : '';
     var badges = '';
     if (r.isDeleted) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-600">已撤銷 Obsolete</span>';
     if (r.isActing && !isActingTagOverridden(r)) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-100 text-purple-700">署任</span>';
