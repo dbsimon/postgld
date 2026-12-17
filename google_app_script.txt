@@ -1551,8 +1551,18 @@ function departureInfo_(type, reason, toPost, toDept) {
     : { movementType: 'Posting', departureReason: '' };
 }
 
-function stripTitlePrefix_(name) {
+function extractNicknameSuffix_(name) {
   var n = String(name == null ? '' : name).replace(/\s+/g, ' ').trim();
+  var m = n.match(/^(.+?),\s*([A-Za-z][A-Za-z'\u2019-]*)$/);
+  if (!m || m[1].trim().split(' ').length < 2) return '';
+  return m[2];
+}
+function stripNicknameSuffix_(name) {
+  var n = String(name == null ? '' : name).replace(/\s+/g, ' ').trim();
+  return extractNicknameSuffix_(n) ? n.replace(/,\s*[A-Za-z][A-Za-z'\u2019-]*$/, '').trim() : n;
+}
+function stripTitlePrefix_(name) {
+  var n = stripNicknameSuffix_(String(name == null ? '' : name).replace(/\s+/g, ' ').trim());
   if (!n) return '';
   var paren = n.replace(TITLE_PAREN_RE_, '').trim();
   if (paren && paren !== n && /[A-Za-z\u00C0-\u024F\u4E00-\u9FFF]/.test(paren)) n = paren;
@@ -3057,6 +3067,29 @@ function applyOpsUnderLock_(payload) {
       }
     }
 
+    // Movement Name canonicalisation: nickname suffix is a separate
+    // field; store Title + bare name only, so a local 'FAN Sau-lai,
+    // Sarah' never rewrites/conflicts against 'Miss FAN Sau-lai'.
+    // Derived fields (validation/remark parsing) are stripped from
+    // patches on existing rows: writing them version-bumps the row
+    // and a validation change mass-emits ops (2026-12-17 wave).
+    if (op.entityType === 'movement' && op.kind === 'upsert' && op.patch) {
+      if (op.patch.Name) {
+        op.patch.Name = composeDisplayName_(
+          extractTitle_(op.patch.Name) ||
+            (row ? extractTitle_(row[idx.Name]) : ''), op.patch.Name);
+      }
+      if (row) {
+        ['Validation Status', 'Validation Issues', 'Remark Type',
+         'Acting Flag'].forEach(function(f) { delete op.patch[f]; });
+        if (!Object.keys(op.patch).length) {
+          applied.push({ opId: op.opId, entityType: op.entityType,
+            entityId: op.entityId, newVersion: serverVersion, noop: true });
+          return;
+        }
+      }
+    }
+
     function conflict(reason) {
       var serverEntity = null;
       if (row) {
@@ -3157,7 +3190,17 @@ function applyOpsUnderLock_(payload) {
       if (!fields.length) return false;
       for (var fi = 0; fi < fields.length; fi++) {
         var field = fields[fi];
-        if (field === 'imageData' || field === 'imageThumbData') return false;
+        if (field === 'imageThumbData') continue;
+        if (field === 'imageData') {
+          // Same photo body re-uploaded (client marker vs server SHA
+          // never string-match, so it re-emits every wave): identical
+          // hash = no-op, never bump ImageVersion/Version again.
+          var body = p[field] === null || p[field] === undefined ? '' : String(p[field]);
+          var existingHash = idx.ImageHash !== undefined ? String(row[idx.ImageHash] || '') : '';
+          if (body && existingHash && hashContent_(body) === existingHash) continue;
+          if (!body && !existingHash) continue;
+          return false;
+        }
         if (idx[field] === undefined) return false;
         var serverVal = row[idx[field]];
         var patchVal = p[field];
@@ -3230,11 +3273,52 @@ function applyOpsUnderLock_(payload) {
     // version-agnostic, so
     // re-ignoring after an un-ignore (tombstone row, stale baseVersion)
     // applies instead of conflicting forever.
+    // Three-way clean: version moved but every patched field on the
+    // server still equals the client's base value (or already equals
+    // the patch) — nobody else changed what this op changes, so
+    // applying cannot overwrite anyone's work. This is the mass
+    // derived-churn aftermath: versions bumped en masse, content
+    // unchanged, every manual edit then conflicted (2026-12-17).
+    function canonField_(field, v) {
+      var s = v === null || v === undefined ? '' : String(v);
+      if (field === 'Effective Date' || field === 'Current Since' ||
+          field === 'EffectiveDate') return dateOnlyText_(v);
+      if (field === 'Name') return stripTitlePrefix_(s).toLowerCase();
+      if (field === 'Superseded' || field === 'Cancelled' ||
+          field === 'Acting Flag') return s.toUpperCase() === 'TRUE' || s === '1' ? 'TRUE' : 'FALSE';
+      return s.trim();
+    }
+    function threeWayClean_() {
+      if (!row || serverDeleted || op.kind !== 'upsert') return false;
+      var bv = op.baseValues;
+      if (!bv || typeof bv !== 'object') return false;
+      var fields = Object.keys(op.patch || {});
+      if (!fields.length) return false;
+      for (var i = 0; i < fields.length; i++) {
+        var f = fields[i];
+        if (f === 'imageData' || f === 'imageThumbData') {
+          var b2 = op.patch[f] ? String(op.patch[f]) : '';
+          var eh = idx.ImageHash !== undefined ? String(row[idx.ImageHash] || '') : '';
+          if (f === 'imageThumbData') continue;
+          if (b2 && eh && hashContent_(b2) === eh) continue;
+          if (!b2 && !eh) continue;
+          return false;
+        }
+        if (idx[f] === undefined) return false;
+        var serverCanon = canonField_(f, row[idx[f]]);
+        if (serverCanon === canonField_(f, op.patch[f])) continue;
+        if (bv[f] === undefined) return false;
+        if (serverCanon !== canonField_(f, bv[f])) return false;
+      }
+      return true;
+    }
     if (op.entityType !== 'link') {
-      if (row && baseVersion === 0 && op.kind === 'upsert' && !serverDeleted) {
+      if (row && baseVersion === 0 && op.kind === 'upsert' && !serverDeleted &&
+          !threeWayClean_()) {
         conflict('already-exists'); return;
       }
-      if (row && baseVersion !== serverVersion) { conflict('version-mismatch'); return; }
+      if (row && baseVersion !== 0 && baseVersion !== serverVersion &&
+          !threeWayClean_()) { conflict('version-mismatch'); return; }
     }
     if (serverDeleted && op.kind === 'upsert' && baseVersion === serverVersion && baseVersion !== 0) {
       // Edit based on the tombstone version itself: resurrect explicitly.
@@ -3280,10 +3364,19 @@ function applyOpsUnderLock_(payload) {
         // never lost. imageData ''/null deletes the photo. No extra
         // revision bump: this op rides the batch revision below.
         var body = patch.imageData === null ? '' : String(patch.imageData || '');
+        if (body && row[idx.ImageHash] &&
+            hashContent_(body) === String(row[idx.ImageHash])) {
+          // Identical photo: keep Drive ids/hash/ImageVersion as-is.
+          imageStored = 'unchanged';
+          imageFeed = null;
+          body = null; // sentinel: skip store/delete below
+        }
         var oldFileId = String(row[idx.ImageFileId] || '');
         var oldThumbFileId = String(row[idx.ImageThumbFileId] || '');
         var newImageVersion = (parseInt(row[idx.ImageVersion], 10) || 0) + 1;
-        if (!body) {
+        if (body === null) {
+          // unchanged photo, nothing to store
+        } else if (!body) {
           for (var dc = 0; dc < 8; dc++) row[7 + dc] = '';
           row[6] = '';  // Image Filename
           row[idx.ImageFileId] = ''; row[idx.ImageThumbFileId] = '';
@@ -4532,7 +4625,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.15-post-amp',
+        version: '3.16-conflict-fix',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
