@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'3z-20261216'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=3z-20261216'));
+  assert.ok(bootstrap.includes("'4a-20261217'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=4a-20261217'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1222,7 +1222,7 @@ test('departure: remark-only resignation with stated date synthesised', () => {
   assert.deepStrictEqual(out[0], successor, 'successor row unchanged');
   const dep = out[1];
   assert.strictEqual(dep.title, 'Ms');
-  assert.strictEqual(dep.name, 'WONG Ka-yan, Karen');
+  assert.strictEqual(dep.name, 'WONG Ka-yan', 'nickname suffix canonicalised out of name');
   assert.strictEqual(dep.movementType, 'Departure');
   assert.strictEqual(dep.departureReason, 'Resignation');
   assert.strictEqual(dep.from_post, 'SO(1)', 'from = successor To post');
@@ -1465,7 +1465,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'3z-20261216'") && idx.includes('login-bootstrap.js?v=3z-20261216'));
+  assert.ok(boot.includes("'4a-20261217'") && idx.includes('login-bootstrap.js?v=4a-20261217'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2326,4 +2326,71 @@ test('retitled/redeployed: incumbent holds destination, not vacant (PSO(Audit) c
   assert.strictEqual(ctx._validationAppointmentKind({ remark: 'Post retitled' }), 'substantive');
   assert.strictEqual(ctx._validationAppointmentKind(
     { remark: 'To continue acting as SO and post retitled' }), 'acting');
+});
+
+test('conflict 4a: nickname suffix is identity noise, never a Name patch (FAN case)', () => {
+  assert.strictEqual(sync.stripTitlePrefix('Miss FAN Sau-lai, Sarah'), 'FAN Sau-lai');
+  assert.strictEqual(sync.personIdentityKey('Miss FAN Sau-lai, Sarah'),
+    sync.personIdentityKey('Miss FAN Sau-lai'));
+  assert.strictEqual(sync.stripTitlePrefix('CHAN, Wai-man'), 'CHAN, Wai-man',
+    'surname-first form untouched');
+  assert.strictEqual(sync.extractNicknameSuffix('FAN Sau-lai, Sarah'), 'Sarah');
+  const base = { records: [{ _movementId: 'f1', name: 'Miss FAN Sau-lai', title: 'Miss',
+    from_post: 'ASO(A)', from_dept: 'GLD', to_post: 'SO(B)', to_dept: 'GLD',
+    date: '03.09.2026', posting_notice: '6/2026', remark: '', version: 2 }] };
+  const local = { records: [Object.assign({}, base.records[0],
+    { name: 'FAN Sau-lai, Sarah', remark: 'amended' })] };
+  const built = sync.buildOps(base, local, {});
+  assert.strictEqual(built.ops.length, 1, JSON.stringify(built.ops));
+  assert.deepStrictEqual(built.ops[0].patch, { 'Raw Remark': 'amended' },
+    'only the amended field patches; Name does not');
+  assert.strictEqual(built.ops[0].baseVersion, 2);
+  // Nickname survives as the nickname field, derived from the suffix.
+  const norm = sync.normaliseSnapshot(local);
+  assert.strictEqual(norm.nicknames['FAN Sau-lai'], 'Sarah');
+  assert.strictEqual(norm.records[0].name, 'FAN Sau-lai');
+  // Save twice: second save has no ops.
+  const again = sync.buildOps(local, local, {});
+  assert.deepStrictEqual(again.ops, []);
+});
+
+test('conflict 4a: derived validation/remark fields never patch existing rows', () => {
+  const base = { records: [rec({ version: 3, validationStatus: 'error',
+    validationIssues: '["C07"]', remarkType: 'vice' })] };
+  const local = { records: [rec({ version: 3, validationStatus: 'ok',
+    validationIssues: '', remarkType: 'transfer', actingFlag: true })] };
+  assert.deepStrictEqual(sync.buildOps(base, local, {}).ops, [],
+    'validation-engine change must not mass-emit ops');
+});
+
+test('conflict 4a: absence locally never deletes person/post/notice', () => {
+  const base = { records: [rec()],
+    colleaguesMeta: { 'CHAN Tai-man': { personId: 'p1', version: 2 } },
+    postsMeta: { 'SO(B)||Dept B': { postId: 't1', version: 2, title: 'SO(B)', department: 'Dept B' } },
+    noticesMeta: { '4/2027': { noticeId: 'n1', version: 2, status: 'valid' } } };
+  const local = { records: [rec()] };
+  const ops = sync.buildOps(base, local, {}).ops;
+  assert.deepStrictEqual(ops.filter((o) => o.kind === 'delete'), [],
+    JSON.stringify(ops));
+});
+
+test('conflict 4a: fold preserves version tokens; amend B after saving A', () => {
+  const base = { records: [rec({ _movementId: 'a', version: 5 }),
+                           rec({ _movementId: 'b', version: 7 })],
+    colleaguesMeta: { 'CHAN Tai-man': { personId: 'p1', version: 4 } } };
+  // Local snapshot rebuilt from UI state: versions lost (0).
+  const local = { records: [rec({ _movementId: 'a', version: 0, remark: 'edited A' }),
+                            rec({ _movementId: 'b', version: 0 })],
+    colleaguesMeta: { 'CHAN Tai-man': { personId: 'p1', version: 0 } } };
+  const folded = sync.preserveSnapshotVersions(local, base);
+  assert.strictEqual(folded.records.find((r) => r.id === 'a').version, 5);
+  assert.strictEqual(folded.records.find((r) => r.id === 'b').version, 7);
+  assert.strictEqual(folded.colleaguesMeta['CHAN Tai-man'].version, 4);
+  // Next amend of B diffs against folded base with its real version.
+  const local2 = { records: [rec({ _movementId: 'a', version: 6, remark: 'edited A' }),
+                             rec({ _movementId: 'b', version: 7, remark: 'edited B' })] };
+  const ops = sync.buildOps(folded, local2, {}).ops;
+  assert.strictEqual(ops.length, 1, JSON.stringify(ops));
+  assert.strictEqual(ops[0].entityId, 'b');
+  assert.strictEqual(ops[0].baseVersion, 7);
 });
