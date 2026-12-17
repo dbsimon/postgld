@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'4b-20261217'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=4b-20261217'));
+  assert.ok(bootstrap.includes("'4c-20261217'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=4c-20261217'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1465,7 +1465,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'4b-20261217'") && idx.includes('login-bootstrap.js?v=4b-20261217'));
+  assert.ok(boot.includes("'4c-20261217'") && idx.includes('login-bootstrap.js?v=4c-20261217'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2419,4 +2419,59 @@ test('conflict 4a: fold preserves version tokens; amend B after saving A', () =>
   assert.strictEqual(ops.length, 1, JSON.stringify(ops));
   assert.strictEqual(ops[0].entityId, 'b');
   assert.strictEqual(ops[0].baseVersion, 7);
+});
+
+test('4c: plain-head nickname leftovers beside suffix colleagues never block save', () => {
+  // 2026-12-17: 4a stripped ', Dennis' into the nickname map keyed by
+  // plain head and persisted it; 4b suffix identity orphaned ~37 such
+  // entries and every save threw 'person without ID: ...'.
+  const meta = {
+    'CHAN Kit-fung, Dennis': { personId: 'p-den', version: 1, title: 'Mr' },
+    'TANG Shuk-man, Ruby': { personId: 'p-ruby', version: 1, title: 'Miss' },
+    'CHAN Hoi-ting, Athena': { personId: 'p-ath', version: 1, title: 'Miss' },
+    'CHAN Hoi-ting, Karen': { personId: 'p-kar', version: 1, title: 'Miss' }
+  };
+  const base = { records: [rec({ name: 'Miss CHAN Hoi-ting, Athena' })],
+    colleaguesMeta: meta, nicknames: {}, notes: {}, images: {} };
+  const local = { records: [rec({ name: 'Miss CHAN Hoi-ting, Athena',
+      remark: 'edited' })],
+    colleaguesMeta: meta,
+    nicknames: { 'CHAN Kit-fung': 'Dennis', 'TANG Shuk-man': 'Ruby',
+                 'CHAN Hoi-ting': 'Athena' },
+    notes: {}, images: {} };
+  const built = sync.buildOps(base, local, {});
+  assert.deepStrictEqual(built.unsupported, [], JSON.stringify(built));
+  assert.strictEqual(built.ops.length, 1, JSON.stringify(built.ops));
+  assert.strictEqual(built.ops[0].entityType, 'movement');
+  assert.strictEqual(built.ops[0].patch['Raw Remark'], 'edited');
+  // Suffix is not copied into the Nickname field either.
+  assert.ok(!built.ops.some((o) => o.patch && o.patch.Nickname));
+});
+
+test('4c: id-less orphan suppressed; record person gets deterministic create', () => {
+  const base = { records: [rec()], colleaguesMeta: {}, nicknames: {} };
+  const local = { records: [rec({ remark: 'edited' })], colleaguesMeta: {},
+    nicknames: { 'GHOST Person': 'Ghosty', 'CHAN Tai-man': 'Tai' } };
+  const built = sync.buildOps(base, local, {});
+  assert.deepStrictEqual(built.unsupported, [], JSON.stringify(built));
+  const personOps = built.ops.filter((o) => o.entityType === 'person');
+  assert.strictEqual(personOps.length, 1, JSON.stringify(built.ops));
+  assert.match(personOps[0].entityId, /^per-/);
+  assert.strictEqual(personOps[0].patch.Name, 'CHAN Tai-man');
+  assert.strictEqual(personOps[0].patch.Nickname, 'Tai');
+  assert.ok(built.ops.some((o) => o.entityType === 'movement'));
+});
+
+test('4c: unsupported summary counts, restore keeps held entries at base', () => {
+  const many = Array.from({ length: 37 }, (_, i) => 'person without ID: N' + i);
+  const summary = sync.summariseUnsupported(many);
+  assert.match(summary, /等共 37 項/);
+  assert.ok(summary.length < 120, summary);
+  const base = { records: [], nicknames: { 'CHAN Tai-man': 'Old' },
+    notes: {}, images: {}, colleaguesMeta: {} };
+  const newBase = { records: [], nicknames: { 'CHAN Tai-man': 'New' },
+    notes: {}, images: {}, colleaguesMeta: {} };
+  const restored = sync.restoreUnsupportedIntoBase(newBase, base,
+    [{ kind: 'person', name: 'CHAN Tai-man' }]);
+  assert.strictEqual(restored.nicknames['CHAN Tai-man'], 'Old');
 });
