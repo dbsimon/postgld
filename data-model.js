@@ -17,9 +17,10 @@ function hashId(str) {
 
 // ---- normalisation helpers -----------------------------------------------
 
-// Colleague identity is the bare name: posting notices prefix the same
-// person inconsistently (Miss/Ms/Mrs/Mr/Dr). Titles never distinguish
-// people. Keep in sync with sync-utils.js stripTitlePrefix/personIdentityKey.
+// Colleague identity is the name without title: posting notices prefix
+// the same person inconsistently (Miss/Ms/Mrs/Mr/Dr), titles never
+// distinguish people — but a ', Nickname' suffix does (CHAN Hoi-ting,
+// Athena vs , Karen; Puk 2026-12-17). Keep in sync with sync-utils.js.
 function extractNicknameSuffix(name) {
   var n = String(name == null ? '' : name).trim().replace(/\s+/g, ' ');
   var m = n.match(/^(.+?),\s*([A-Za-z][A-Za-z'\u2019-]*)$/);
@@ -31,7 +32,7 @@ function stripNicknameSuffix(name) {
   return extractNicknameSuffix(n) ? n.replace(/,\s*[A-Za-z][A-Za-z'\u2019-]*$/, '').trim() : n;
 }
 function stripTitlePrefix(name) {
-  var n = stripNicknameSuffix(String(name == null ? '' : name).trim().replace(/\s+/g, ' '));
+  var n = String(name == null ? '' : name).trim().replace(/\s+/g, ' ');
   if (!n) return '';
   var m = n.match(/^(.+?)[,\s]+\(?\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)?\s*$/i);
   if (m && /[A-Za-z\u00C0-\u024F\u4E00-\u9FFF]/.test(m[1]) &&
