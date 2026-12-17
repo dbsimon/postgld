@@ -209,6 +209,17 @@ function _departureInfo(r) {
     return { movementType: 'Posting', departureReason: '' };
 }
 function _isDeparture(r) { return _departureInfo(r).movementType === 'Departure'; }
+// 現任 rule (2026-12-17): holder = latest LANDING into the post at
+// or before the as-of date, always; leaving/departure/out records
+// never vacate. Landing kinds mirror validation appointment kind.
+function _isLandingRecord(r) {
+    if (!r || _isDeparture(r)) return false;
+    if (!String(r.to_post || '').trim()) return false;
+    if (typeof _validationAppointmentKind === 'function') {
+        return _validationAppointmentKind(r) !== 'none';
+    }
+    return true;
+}
 function _departureLabel(r) {
     var reason = _departureInfo(r).departureReason;
     var labels = { 'Retirement': '退休 Retirement', 'Resignation': '辭職 Resignation',
@@ -2057,8 +2068,8 @@ function _getMemoCurrentRows() {
         if (snapshot && typeof occupancyToRows === 'function') {
             rows = occupancyToRows(snapshot, currentSortState.key, currentSortState.direction);
         } else {
-            // Fallback: replay movements sorted chronologically for each post,
-            // keeping only the latest join/leave as of the selected date.
+            // Fallback: latest landing per post as of the selected
+            // date; leaving records never vacate (現任 rule).
             var sortedRecs = records.slice().sort(function(a, b) {
                 var da = _cachedDateKey(a.date) || '';
                 var db = _cachedDateKey(b.date) || '';
@@ -2076,14 +2087,17 @@ function _getMemoCurrentRows() {
                 if (dv > asOfDate) continue;
                 var fk = getRoleKey(r.from_post, r.from_dept);
                 if (fk !== '||') {
+                    // From-only mention: known post, vacant unless a
+                    // landing exists; never overwrites a holder.
                     var fDisplay = _postDisplayKey(fk);
                     fk = _canonicalPostIdentity(fk);
                     var fParts = _splitPostKey(fDisplay);
                     var ex = postState.get(fk);
-                    if (!ex || dv >= ex.dateVal) postState.set(fk, { status: 'vacant', action: 'LEAVE', dateVal: dv, record: r, to_post: fParts.title, to_dept: fParts.dept, lastDate: r.date });
+                    if (!ex) postState.set(fk, { status: 'vacant', action: 'KNOWN', dateVal: dv, record: r, to_post: fParts.title, to_dept: fParts.dept, lastDate: r.date });
+                    else if (ex.status === 'vacant' && dv >= ex.dateVal) postState.set(fk, { status: 'vacant', action: 'KNOWN', dateVal: dv, record: r, to_post: fParts.title, to_dept: fParts.dept, lastDate: r.date });
                 }
                 var tk = getRoleKey(r.to_post, r.to_dept);
-                if (tk !== '||' && !_isDeparture(r)) {
+                if (tk !== '||' && _isLandingRecord(r)) {
                     var tDisplay = _postDisplayKey(tk);
                     tk = _canonicalPostIdentity(tk);
                     var tParts = _splitPostKey(tDisplay);
@@ -2095,7 +2109,7 @@ function _getMemoCurrentRows() {
                 var k = e[0], st = e[1];
                 var isDel = _isPostObsolete(st.to_post + '||' + st.to_dept);
                 return { isVacant: st.status === 'vacant' && !isDel, isDeleted: isDel, isActing: false, isFutureIncoming: false, onAttachment: false,
-                    name: st.status === 'vacant' || isDel ? '' : st.record.name, to_post: st.to_post, to_dept: st.to_dept,
+                    name: st.status === 'vacant' ? '' : st.record.name, to_post: st.to_post, to_dept: st.to_dept,
                     date: st.lastDate, posting_notice: st.record.posting_notice, rawRecord: st.record };
             });
             rows.sort(function(a, b) {
@@ -6616,7 +6630,7 @@ function _getMemoHistoryDeptRows(deptName) {
     var latestByRole = {};
     for (var i = 0; i < records.length; i++) {
         var r = records[i];
-        if (_isDeparture(r)) continue;  // departed: not a current holder
+        if (!_isLandingRecord(r)) continue;  // latest landing only
         var d = (r.to_dept || '').trim();
         var p = (r.to_post || '').trim();
         if (!p) continue;
@@ -6860,8 +6874,9 @@ async function exportToExcel() {
             // spelling. Records sheet above keeps original strings.
             const fromKey = getRoleKey(r.from_post, r.from_dept);
             const toKey = getRoleKey(r.to_post, r.to_dept);
-            if (fromKey !== '||') postState.set(_canonicalPostIdentity(fromKey), { status: 'vacant', holder: '', record: r, displayKey: _postDisplayKey(fromKey) });
-            if (!_isDeparture(r) && toKey !== '||') postState.set(_canonicalPostIdentity(toKey), { status: 'occupied', holder: r.name, record: r, displayKey: _postDisplayKey(toKey) });
+            // Latest landing holds; leaving never vacates.
+            if (fromKey !== '||' && !postState.has(_canonicalPostIdentity(fromKey))) postState.set(_canonicalPostIdentity(fromKey), { status: 'vacant', holder: '', record: r, displayKey: _postDisplayKey(fromKey) });
+            if (_isLandingRecord(r) && toKey !== '||') postState.set(_canonicalPostIdentity(toKey), { status: 'occupied', holder: r.name, record: r, displayKey: _postDisplayKey(toKey) });
         });
 
         const allPostIdentities = new Set([...postState.keys(),
