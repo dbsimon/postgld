@@ -5898,9 +5898,9 @@ function _vacantAvatarHtml(obsolete) {
 
 function _currentTileHtml(r) {
     var occupied = !r.isVacant && !r.isDeleted && !!r.name;
-    var nick = r.name ? String(_personMapGet(personNicknames, r.name) ||
-        (typeof PostgldSync !== 'undefined'
-            ? PostgldSync.extractNicknameSuffix(r.name) : '') || '').trim() : '';
+    // Nickname pill comes from the Nickname field only; a ', Athena'
+    // suffix is part of the displayed name itself.
+    var nick = r.name ? String(_personMapGet(personNicknames, r.name) || '').trim() : '';
     var badges = '';
     if (r.isDeleted) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-600">已撤銷 Obsolete</span>';
     if (r.isActing && !isActingTagOverridden(r)) badges += '<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-purple-100 text-purple-700">署任</span>';
