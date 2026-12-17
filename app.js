@@ -3556,12 +3556,18 @@ async function _tryDeltaSave(url, manualSave, options) {
         idlessDetails.length === built.unsupported.length;
     var partialIdlessNote = '';
     if (built.unsupported.length) {
-        if (onlyIdlessUnsupported && built.ops.length) {
-            partialIdlessNote = built.unsupported.join('；');
-            addLog('Delta partial save; id-less edits held local: ' + partialIdlessNote, 'info');
+        var unsupportedSummary =
+            PostgldSync.summariseUnsupported(built.unsupported);
+        if (built.ops.length) {
+            // Partial save: unrelated ops (incl. the movement just
+            // edited) must save; unsupported entries stay local and
+            // out of the new base (restored below).
+            partialIdlessNote = unsupportedSummary;
+            addLog('Delta partial save; unsupported held local: ' +
+                built.unsupported.join('; '), 'info');
         } else {
             addLog('Delta save blocked (unsupported diff: ' + built.unsupported.join('; ') + ')', 'info');
-            throw new Error('部分改動無法以 delta 儲存（' + built.unsupported.join('；') +
+            throw new Error('部分改動無法以 delta 儲存（' + unsupportedSummary +
                 '），資料未被儲存，改動仍保留在本機。' +
                 (onlyIdlessUnsupported
                     ? '請部署最新 GAS（會自動補回 Movement ID）後「立即同步」，再重新儲存該等改動。'
@@ -3666,6 +3672,8 @@ async function _tryDeltaSave(url, manualSave, options) {
         }
     });
     if (partialIdlessNote) {
+        newBase = PostgldSync.restoreUnsupportedIntoBase(
+            newBase, _baseSnapshot, idlessDetails);
         // Held-local id-less edits/deletes must not fold into the new
         // base (that would mark them saved and a later sync could
         // overwrite them): base keeps the server id-less rows as-is.
