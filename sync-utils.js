@@ -65,12 +65,13 @@
   // Bare display name: strip a leading/trailing title token only when a
   // real name follows/precedes it. 'Miss' alone, 'Mistry', 'Drake' etc.
   // are untouched (title must be a separate token).
-  // ', Nickname' suffix ('FAN Sau-lai, Sarah'): nickname is a separate
-  // field, never part of the canonical name/identity. Leaving it in
-  // split one colleague into two identities (FAN Sau-lai vs FAN
-  // Sau-lai, Sarah) and made every edit patch Name, conflicting
-  // whenever the row version had moved (2026-12-17). Head must have
-  // 2+ tokens so 'CHAN, Wai-man' (surname-first) is untouched.
+  // ', Nickname' suffix ('CHAN Hoi-ting, Athena') IS part of the name
+  // and identity (Puk, 2026-12-17): same-name colleagues are
+  // distinguished by adding the nickname at the end of the name,
+  // nothing to do with the Nickname field. Only the title is stripped.
+  // extractNicknameSuffix remains for display/search helpers; it must
+  // never strip identity. Head must have 2+ tokens so 'CHAN, Wai-man'
+  // (surname-first) is not read as carrying a suffix.
   function extractNicknameSuffix(name) {
     var n = str(name).trim().replace(/\s+/g, ' ');
     var m = n.match(/^(.+?),\s*([A-Za-z][A-Za-z'\u2019-]*)$/);
@@ -82,7 +83,7 @@
     return extractNicknameSuffix(n) ? n.replace(/,\s*[A-Za-z][A-Za-z'\u2019-]*$/, '').trim() : n;
   }
   function stripTitlePrefix(name) {
-    var n = stripNicknameSuffix(str(name).trim().replace(/\s+/g, ' '));
+    var n = str(name).trim().replace(/\s+/g, ' ');
     if (!n) return '';
     var m = n.match(TITLE_SUFFIX_RE);
     // Suffix form 'CHAN Wai-man, Miss' / 'CHAN Wai-man (Ms)': only when the
@@ -1049,23 +1050,8 @@
     var personMaps = canonicalPersonMaps(s, function (v) {
       return presenceOnly ? (v ? 'photo' : '') : imageMarker(v);
     });
-    // Nickname carried only as a ', Nickname' name suffix (legacy rows)
-    // becomes the nickname field value, so stripping it from the
-    // canonical name loses nothing.
-    (s.records || []).forEach(function(r) {
-      var nick = extractNicknameSuffix(r && r.name);
-      var bare = stripTitlePrefix(r && r.name);
-      if (nick && bare && !personMaps.nicknames[bare]) {
-        personMaps.nicknames[bare] = nick;
-      }
-    });
-    Object.keys(s.nicknames || {}).forEach(function(k) {
-      var nick2 = extractNicknameSuffix(k);
-      var bare2 = stripTitlePrefix(k);
-      if (nick2 && bare2 && !personMaps.nicknames[bare2]) {
-        personMaps.nicknames[bare2] = nick2;
-      }
-    });
+    // A ', Nickname' suffix stays in the name/identity (Athena vs
+    // Karen); it is NOT copied into the Nickname field.
     // Post-keyed maps merge punctuation/space spelling variants into
     // one entry under the display spelling (most recent mention).
     var postMaps = canonicalPostMaps(s,
