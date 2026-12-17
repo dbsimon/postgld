@@ -616,7 +616,19 @@
     Object.keys(groups).forEach(function(idk) {
       var keys = groups[idk].keys.slice().sort();
       var bareKeys = keys.filter(function(k) { return stripTitlePrefix(k) === k.trim(); });
-      var display = bareKeys.length ? bareKeys[0].trim() : stripTitlePrefix(keys[0]);
+      var bareMetaKeys = bareKeys.filter(function(k) {
+        return (s.colleaguesMeta || {})[k];
+      });
+      var metaKeys = keys.filter(function(k) {
+        return (s.colleaguesMeta || {})[k];
+      });
+      // A nickname/notes-only bare key must not flip the display
+      // spelling (AU YEUNG -> AU-YEUNG) vs the base snapshot: that
+      // reads as delete+create in buildOps. Meta keys decide display.
+      var display = bareMetaKeys.length ? bareMetaKeys[0].trim()
+        : metaKeys.length ? stripTitlePrefix(metaKeys[0])
+        : bareKeys.length ? bareKeys[0].trim()
+        : stripTitlePrefix(keys[0]);
       var metaOf = function(k) { return (s.colleaguesMeta || {})[k] || {}; };
       var ranked = keys.slice().sort(function(a, b) {
         var ma = metaOf(a), mb = metaOf(b);
@@ -679,6 +691,65 @@
         image = vals.filter(function(v) { return /^imghash:/.test(str(v)); })[0] || vals[0] || '';
       }
       if (image) out.images[display] = imageTransform ? imageTransform(image) : image;
+    });
+    // Plain-head orphan entries (nickname/notes/photo keyed 'CHAN
+    // Kit-fung' with no Colleagues meta) beside a suffix colleague
+    // ('CHAN Kit-fung, Dennis'): leftovers from the brief 4a build,
+    // which stripped the suffix into the Nickname map and persisted
+    // it. Since 4b the suffix is identity, so the plain entry is a
+    // derived orphan — merge it into the suffix colleague (the one
+    // whose suffix equals the nickname value, else the only suffix
+    // variant) instead of letting it block every save as
+    // 'person without ID' (2026-12-17, ~37 names). A plain entry
+    // WITH meta is a real plain-name colleague: never merged.
+    // Plain-head nickname equal to a suffix colleague's suffix is the
+    // same 4a derived leftover even when a plain-name row also exists:
+    // drop it so it never patches the Nickname column (Puk: suffix
+    // distinguishes in the Name, nothing to do with Nickname field).
+    Object.keys(out.nicknames).forEach(function(name) {
+      if (extractNicknameSuffix(name)) return;
+      var nick = str(out.nicknames[name]);
+      if (!nick) return;
+      var derived = Object.keys(out.colleaguesMeta).some(function(k) {
+        return extractNicknameSuffix(k) &&
+          personIdentityKey(stripNicknameSuffix(k)) ===
+            personIdentityKey(name) &&
+          extractNicknameSuffix(k).toLowerCase() === nick.toLowerCase();
+      });
+      if (derived) delete out.nicknames[name];
+    });
+    var orphanNames = {};
+    ['nicknames', 'notes', 'images'].forEach(function(cat) {
+      Object.keys(out[cat]).forEach(function(n) { orphanNames[n] = 1; });
+    });
+    Object.keys(orphanNames).forEach(function(name) {
+      if (out.colleaguesMeta[name]) return;
+      if (extractNicknameSuffix(name)) return;
+      var suffixNames = Object.keys(out.colleaguesMeta).filter(function(k) {
+        return extractNicknameSuffix(k) &&
+          personIdentityKey(stripNicknameSuffix(k)) ===
+            personIdentityKey(name);
+      });
+      if (!suffixNames.length) return;
+      var nick = str(out.nicknames[name]);
+      var target = suffixNames.filter(function(k) {
+        return nick && extractNicknameSuffix(k).toLowerCase() ===
+          nick.toLowerCase();
+      })[0] || (suffixNames.length === 1 ? suffixNames[0] : '');
+      if (!target) return; // ambiguous (Athena/Karen): leave for buildOps
+      if (nick && !out.nicknames[target] &&
+          extractNicknameSuffix(target).toLowerCase() !== nick.toLowerCase()) {
+        out.nicknames[target] = nick;
+      }
+      if (out.notes[name] && !out.notes[target]) {
+        out.notes[target] = out.notes[name];
+      }
+      if (out.images[name] && !out.images[target]) {
+        out.images[target] = out.images[name];
+      }
+      delete out.nicknames[name];
+      delete out.notes[name];
+      delete out.images[name];
     });
     return out;
   }
@@ -1718,23 +1789,44 @@
       }
     });
 
-    // Persons (nickname/notes/contact/rank/photo).
-    var names = {};
-    [base, local].forEach(function(snap) {
+    // Persons (nickname/notes/contact/rank/photo), grouped by
+    // identity: base/local display spellings may differ (hyphen
+    // variant) for one colleague — never a delete+create pair.
+    var personGroups = {};
+    [['base', base], ['local', local]].forEach(function(pair) {
       ['nicknames', 'notes', 'images', 'colleaguesMeta'].forEach(function(cat) {
-        Object.keys(snap[cat] || {}).forEach(function(k) { names[k] = 1; });
+        Object.keys(pair[1][cat] || {}).forEach(function(k) {
+          var idk = personIdentityKey(k) || k;
+          if (!personGroups[idk]) personGroups[idk] = {};
+          personGroups[idk][pair[0] + 'Name'] = k;
+        });
       });
     });
-    Object.keys(names).sort().forEach(function(name) {
-      var b = personView(base, name), l = personView(local, name);
+    Object.keys(personGroups).sort().forEach(function(groupKey) {
+      var group = personGroups[groupKey];
+      var name = group.localName || group.baseName;
+      var b = group.baseName ? personView(base, group.baseName) : null;
+      var l = group.localName ? personView(local, group.localName) : null;
       if (!b && !l) return;
       // Existing server row identity wins: a locally re-derived ID (bare
       // name hash) must never create a duplicate Colleagues row for a
       // colleague who already exists under a title variant.
       var entityId = (b && b.personId) || (l && l.personId) || '';
       if (!entityId) {
-        if (stableStringify(b) !== stableStringify(l)) unsupported.push('person without ID: ' + name);
-        return;
+        if (stableStringify(b) === stableStringify(l)) return;
+        // Id-less derived orphan (stale nickname/notes/photo map entry
+        // for someone with no Colleagues row and no movement): never
+        // block a save. A person who DOES appear in movements gets a
+        // deterministic create ID (GAS identity-exists guard stops a
+        // duplicate if a row exists under another ID).
+        var idk = personIdentityKey(name);
+        var inRecords = [base, local].some(function(snap) {
+          return (snap.records || []).some(function(r) {
+            return personIdentityKey(r.name) === idk;
+          });
+        });
+        if (!inRecords) return;
+        entityId = 'per-' + hashText(idk);
       }
       if (b && !l) {
         // Absence locally is NOT a delete: identity/key mismatches
@@ -1761,7 +1853,9 @@
         delete diff.baseValues.Title;
         delete diff.localValues.Title;
       }
-      if (!b) { diff.patch.Name = name; diff.localValues.Name = name; }
+      if (!b || !b.personId) {
+        diff.patch.Name = name; diff.localValues.Name = name;
+      }
       var photoChanged = (b ? b.imageMarker : '') !== l.imageMarker;
       if (photoChanged && /^imghash:/.test(l.imageMarker)) {
         // Local marker is the server hash itself (Drive photo adopted from
@@ -1782,6 +1876,7 @@
         }
         if (body === undefined && l.imageMarker) {
           unsupported.push('photo body unavailable: ' + name);
+          unsupportedDetails.push({ kind: 'photo', name: name });
         } else {
           diff.patch.imageData = body || '';
           diff.baseValues.imageData = b && b.imageMarker ? '(photo)' : '';
@@ -1856,6 +1951,7 @@
       if (!variantRows.length) {
         if (stableStringify(b) !== stableStringify(l)) {
           unsupported.push('post without ID: ' + key);
+          unsupportedDetails.push({ kind: 'post', key: key });
         }
         return;
       }
@@ -1929,7 +2025,10 @@
       if (!b && !l) return;
       var entityId = (l && l.noticeId) || (b && b.noticeId) || '';
       if (!entityId) {
-        if (stableStringify(b) !== stableStringify(l)) unsupported.push('notice without ID: ' + pn);
+        if (stableStringify(b) !== stableStringify(l)) {
+          unsupported.push('notice without ID: ' + pn);
+          unsupportedDetails.push({ kind: 'notice', key: pn });
+        }
         return;
       }
       if (b && !l) return; // absence != delete (see person above)
@@ -2702,7 +2801,48 @@
     };
   }
 
+  // Error/toast summary for unsupported diffs: count + first few,
+  // never a 37-name wall (2026-12-17).
+  function summariseUnsupported(list) {
+    var items = (list || []).map(str).filter(Boolean);
+    if (items.length <= 3) return items.join('；');
+    return items.slice(0, 3).join('；') + '；等共 ' + items.length + ' 項';
+  }
+
+  // Partial save: unsupported person/post/notice/photo entries stay
+  // at base values in the new base, so they are not marked saved and
+  // a later sync cannot silently overwrite the held local edit.
+  function restoreUnsupportedIntoBase(newBase, baseSnapshot, details) {
+    var base = normaliseSnapshot(baseSnapshot);
+    var out = normaliseSnapshot(newBase);
+    (details || []).forEach(function(d) {
+      if (!d) return;
+      var cats = null, key = '';
+      if (d.kind === 'person') {
+        cats = ['nicknames', 'notes', 'images', 'colleaguesMeta'];
+        key = d.name;
+      } else if (d.kind === 'photo') {
+        cats = ['images']; key = d.name;
+      } else if (d.kind === 'post') {
+        cats = ['roleNotes', 'overrides', 'postsMeta']; key = d.key;
+      } else if (d.kind === 'notice') {
+        cats = ['noticesMeta']; key = d.key;
+      }
+      if (!cats || !key) return;
+      cats.forEach(function(cat) {
+        if (base[cat] && base[cat][key] !== undefined) {
+          out[cat][key] = base[cat][key];
+        } else {
+          delete out[cat][key];
+        }
+      });
+    });
+    return out;
+  }
+
   var api = {
+    summariseUnsupported: summariseUnsupported,
+    restoreUnsupportedIntoBase: restoreUnsupportedIntoBase,
     stripTitlePrefix: stripTitlePrefix,
     barePersonName: barePersonName,
     extractNicknameSuffix: extractNicknameSuffix,
