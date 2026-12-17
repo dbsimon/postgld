@@ -1392,62 +1392,81 @@ function readSheetData(name) {
 
 function computeOccupancy(mov, posts, today, retitleLinks) {
   if (retitleLinks === undefined) retitleLinks = readPostRetitleLinks_();
+  // 現任 rule (2026-12-17): holder = latest LANDING into the post
+  // with effective date <= today, always; leaving/departure/out
+  // records never vacate. Vacant only when no landing exists yet.
+  // Tie-break: effective date, then PN (year, then number), then
+  // source order (later record wins), mirroring the frontend.
+  function pnSortable_(pn) {
+    var m = String(pn || '').match(/(\d{1,4})\s*\/\s*(\d{4})/);
+    return m ? parseInt(m[2], 10) * 10000 + parseInt(m[1], 10) : 0;
+  }
+  var sorted = mov.map(function(m, i) { return { m: m, i: i }; })
+    .sort(function(a, b) {
+      var da = a.m.dateKey || '', db = b.m.dateKey || '';
+      if (da !== db) return da.localeCompare(db);
+      var pa = pnSortable_(a.m.pn), pb = pnSortable_(b.m.pn);
+      if (pa !== pb) return pa - pb;
+      return a.i - b.i;
+    }).map(function(x) { return x.m; });
   var state = {};
-  var sorted = mov.slice().sort(function(a, b) {
-    if ((a.dateKey || '') !== (b.dateKey || '')) return (a.dateKey || '').localeCompare(b.dateKey || '');
-    return (a.pn || '').localeCompare(b.pn || '');
-  });
-
+  function vacantEntry_() {
+    return { status: 'Vacant', holder: '', since: '', pn: '',
+      holderType: '', onAttachment: '', futureIncoming: '' };
+  }
   for (var i = 0; i < sorted.length; i++) {
     var m = sorted[i];
     if (m.superseded === 'TRUE' || m.cancelled === 'TRUE') continue;
     var dk = m.dateKey || '';
-    var isPast = dk <= today;
-
-    // Post-retitle (3.12): occupancy is keyed by canonical post key, so
-    // a movement recorded under the old title appoints/vacates the
-    // current-title post. Movement strings themselves are untouched.
-    var fromKey = canonicalPostIdentity_((m.fromPost || '') + '||' + (m.fromDept || ''), retitleLinks);
-    var depOcc = departureInfo_(m.movementType, m.departureReason, m.toPost, m.toDept);
-    // Departures vacate the from-post and appoint nobody (also legacy
-    // fake-post rows not yet converted).
+    if (!/^\d{8}$/.test(dk)) continue;
+    var fromKey = canonicalPostIdentity_(
+      (m.fromPost || '') + '||' + (m.fromDept || ''), retitleLinks);
+    var depOcc = departureInfo_(
+      m.movementType, m.departureReason, m.toPost, m.toDept);
     var toKey = depOcc.movementType === 'Departure'
-      ? '||' : canonicalPostIdentity_((m.toPost || '') + '||' + (m.toDept || ''), retitleLinks);
+      ? '||' : canonicalPostIdentity_(
+          (m.toPost || '') + '||' + (m.toDept || ''), retitleLinks);
     var rt = (m.remarkType || '').toLowerCase();
-    // Leave alone does not release a post. A different explicit destination
-    // represents a redeployment and is replayed as a substantive move below.
-    if (rt === 'no-pay-leave' && (toKey === '||' || toKey === fromKey)) continue;
-    if (fromKey !== '||' && isPast) {
-      if (state[fromKey] && samePersonName_(state[fromKey].holder, m.name || '')) {
-        state[fromKey] = { status: 'Vacant', holder: '', since: '', pn: '', holderType: '', onAttachment: '', futureIncoming: '' };
-      }
+    // Landing kinds mirror validation appointment kind.
+    var kind = '';
+    if (toKey !== '||' && depOcc.movementType !== 'Departure') {
+      if (rt === 'acting' || rt === 'continue-acting' ||
+          rt === 'fill-temporary-post') kind = 'Acting';
+      else if (rt === 'retitled' || rt === 'redeployed') {
+        kind = /\b(?:continue|continues|continuing)\s+acting\b|\bto\s+act\b|\bacting\s+as\b/i
+          .test(m.rawRemark || '') ? 'Acting' : 'Substantive';
+      } else if (rt === 'cease-acting') {
+        kind = fromKey === toKey ? '' : 'Substantive';
+      } else if (rt === 'no-pay-leave' || rt === 'transfer-out') {
+        kind = '';
+      } else if (rt === 'attachment') kind = 'Attachment';
+      else kind = 'Substantive';
     }
-
-    if (toKey === '||') continue;
-    var isFuture = dk > today;
-
-    if (isFuture) {
-      if (!state[toKey]) state[toKey] = { status: 'Occupied', holder: '', since: '', pn: '', holderType: '', onAttachment: '', futureIncoming: '' };
-      state[toKey].futureIncoming = stripTitlePrefix_(m.name);
+    if (dk > today) {
+      // Future landing: incoming only, never the holder yet.
+      if (kind) {
+        if (!state[toKey]) state[toKey] = vacantEntry_();
+        if (!state[toKey].futureIncoming) {
+          state[toKey].futureIncoming = stripTitlePrefix_(m.name);
+        }
+      }
       continue;
     }
-
-    var isAct  = rt === 'acting' || rt === 'continue-acting';
-    var isCease = rt === 'cease-acting';
-    var isOut  = rt === 'transfer-out';
-    var isAtt  = rt === 'attachment';
-
-    if (isCease || isOut) {
-      if (state[toKey] && samePersonName_(state[toKey].holder, m.name || '')) {
-        state[toKey] = { status: 'Vacant', holder: '', since: '', pn: '', holderType: '', onAttachment: '', futureIncoming: (state[toKey] || {}).futureIncoming || '' };
-      }
-    } else if (isAct) {
-      state[toKey] = { status: 'Acting', holder: stripTitlePrefix_(m.name), since: m.effDate || '', pn: m.pn || '', holderType: 'Acting', onAttachment: '', futureIncoming: (state[toKey] || {}).futureIncoming || '' };
-    } else if (isAtt) {
-      state[toKey] = { status: 'Occupied', holder: stripTitlePrefix_(m.name), since: m.effDate || '', pn: m.pn || '', holderType: 'Substantive', onAttachment: 'Yes', futureIncoming: (state[toKey] || {}).futureIncoming || '' };
-    } else {
-      state[toKey] = { status: 'Occupied', holder: stripTitlePrefix_(m.name), since: m.effDate || '', pn: m.pn || '', holderType: 'Substantive', onAttachment: '', futureIncoming: (state[toKey] || {}).futureIncoming || '' };
+    // Known post from a from-mention: vacant unless landed into.
+    if (fromKey !== '||' && !state[fromKey]) {
+      state[fromKey] = vacantEntry_();
     }
+    if (!kind) continue;
+    var prev = state[toKey] || vacantEntry_();
+    state[toKey] = {
+      status: kind === 'Acting' ? 'Acting' : 'Occupied',
+      holder: stripTitlePrefix_(m.name),
+      since: m.effDate || '',
+      pn: m.pn || '',
+      holderType: kind === 'Attachment' ? 'Substantive' : kind,
+      onAttachment: kind === 'Attachment' ? 'Yes' : '',
+      futureIncoming: prev.futureIncoming || ''
+    };
   }
   return state;
 }
@@ -4626,7 +4645,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.17-name-suffix',
+        version: '3.19-latest-landing',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
