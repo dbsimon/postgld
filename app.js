@@ -3529,6 +3529,7 @@ async function _tryDeltaSave(url, manualSave, options) {
     var localSnap = _localSyncSnapshot();
     var built = PostgldSync.buildOps(_baseSnapshot, localSnap, {
         imageBodies: personImages,
+        photoDirtyNames: _photoDirtyNames,
         titleFieldSupported: _titleFieldSupported(),
         departureFieldSupported: _departureFieldSupported(),
         dismissalsSupported: _dismissalsSupported,
@@ -3558,7 +3559,13 @@ async function _tryDeltaSave(url, manualSave, options) {
     // (and out of the new base, below), and say exactly what remains.
     var idlessDetails = built.unsupportedDetails || [];
     var onlyIdlessUnsupported = built.unsupported.length > 0 &&
-        idlessDetails.length === built.unsupported.length;
+        idlessDetails.length === built.unsupported.length &&
+        idlessDetails.every(function(d) {
+            return /^idless-/.test(d.kind || '');
+        });
+    var onlyPhotoUnsupported = built.unsupported.length > 0 &&
+        idlessDetails.length === built.unsupported.length &&
+        idlessDetails.every(function(d) { return d.kind === 'photo'; });
     var partialIdlessNote = '';
     if (built.unsupported.length) {
         var unsupportedSummary =
@@ -3576,6 +3583,8 @@ async function _tryDeltaSave(url, manualSave, options) {
                 '），資料未被儲存，改動仍保留在本機。' +
                 (onlyIdlessUnsupported
                     ? '請部署最新 GAS（會自動補回 Movement ID）後「立即同步」，再重新儲存該等改動。'
+                    : onlyPhotoUnsupported
+                    ? '相片本體不在本機，請重新上載該相片後再儲存；其他改動不受影響。'
                     : '請「立即同步」後重試；如屬災難復原，請用設定內的「管理員還原」。'));
         }
     }
