@@ -1862,19 +1862,56 @@
         // canonical/changes feed): nothing to upload, base just folds over.
         photoChanged = false;
       }
+      // Marker-format noise is not a photo edit: base carries the server
+      // imghash/Drive identity while local carries an img: body marker
+      // (or vice versa) for the SAME photo — the two marker forms can
+      // never string-match. Suffix colleagues hit this en masse after
+      // 4a/4b: bodies cached under the plain head ('CHAN Kit-fung')
+      // orphan-merged into the suffix identity ('CHAN Kit-fung, Dennis')
+      // as a bare marker with no body under that key, so every save
+      // reported 'photo body unavailable' x40 and saved nothing
+      // (2026-12-17). Only an explicitly dirty photo (new upload/delete
+      // this session, options.photoDirtyNames) is a real change; an
+      // unchanged photo never emits an op, body available or not.
+      var photoDirty = !!(options.photoDirtyNames &&
+        (options.photoDirtyNames[name] ||
+         Object.keys(options.photoDirtyNames).some(function(k) {
+           return options.photoDirtyNames[k] && samePersonName(k, name);
+         })));
+      var baseHasPhoto = !!((b && b.imageMarker) ||
+        (l && (l.imageHash || l.imageFileId)) ||
+        (b && (b.imageHash || b.imageFileId)));
+      if (photoChanged && options.photoDirtyNames && !photoDirty &&
+          baseHasPhoto && l.imageMarker) {
+        photoChanged = false;
+      }
       if (photoChanged) {
         var body = options.imageBodies ? options.imageBodies[name] : undefined;
         if (body === undefined && options.imageBodies) {
-          // Caller may key bodies by a title variant of the bare name.
+          // Caller may key bodies by a title variant, or by the plain
+          // head left over from the 4a suffix-strip ('CHAN Kit-fung'
+          // body for 'CHAN Kit-fung, Dennis'): remap by identity.
           var bodyKeys = Object.keys(options.imageBodies);
           for (var bk = 0; bk < bodyKeys.length; bk++) {
-            if (samePersonName(bodyKeys[bk], name)) {
+            if (samePersonName(bodyKeys[bk], name) ||
+                (extractNicknameSuffix(name) &&
+                 !extractNicknameSuffix(bodyKeys[bk]) &&
+                 personIdentityKey(stripNicknameSuffix(name)) ===
+                   personIdentityKey(bodyKeys[bk]))) {
               body = options.imageBodies[bodyKeys[bk]];
               break;
             }
           }
         }
-        if (body === undefined && l.imageMarker) {
+        if (body !== undefined && /^img:\d+:[0-9a-z]+$/.test(str(body))) {
+          body = undefined; // marker string, not a body
+        }
+        if (body === undefined && l.imageMarker && baseHasPhoto && !photoDirty) {
+          // No body to upload and the server already holds this photo:
+          // marker noise, not an edit. Never block the save.
+        } else if (body === undefined && l.imageMarker) {
+          // Only a genuine (dirty) upload can reach here; held local,
+          // unrelated ops still partial-save in the caller.
           unsupported.push('photo body unavailable: ' + name);
           unsupportedDetails.push({ kind: 'photo', name: name });
         } else {
