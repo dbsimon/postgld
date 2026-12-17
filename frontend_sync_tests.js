@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'4c-20261217'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=4c-20261217'));
+  assert.ok(bootstrap.includes("'4d-20261217'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=4d-20261217'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1465,7 +1465,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'4c-20261217'") && idx.includes('login-bootstrap.js?v=4c-20261217'));
+  assert.ok(boot.includes("'4d-20261217'") && idx.includes('login-bootstrap.js?v=4d-20261217'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2474,4 +2474,54 @@ test('4c: unsupported summary counts, restore keeps held entries at base', () =>
   const restored = sync.restoreUnsupportedIntoBase(newBase, base,
     [{ kind: 'person', name: 'CHAN Tai-man' }]);
   assert.strictEqual(restored.nicknames['CHAN Tai-man'], 'Old');
+});
+
+test('4d: canonical rebuild drops occupancy cache (no ghost holder)', () => {
+  const ctx = { console, Date, Math, JSON, String, Number, Array, Object,
+    RegExp, Map, Set,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    personNicknames: {}, personNotes: {}, personImages: {},
+    roleNotes: {}, postOverrides: {}, records: [] };
+  vm.createContext(ctx);
+  ['remark-parser.js', 'data-model.js', 'validation-engine.js',
+   'as-of-date-engine.js']
+    .forEach((f) => vm.runInContext(
+      fs.readFileSync(path.join(__dirname, f), 'utf8'), ctx));
+  const landing = { _movementId: 'g1', name: 'Mr CHAN Tai-man',
+    from_post: 'ASO(P&I)SD', from_dept: 'GLD', to_post: 'SO(Admin)',
+    to_dept: 'GLD', date: '01.03.2018', posting_notice: '1/2018',
+    remark: '' };
+  ctx.records = [landing];
+  vm.runInContext('syncCanonicalStores(records, {skipMetadataPersist:true})', ctx);
+  let rows = ctx.occupancyToRows(ctx.getCurrentOccupancy(), 'to_post', 'asc');
+  assert.ok(rows.some((r) => r.to_post === 'SO(Admin)' &&
+    /Tai-man/.test(r.name)), 'holder shows while movement alive');
+  // Delete flow: record spliced, caches invalidated, a render runs
+  // BEFORE the idle canonical rebuild (stale MovementStore), then the
+  // rebuild lands. The ghost must not survive the rebuild.
+  ctx.records = [];
+  vm.runInContext('invalidateOccupancyCache()', ctx);
+  rows = ctx.occupancyToRows(ctx.getCurrentOccupancy(), 'to_post', 'asc');
+  vm.runInContext('syncCanonicalStores(records, {skipMetadataPersist:true})', ctx);
+  rows = ctx.occupancyToRows(ctx.getCurrentOccupancy(), 'to_post', 'asc');
+  assert.ok(!rows.some((r) => r.to_post === 'SO(Admin)'),
+    'no SO(Admin) tile after its only movement is deleted: ' +
+    JSON.stringify(rows.filter((r) => /Admin/.test(r.to_post))));
+  assert.ok(!rows.some((r) => /Tai-man/.test(r.name || '')),
+    'deleted holder nowhere in 現任');
+});
+
+test('4d: holder derives from occupancy only; delete rebuilds first (source)', () => {
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(!app.includes('(rm3.holder'), 'no Posts-sheet holder fallback');
+  assert.ok(!app.includes('rm3.since'), 'no Posts-sheet since fallback');
+  const del = app.slice(app.indexOf('function deleteRecord'),
+    app.indexOf('function openEditModalByName'));
+  assert.ok(del.indexOf('syncCanonicalStores') > -1 &&
+    del.indexOf('syncCanonicalStores') < del.indexOf('_renderVisibleTab'),
+    'delete rebuilds canonical stores before rendering');
+  const dm = fs.readFileSync(path.join(__dirname, 'data-model.js'), 'utf8');
+  const sync = dm.slice(dm.indexOf('function syncCanonicalStores'));
+  assert.ok(sync.includes('invalidateOccupancyCache'),
+    'canonical rebuild invalidates occupancy cache');
 });
