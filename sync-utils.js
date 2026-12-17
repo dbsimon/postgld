@@ -65,8 +65,24 @@
   // Bare display name: strip a leading/trailing title token only when a
   // real name follows/precedes it. 'Miss' alone, 'Mistry', 'Drake' etc.
   // are untouched (title must be a separate token).
-  function stripTitlePrefix(name) {
+  // ', Nickname' suffix ('FAN Sau-lai, Sarah'): nickname is a separate
+  // field, never part of the canonical name/identity. Leaving it in
+  // split one colleague into two identities (FAN Sau-lai vs FAN
+  // Sau-lai, Sarah) and made every edit patch Name, conflicting
+  // whenever the row version had moved (2026-12-17). Head must have
+  // 2+ tokens so 'CHAN, Wai-man' (surname-first) is untouched.
+  function extractNicknameSuffix(name) {
     var n = str(name).trim().replace(/\s+/g, ' ');
+    var m = n.match(/^(.+?),\s*([A-Za-z][A-Za-z'\u2019-]*)$/);
+    if (!m || m[1].trim().split(' ').length < 2) return '';
+    return m[2];
+  }
+  function stripNicknameSuffix(name) {
+    var n = str(name).trim().replace(/\s+/g, ' ');
+    return extractNicknameSuffix(n) ? n.replace(/,\s*[A-Za-z][A-Za-z'\u2019-]*$/, '').trim() : n;
+  }
+  function stripTitlePrefix(name) {
+    var n = stripNicknameSuffix(str(name).trim().replace(/\s+/g, ' '));
     if (!n) return '';
     var m = n.match(TITLE_SUFFIX_RE);
     // Suffix form 'CHAN Wai-man, Miss' / 'CHAN Wai-man (Ms)': only when the
@@ -1033,6 +1049,23 @@
     var personMaps = canonicalPersonMaps(s, function (v) {
       return presenceOnly ? (v ? 'photo' : '') : imageMarker(v);
     });
+    // Nickname carried only as a ', Nickname' name suffix (legacy rows)
+    // becomes the nickname field value, so stripping it from the
+    // canonical name loses nothing.
+    (s.records || []).forEach(function(r) {
+      var nick = extractNicknameSuffix(r && r.name);
+      var bare = stripTitlePrefix(r && r.name);
+      if (nick && bare && !personMaps.nicknames[bare]) {
+        personMaps.nicknames[bare] = nick;
+      }
+    });
+    Object.keys(s.nicknames || {}).forEach(function(k) {
+      var nick2 = extractNicknameSuffix(k);
+      var bare2 = stripTitlePrefix(k);
+      if (nick2 && bare2 && !personMaps.nicknames[bare2]) {
+        personMaps.nicknames[bare2] = nick2;
+      }
+    });
     // Post-keyed maps merge punctuation/space spelling variants into
     // one entry under the display spelling (most recent mention).
     var postMaps = canonicalPostMaps(s,
@@ -1309,6 +1342,14 @@
         }
         return;
       }
+      // Derived state (validation result, remark parsing) is computed
+      // from other fields: patching it version-bumps the row and a
+      // validation-engine change re-emits hundreds of ops in one save
+      // (405-op wave 2026-12-17), invalidating every other session's
+      // base versions. Never patch derived fields on an existing row;
+      // a create still carries them once.
+      if (baseRec && (pair[0] === 'validationStatus' ||
+          pair[0] === 'validationIssues' || pair[0] === 'remarkType')) return;
       // Old GAS has no MovementType/DepartureReason columns and would
       // reject the whole batch: suppress until support is proven (base
       // snapshot carried the column, or caller flag). The departure
@@ -1325,6 +1366,7 @@
     });
     [['supersededFlag', 'Superseded'], ['cancelledFlag', 'Cancelled'], ['actingFlag', 'Acting Flag']]
       .forEach(function(pair) {
+        if (baseRec && pair[0] === 'actingFlag') return; // derived, see above
         var b = baseRec ? !!baseRec[pair[0]] : false;
         var l = localRec ? !!localRec[pair[0]] : false;
         if (!baseRec || b !== l) {
@@ -1436,6 +1478,54 @@
     });
     return edges;
   }
+  // Version tokens are concurrency state, not content: a snapshot
+  // rebuilt from local UI state routinely carries version 0 for
+  // untouched entities (meta not loaded after reload/revision
+  // shortcut). Folding that over the base erased every version, so
+  // the next edit to any untouched record went out baseVersion 0
+  // and conflicted already-exists (2026-12-17). Preserve old tokens
+  // wherever the new snapshot has none.
+  function preserveSnapshotVersions(newSnapshot, oldSnapshot) {
+    var next = normaliseSnapshot(newSnapshot);
+    if (!oldSnapshot) return next;
+    var old = normaliseSnapshot(oldSnapshot);
+    var oldRec = {};
+    old.records.forEach(function(r) { if (r.id) oldRec[r.id] = r; });
+    next.records.forEach(function(r) {
+      if (r.id && !r.version && oldRec[r.id]) r.version = oldRec[r.id].version || 0;
+    });
+    [['colleaguesMeta', 'personId'], ['postsMeta', 'postId'],
+     ['noticesMeta', 'noticeId']].forEach(function(pair) {
+      var cat = pair[0], idField = pair[1];
+      var oldById = {}, oldByKey = old[cat] || {};
+      Object.keys(oldByKey).forEach(function(k) {
+        var m = oldByKey[k];
+        if (m && m[idField]) oldById[String(m[idField])] = m;
+      });
+      Object.keys(next[cat] || {}).forEach(function(k) {
+        var m = next[cat][k];
+        if (!m || m.version) return;
+        var om = (m[idField] && oldById[String(m[idField])]) || oldByKey[k];
+        if (om && om.version) m.version = om.version;
+        if (cat === 'colleaguesMeta' && om && !m.imageVersion && om.imageVersion) {
+          m.imageVersion = om.imageVersion;
+        }
+        if (cat === 'postsMeta' && om && Array.isArray(m.variantPostIds)) {
+          var oldVar = {};
+          (om.variantPostIds || []).forEach(function(v) {
+            if (v && v.postId) oldVar[String(v.postId)] = v.version || 0;
+          });
+          m.variantPostIds.forEach(function(v) {
+            if (v && !v.version && oldVar[String(v.postId)]) {
+              v.version = oldVar[String(v.postId)];
+            }
+          });
+        }
+      });
+    });
+    return next;
+  }
+
   function buildOps(baseSnapshot, localSnapshot, options) {
     options = options || {};
     var base = normaliseSnapshot(baseSnapshot);
@@ -1619,7 +1709,10 @@
       } else if (!b && l) {
         var created = movementPatch(null, l, departureSupported);
         push({ entityType: 'movement', entityId: id, kind: 'upsert',
-               baseVersion: 0, patch: created.patch, label: label,
+               // Local record may carry the server version even when
+               // the base snapshot lost the entity: sending it lets
+               // GAS apply as an update instead of already-exists.
+               baseVersion: l.version || 0, patch: created.patch, label: label,
                baseValues: {}, localValues: created.localValues });
       } else {
         var diff = movementPatch(b, l, departureSupported);
@@ -1658,9 +1751,11 @@
         return;
       }
       if (b && !l) {
-        push({ entityType: 'person', entityId: entityId, kind: 'delete',
-               baseVersion: b.version || 0, patch: {}, label: name,
-               baseValues: { Name: name }, localValues: {} });
+        // Absence locally is NOT a delete: identity/key mismatches
+        // (nickname-suffix split, variant spelling) made live
+        // colleagues vanish from the local snapshot and a save
+        // tombstoned 13 still-referenced persons (2026-12-17).
+        // There is no UI delete for colleagues; never emit one.
         return;
       }
       // Inferred Rank is derived from the title prefix: never patch it
@@ -1779,11 +1874,9 @@
         return;
       }
       if (b && !l) {
-        variantRows.forEach(function(row) {
-          push({ entityType: 'post', entityId: row.postId, kind: 'delete',
-                 baseVersion: row.version || 0, patch: {}, label: key,
-                 baseValues: { 'Post Title': b.title }, localValues: {} });
-        });
+        // Absence != delete (see person above): 27 posts were
+        // tombstoned by one derived-churn save. Obsolete is a
+        // status patch, never an absence delete.
         return;
       }
       var diff = metaPatch(
@@ -1853,12 +1946,7 @@
         if (stableStringify(b) !== stableStringify(l)) unsupported.push('notice without ID: ' + pn);
         return;
       }
-      if (b && !l) {
-        push({ entityType: 'notice', entityId: entityId, kind: 'delete',
-               baseVersion: b.version || 0, patch: {}, label: 'PN ' + pn,
-               baseValues: { 'PN No.': pn }, localValues: {} });
-        return;
-      }
+      if (b && !l) return; // absence != delete (see person above)
       var diff = metaPatch(
         [['status', 'Status'], ['reviewStatus', 'Review Status'],
          ['sourceFile', 'Source File'], ['supersededBy', 'Superseded By']],
@@ -2631,6 +2719,9 @@
   var api = {
     stripTitlePrefix: stripTitlePrefix,
     barePersonName: barePersonName,
+    extractNicknameSuffix: extractNicknameSuffix,
+    preserveSnapshotVersions: preserveSnapshotVersions,
+    stripNicknameSuffix: stripNicknameSuffix,
     normaliseTitle: normaliseTitle,
     extractTitle: extractTitle,
     splitTitleName: splitTitleName,
