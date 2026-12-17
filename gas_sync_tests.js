@@ -1000,7 +1000,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.16-conflict-fix');
+  assert.strictEqual(ping.version, '3.17-name-suffix');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1604,6 +1604,29 @@ test('applyOps person create: title variant of existing colleague conflicts, no 
   assert.strictEqual(res2.applied.length, 1, JSON.stringify(res2));
 });
 
+test('name suffix 3.17: Athena/Karen are distinct colleagues; title variant still guarded', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  get(sandbox, { mode: 'canonical' });
+  post(sandbox, fullV2Payload(0));
+  const a = applyOps(sandbox, 'athena', [
+    { opId: 'a1', entityType: 'person', entityId: 'p-athena', kind: 'upsert',
+      baseVersion: 0, patch: { Name: 'Miss CHAN Hoi-ting, Athena' } }]);
+  assert.strictEqual(a.applied.length, 1, JSON.stringify(a));
+  const k = applyOps(sandbox, 'karen', [
+    { opId: 'k1', entityType: 'person', entityId: 'p-karen', kind: 'upsert',
+      baseVersion: 0, patch: { Name: 'Miss CHAN Hoi-ting, Karen' } }]);
+  assert.strictEqual(k.applied.length, 1, JSON.stringify(k));
+  const dup = applyOps(sandbox, 'athena-dup', [
+    { opId: 'a2', entityType: 'person', entityId: 'p-athena-2', kind: 'upsert',
+      baseVersion: 0, patch: { Name: 'Ms CHAN Hoi-ting, Athena' } }]);
+  assert.strictEqual(dup.applied.length, 0);
+  assert.strictEqual(dup.conflicts[0].reason, 'identity-exists');
+  const names = ss.getSheetByName('Colleagues').getDataRange().getValues()
+    .slice(1).map((r) => r[1]);
+  assert.ok(names.includes('CHAN Hoi-ting, Athena'), JSON.stringify(names));
+  assert.ok(names.includes('CHAN Hoi-ting, Karen'), JSON.stringify(names));
+});
+
 test('Title field: migration adds Title column, backfills latest movement title', () => {
   const { sandbox, ss, scriptProperties } = createMockGasEnv();
   // Pre-Title workbook: v3 tail without Title, bare colleague names,
@@ -1715,7 +1738,7 @@ test('ID backfill: blank/duplicate IDs in all masters get UUIDs, idempotent', ()
   assert.deepStrictEqual(mov.getDataRange().getValues().slice(1).map((r) => r[0]), ids);
   // Ping reports the new version.
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.16-conflict-fix');
+  assert.strictEqual(ping.version, '3.17-name-suffix');
 });
 
 test('busy: readable trigger skips when lock held, keeps dirty flag, tryLock(0)', () => {
@@ -1840,7 +1863,7 @@ test('departure migration: legacy fake-post rows converted, idempotent, revision
   const mig2 = sandbox.migrateToSchemaV3_();
   assert.strictEqual(mig2.departuresConverted, 0);
   assert.strictEqual(parseInt(scriptProperties.WORKBOOK_REVISION, 10), revBefore + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.16-conflict-fix');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.17-name-suffix');
 });
 
 test('departure applyOps: type/reason patch stored, destination cleared server-side', () => {
@@ -1973,7 +1996,7 @@ test('date-text 3.14: text + Date-cell round-trip x3, ISO patch stores text, res
   const grid3 = mov.getDataRange().getValues();
   assert.strictEqual(grid3[1][6], '18.04.2023', 'restore ISO -> text');
   assert.strictEqual(grid3[2][6], '18.04.2023', 'restore dmy -> padded text');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.16-conflict-fix');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.17-name-suffix');
 });
 
 test('date-text 3.14: retitle link EffectiveDate stored text, read back ISO', () => {
@@ -2144,7 +2167,7 @@ test('records-reconcile: compare matching, delta distribution, ambiguous skip, i
   assert.strictEqual(again.success, true);
   assert.strictEqual(again.changed, 0);
   assert.strictEqual(again.revision, rev + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.16-conflict-fix');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.17-name-suffix');
 });
 
 test('records-reconcile: missing Records tab and header mismatch are clear errors', () => {
@@ -2191,7 +2214,7 @@ test('validation dismissal: link op stored, canonical returns it, un-ignore/re-i
   canonical = get(sandbox, { mode: 'canonical' });
   assert.ok(canonical.validationDismissals['m0|C07|abc123'],
     'dismissal survives restore link rebuild');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.16-conflict-fix');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.17-name-suffix');
 });
 
 test('post retitle: link stored, canonical returns it, cycle rejected, unlink/resurrect, restore preserves', () => {
@@ -2228,7 +2251,7 @@ test('post retitle: link stored, canonical returns it, cycle rejected, unlink/re
   assert.deepStrictEqual(r4.conflicts, [], JSON.stringify(r4));
   canonical = get(sandbox, { mode: 'canonical' });
   assert.ok(canonical.postRetitleLinks[oldKey], 're-link resurrects');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.16-conflict-fix');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.17-name-suffix');
 });
 
 test('post identity: readable sheets merge variants; punct retitle no-op; duplicate post guard', () => {
@@ -2329,7 +2352,7 @@ test('post identity: readable sheets merge variants; punct retitle no-op; duplic
   assert.strictEqual(cycle.conflicts[0].reason, 'post-retitle-cycle');
   canonical = get(sandbox, { mode: 'canonical' });
   assert.strictEqual(canonical.postRetitleLinks[oldKey].retitledToKey, newKey);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.16-conflict-fix');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.17-name-suffix');
 });
 
 test('post identity: Current View holder fallback merges variant Posts rows', () => {
@@ -2389,7 +2412,7 @@ test('conflict 3.16: three-way clean applies, genuine same-field still conflicts
   assert.strictEqual(genuine.conflicts[0].reason, 'version-mismatch');
 });
 
-test('conflict 3.16: nickname Name canonicalised; derived patch is noop', () => {
+test('name suffix 3.17: suffix preserved in Name; derived patch is noop', () => {
   const { sandbox, ss } = createMockGasEnv();
   get(sandbox, { mode: 'canonical' });
   post(sandbox, fullV2Payload(0));
@@ -2400,7 +2423,7 @@ test('conflict 3.16: nickname Name canonicalised; derived patch is noop', () => 
         'Validation Status': 'ok', 'Validation Issues': '' } }]);
   assert.deepStrictEqual(res.conflicts, [], JSON.stringify(res));
   const after = ss.getSheetByName('Movements').getDataRange().getValues()[1];
-  assert.strictEqual(after[1], 'Miss FAN Sau-lai', 'nickname not stored in Name');
+  assert.strictEqual(after[1], 'Miss FAN Sau-lai, Sarah', 'suffix stored in Name');
   assert.strictEqual(after[19], before[19], 'validation status untouched');
   // Derived-only patch: applied noop, no version bump.
   const vBefore = after[26];
