@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'4a-20261217'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=4a-20261217'));
+  assert.ok(bootstrap.includes("'4b-20261217'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=4b-20261217'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1222,7 +1222,7 @@ test('departure: remark-only resignation with stated date synthesised', () => {
   assert.deepStrictEqual(out[0], successor, 'successor row unchanged');
   const dep = out[1];
   assert.strictEqual(dep.title, 'Ms');
-  assert.strictEqual(dep.name, 'WONG Ka-yan', 'nickname suffix canonicalised out of name');
+  assert.strictEqual(dep.name, 'WONG Ka-yan, Karen', 'nickname suffix preserved in name');
   assert.strictEqual(dep.movementType, 'Departure');
   assert.strictEqual(dep.departureReason, 'Resignation');
   assert.strictEqual(dep.from_post, 'SO(1)', 'from = successor To post');
@@ -1465,7 +1465,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'4a-20261217'") && idx.includes('login-bootstrap.js?v=4a-20261217'));
+  assert.ok(boot.includes("'4b-20261217'") && idx.includes('login-bootstrap.js?v=4b-20261217'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2328,30 +2328,56 @@ test('retitled/redeployed: incumbent holds destination, not vacant (PSO(Audit) c
     { remark: 'To continue acting as SO and post retitled' }), 'acting');
 });
 
-test('conflict 4a: nickname suffix is identity noise, never a Name patch (FAN case)', () => {
-  assert.strictEqual(sync.stripTitlePrefix('Miss FAN Sau-lai, Sarah'), 'FAN Sau-lai');
-  assert.strictEqual(sync.personIdentityKey('Miss FAN Sau-lai, Sarah'),
-    sync.personIdentityKey('Miss FAN Sau-lai'));
+test('name suffix 4b: , Nickname is part of name identity (Athena/Karen, FAN)', () => {
+  assert.strictEqual(sync.stripTitlePrefix('Miss CHAN Hoi-ting, Athena'), 'CHAN Hoi-ting, Athena');
+  assert.notStrictEqual(sync.personIdentityKey('Miss CHAN Hoi-ting, Athena'),
+    sync.personIdentityKey('Miss CHAN Hoi-ting, Karen'));
+  assert.strictEqual(sync.personIdentityKey('Miss CHAN Hoi-ting, Athena'),
+    sync.personIdentityKey('Ms CHAN Hoi-ting, Athena'), 'title still stripped');
   assert.strictEqual(sync.stripTitlePrefix('CHAN, Wai-man'), 'CHAN, Wai-man',
     'surname-first form untouched');
-  assert.strictEqual(sync.extractNicknameSuffix('FAN Sau-lai, Sarah'), 'Sarah');
-  const base = { records: [{ _movementId: 'f1', name: 'Miss FAN Sau-lai', title: 'Miss',
-    from_post: 'ASO(A)', from_dept: 'GLD', to_post: 'SO(B)', to_dept: 'GLD',
-    date: '03.09.2026', posting_notice: '6/2026', remark: '', version: 2 }] };
+  assert.strictEqual(sync.composeDisplayName('Miss', 'CHAN Hoi-ting, Athena'),
+    'Miss CHAN Hoi-ting, Athena');
+  // Edit sticks: renaming a movement to add the suffix patches Name once.
+  const base = { records: [{ _movementId: 'c1', name: 'Miss CHAN Hoi-ting', title: 'Miss',
+    from_post: 'ASO(B1)', from_dept: 'GLD', to_post: 'ASO(P-Stores1B)', to_dept: 'HKPF',
+    date: '16.06.2025', posting_notice: '8/2025', remark: '', version: 2 }] };
   const local = { records: [Object.assign({}, base.records[0],
-    { name: 'FAN Sau-lai, Sarah', remark: 'amended' })] };
+    { name: 'CHAN Hoi-ting, Athena' })] };
   const built = sync.buildOps(base, local, {});
   assert.strictEqual(built.ops.length, 1, JSON.stringify(built.ops));
-  assert.deepStrictEqual(built.ops[0].patch, { 'Raw Remark': 'amended' },
-    'only the amended field patches; Name does not');
-  assert.strictEqual(built.ops[0].baseVersion, 2);
-  // Nickname survives as the nickname field, derived from the suffix.
-  const norm = sync.normaliseSnapshot(local);
-  assert.strictEqual(norm.nicknames['FAN Sau-lai'], 'Sarah');
-  assert.strictEqual(norm.records[0].name, 'FAN Sau-lai');
-  // Save twice: second save has no ops.
-  const again = sync.buildOps(local, local, {});
-  assert.deepStrictEqual(again.ops, []);
+  assert.deepStrictEqual(built.ops[0].patch, { Name: 'Miss CHAN Hoi-ting, Athena' });
+  // FAN: suffix preserved consistently local/cloud -> save twice, no ops.
+  const fan = { records: [{ _movementId: 'f1', name: 'Miss FAN Sau-lai, Sarah', title: 'Miss',
+    from_post: 'ASO(A)', from_dept: 'GLD', to_post: 'SO(B)', to_dept: 'GLD',
+    date: '03.09.2026', posting_notice: '6/2026', remark: 'amended', version: 3 }] };
+  assert.deepStrictEqual(sync.buildOps(fan, fan, {}).ops, []);
+  const norm = sync.normaliseSnapshot(fan);
+  assert.strictEqual(norm.records[0].name, 'FAN Sau-lai, Sarah');
+  assert.strictEqual(norm.nicknames['FAN Sau-lai'], undefined,
+    'suffix not copied into Nickname field');
+  // Colleagues: Athena and Karen stay two entries with distinct IDs.
+  const maps = sync.canonicalPersonMaps({ colleaguesMeta: {
+    'Miss CHAN Hoi-ting, Athena': { personId: 'pAthena', version: 1 },
+    'Miss CHAN Hoi-ting, Karen': { personId: 'pKaren', version: 1 },
+    'Ms CHAN Hoi-ting, Athena': { personId: 'pAthena2', version: 1 } } });
+  assert.deepStrictEqual(Object.keys(maps.colleaguesMeta).sort(),
+    ['CHAN Hoi-ting, Athena', 'CHAN Hoi-ting, Karen']);
+});
+
+test('name suffix 4b: Athena/Karen same-day movements do not merge in validation', () => {
+  const ctx = loadValidationEngine();
+  const athena = { _movementId: 'ath', name: 'Miss CHAN Hoi-ting, Athena',
+    from_post: 'ASO(B1)', from_dept: 'GLD', to_post: 'ASO(P-Stores1B)', to_dept: 'HKPF',
+    date: '16.06.2025', remark: '', posting_notice: '8/2025' };
+  const karen = { _movementId: 'kar', name: 'Miss CHAN Hoi-ting, Karen',
+    from_post: 'ASO(P-Stores1B)', from_dept: 'HKPF', to_post: 'ASO', to_dept: 'GFS',
+    date: '16.06.2025', remark: '', posting_notice: '8/2025' };
+  const result = ctx.validateAllRecords([athena, karen]);
+  for (const r of result.results) {
+    assert.ok(!r.issues.some((i) => ['C01','C02'].includes(i.ruleId)),
+      'no merged-person error: ' + JSON.stringify(r.issues));
+  }
 });
 
 test('conflict 4a: derived validation/remark fields never patch existing rows', () => {
