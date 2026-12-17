@@ -20,8 +20,18 @@ function hashId(str) {
 // Colleague identity is the bare name: posting notices prefix the same
 // person inconsistently (Miss/Ms/Mrs/Mr/Dr). Titles never distinguish
 // people. Keep in sync with sync-utils.js stripTitlePrefix/personIdentityKey.
-function stripTitlePrefix(name) {
+function extractNicknameSuffix(name) {
   var n = String(name == null ? '' : name).trim().replace(/\s+/g, ' ');
+  var m = n.match(/^(.+?),\s*([A-Za-z][A-Za-z'\u2019-]*)$/);
+  if (!m || m[1].trim().split(' ').length < 2) return '';
+  return m[2];
+}
+function stripNicknameSuffix(name) {
+  var n = String(name == null ? '' : name).trim().replace(/\s+/g, ' ');
+  return extractNicknameSuffix(n) ? n.replace(/,\s*[A-Za-z][A-Za-z'\u2019-]*$/, '').trim() : n;
+}
+function stripTitlePrefix(name) {
+  var n = stripNicknameSuffix(String(name == null ? '' : name).trim().replace(/\s+/g, ' '));
   if (!n) return '';
   var m = n.match(/^(.+?)[,\s]+\(?\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)?\s*$/i);
   if (m && /[A-Za-z\u00C0-\u024F\u4E00-\u9FFF]/.test(m[1]) &&
