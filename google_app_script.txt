@@ -1562,7 +1562,8 @@ function stripNicknameSuffix_(name) {
   return extractNicknameSuffix_(n) ? n.replace(/,\s*[A-Za-z][A-Za-z'\u2019-]*$/, '').trim() : n;
 }
 function stripTitlePrefix_(name) {
-  var n = stripNicknameSuffix_(String(name == null ? '' : name).replace(/\s+/g, ' ').trim());
+  // ', Nickname' suffix is part of name/identity (Athena vs Karen).
+  var n = String(name == null ? '' : name).replace(/\s+/g, ' ').trim();
   if (!n) return '';
   var paren = n.replace(TITLE_PAREN_RE_, '').trim();
   if (paren && paren !== n && /[A-Za-z\u00C0-\u024F\u4E00-\u9FFF]/.test(paren)) n = paren;
@@ -3067,9 +3068,9 @@ function applyOpsUnderLock_(payload) {
       }
     }
 
-    // Movement Name canonicalisation: nickname suffix is a separate
-    // field; store Title + bare name only, so a local 'FAN Sau-lai,
-    // Sarah' never rewrites/conflicts against 'Miss FAN Sau-lai'.
+    // Movement Name canonicalisation: store Title + name, preserving
+    // a ', Nickname' suffix — it distinguishes same-name colleagues
+    // (CHAN Hoi-ting, Athena vs , Karen) and is part of identity.
     // Derived fields (validation/remark parsing) are stripped from
     // patches on existing rows: writing them version-bumps the row
     // and a validation change mass-emits ops (2026-12-17 wave).
@@ -4625,7 +4626,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.16-conflict-fix',
+        version: '3.17-name-suffix',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
