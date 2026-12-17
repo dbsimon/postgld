@@ -1261,6 +1261,14 @@ function getValidationSummary() {
 
 function syncCanonicalStores(recordsArray, options) {
   seedCanonicalFromFlat(recordsArray);
+  // Occupancy is cached by date only and replayed from MovementStore:
+  // a rebuild that swaps the store MUST drop the cache, or a render
+  // that ran between the edit (cache invalidated, store still stale)
+  // and this idle rebuild leaves a ghost holder cached indefinitely
+  // (deleted CHAN Tai-man still 現任 SO(Admin), 2026-12-17).
+  if (typeof invalidateOccupancyCache === 'function') {
+    invalidateOccupancyCache();
+  }
   // Honour skipMetadataPersist (app.js saveEdit passes it): a movement edit
   // does not change nicknames/notes/images/role notes, so re-persisting
   // them (photo bodies included) per edit was pure freeze.
