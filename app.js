@@ -125,6 +125,29 @@ function _mergedMetaFrom(map, name) {
     Object.keys(map).forEach(function(k) {
         if (_samePerson(k, name)) variants[k] = map[k];
     });
+    if (!Object.keys(variants).length &&
+        typeof extractNicknameSuffix === 'function' &&
+        !extractNicknameSuffix(_bareName(name))) {
+        // Plain-head lookup ('MAK Ka-fai') for a suffix colleague
+        // ('MAK Ka-fai, Angus'): resolve to the sole suffix variant
+        // (or the one the plain nickname names) so imageUpload
+        // targets the real server row instead of falling to legacy
+        // and vanishing on save (2026-12-23). Ambiguous plain head
+        // (Athena/Karen) with no nickname hint stays unresolved.
+        var plainIdk = (typeof personIdentityKey === 'function')
+            ? personIdentityKey(name) : '';
+        var suffixKeys = Object.keys(map).filter(function(k) {
+            return extractNicknameSuffix(_bareName(k)) &&
+                personIdentityKey(stripNicknameSuffix(_bareName(k))) === plainIdk;
+        });
+        var nick = (typeof personNicknames !== 'undefined')
+            ? String(_personMapGet(personNicknames, name) || '') : '';
+        var target = suffixKeys.filter(function(k) {
+            return nick && extractNicknameSuffix(_bareName(k)).toLowerCase() ===
+                nick.toLowerCase();
+        })[0] || (suffixKeys.length === 1 ? suffixKeys[0] : '');
+        if (target) variants[target] = map[target];
+    }
     var keys = Object.keys(variants);
     if (!keys.length) return null;
     if (typeof PostgldSync !== 'undefined' && PostgldSync.canonicalPersonMaps) {
@@ -954,6 +977,12 @@ function _personPhotoSrc(name, kind) {
     if (_photoDeletedLocally(name)) return '';
     var meta = _personMeta(name);
     var body = _personMapGet(personImages, name) || '';
+    if (!body && typeof extractNicknameSuffix === 'function' &&
+        extractNicknameSuffix(name)) {
+        // Body uploaded under the plain head still displays for the
+        // suffix identity.
+        body = _personMapGet(personImages, stripNicknameSuffix(name)) || '';
+    }
     if (body && (!_photoDirtyNames[name] ? (!meta || !meta.imageHash || _bodyMatchesMeta(name, body, meta)) : true)) {
         return body;
     }
