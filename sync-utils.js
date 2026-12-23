@@ -1627,9 +1627,27 @@
       });
       Object.keys(next[cat] || {}).forEach(function(k) {
         var m = next[cat][k];
-        if (!m || m.version) return;
+        if (!m) return;
         var om = (m[idField] && oldById[String(m[idField])]) || oldByKey[k];
-        if (om && om.version) m.version = om.version;
+        // Same key, different ID: the old snapshot's ID is the server
+        // row; the new one is a locally derived hash (PersonStore).
+        // Adopt the server ID — transferring only its version token
+        // to the derived ID made buildOps send a photo patch with
+        // baseVersion>0 and no Name to an entity GAS does not know:
+        // 'person-name-required' conflict, cloud blank (YIP Lai-shan
+        // oypt6x vs q87tq4, 2026-12-23).
+        if (cat === 'colleaguesMeta' && om && om[idField] &&
+            m[idField] && String(m[idField]) !== String(om[idField])) {
+          m[idField] = om[idField];
+          if (!m.imageHash && om.imageHash) m.imageHash = om.imageHash;
+          if (!m.imageFileId && om.imageFileId) m.imageFileId = om.imageFileId;
+        }
+        if (m.version) return;
+        if (om && om.version &&
+            (!m[idField] || !om[idField] ||
+             String(m[idField]) === String(om[idField]))) {
+          m.version = om.version;
+        }
         if (cat === 'colleaguesMeta' && om && !m.imageVersion && om.imageVersion) {
           m.imageVersion = om.imageVersion;
         }
@@ -2020,8 +2038,16 @@
         // photo (2026-12-23, 10 such rows). Name a possible create
         // (only when a real patch exists, so a suppressed Title-only
         // diff on old GAS stays suppressed).
-        if ((!b || !b.personId || !b.version) && !diff.patch.Name) {
+        if ((!b || !b.personId || !b.version ||
+             (diff.patch.imageData &&
+              !(b.imageMarker || b.imageHash || b.imageFileId))) &&
+            !diff.patch.Name) {
+          // Photo patch with no base photo identity: the entity ID
+          // may be a derived hash GAS has never seen. Name lets GAS
+          // identity-merge into the real Colleagues row instead of
+          // rejecting a blank-name create.
           diff.patch.Name = name;
+          diff.baseValues.Name = name;
           diff.localValues.Name = diff.patch.Name;
         }
         push({ entityType: 'person', entityId: entityId, kind: 'upsert',
