@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Posting Manager</title>
     <link rel="preconnect" href="https://cdn.tailwindcss.com" crossorigin>
-    <link rel="stylesheet" href="styles.css?v=4h-20261217">
+    <link rel="stylesheet" href="styles.css?v=4i-20261223">
 </head>
 <body class="bg-slate-50 min-h-screen" style="overflow:hidden">
 
@@ -291,7 +291,7 @@
                         <h4>一眼掌握編制與空缺</h4>
                         <p id="currentAsOfCaption">現任狀態依據已生效調動重播，並排除已取消或被取代的紀錄。</p>
                     </div>
-                    <div class="current-rule-note"><strong>計算規則</strong><span>無薪假本身不會令原職懸空；借調人員自生效日起列為目的地職位持有人，直至下一次調動。</span></div>
+                    <div class="current-rule-note"><strong>計算規則</strong><span>以所選日期之前最新到任者為現任；其後如有離開該職位的紀錄，職位即懸空。未來調動不影響所選日期的現任；無薪假本身不會令原職懸空。</span></div>
                 </div>
                 <div class="current-stats-grid px-4 md:px-6 pb-5">
                     <article class="current-stat-card stat-total"><span>職位總數</span><strong id="currentStatTotal">—</strong><small>所選日期已知職位</small></article>
@@ -665,7 +665,7 @@
         </div>
     </div>
 
-    <script src="login-bootstrap.js?v=4h-20261217"></script>
+    <script src="login-bootstrap.js?v=4i-20261223"></script>
     <input type="file" id="excelImport" accept=".xlsx, .xls" class="hidden" onchange="importFromExcel(event)" />
 
     <footer class="max-w-7xl mx-auto px-6 py-6 text-center text-xs text-slate-400">Copyright (c) Westdoor Streetson 2026 (v2.81)</footer>
