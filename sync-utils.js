@@ -174,38 +174,63 @@
   function isDepartureRecord(r) { return departureInfo(r).movementType === 'Departure'; }
 
   // ---- history copy text ---------------------------------------------------
-  // Plain-text lines for WhatsApp / MS Word: name, movement path and
-  // effective date only (no PN). opts.nameOf(row) supplies the displayed
-  // title+name (incl. ', Nickname' suffix); default is the raw name.
+  // Structured plain text for WhatsApp / MS Word (tabs preserved, so
+  // Word can convert to a table). Colleague focus: header name, then
+  // date<TAB>from<TAB>\u2192<TAB>to per movement. Post focus: header
+  // post, then date<TAB>name \u2014 from-post per landing (blank from
+  // keeps the trailing em dash). No PN in movement lines.
+  // opts: {focusType:'name'|'role'|'pn', focusLabel, nameOf(row)}.
+  // Without a focus, falls back to one name/path/date line per row.
   var DEPARTURE_COPY_LABELS = { 'Retirement': '\u9000\u4f11 Retirement',
     'Resignation': '\u8fad\u8077 Resignation',
     'Transfer-out': '\u8abf\u51fa Transfer-out' };
+  var HISTORY_COPY_RULE = '--------------------------------------------------';
   function copyPostLabel(post, dept) {
     post = str(post).trim(); dept = str(dept).trim();
     if (post && dept) return post + ' (' + dept + ')';
     return post || dept;
   }
-  function formatHistoryCopyLine(r, opts) {
-    r = r || {}; opts = opts || {};
-    var name = typeof opts.nameOf === 'function'
+  function copyNameOf(r, opts) {
+    return typeof opts.nameOf === 'function'
       ? str(opts.nameOf(r)).trim() : str(r.name).trim();
-    var from = copyPostLabel(r.from_post, r.from_dept);
+  }
+  function copyToLabel(r) {
     var info = departureInfo(r);
-    var to = info.movementType === 'Departure'
+    return info.movementType === 'Departure'
       ? (DEPARTURE_COPY_LABELS[info.departureReason] || '\u96e2\u8077 Departure')
       : copyPostLabel(r.to_post, r.to_dept);
+  }
+  function formatHistoryCopyLine(r, opts) {
+    r = r || {}; opts = opts || {};
+    var name = copyNameOf(r, opts);
+    var from = copyPostLabel(r.from_post, r.from_dept);
+    var to = copyToLabel(r);
+    var date = str(r.date).trim();
+    if (opts.focusType === 'name') {
+      return [date, from, '\u2192', to].join('\t');
+    }
+    if (opts.focusType === 'role') {
+      return date + '\t' + name + ' \u2014' + (from ? ' ' + from : '');
+    }
     var path = from && to ? from + ' \u2192 ' + to : (from || to);
     var parts = [];
     if (name) parts.push(name);
     if (path) parts.push(path);
-    var date = str(r.date).trim();
     if (date) parts.push(date);
     return parts.join(' \u2014 ');
   }
   function formatHistoryCopyText(rows, opts) {
-    return (rows || []).map(function (r) {
+    opts = opts || {};
+    var lines = (rows || []).map(function (r) {
       return formatHistoryCopyLine(r, opts);
-    }).filter(Boolean).join('\n');
+    }).filter(Boolean);
+    if (!lines.length) return '';
+    var label = str(opts.focusLabel).trim();
+    var heading = opts.focusType === 'name' ? 'Colleague:'
+      : opts.focusType === 'role' ? 'Post:'
+      : opts.focusType === 'pn' ? 'Posting Notice:' : '';
+    if (!heading || !label) return lines.join('\n');
+    return [heading, label, HISTORY_COPY_RULE].concat(lines).join('\n');
   }
 
   // ---- remark-only departures ---------------------------------------------
