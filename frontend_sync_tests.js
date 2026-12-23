@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'4h-20261217'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=4h-20261217'));
+  assert.ok(bootstrap.includes("'4i-20261223'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=4i-20261223'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1167,7 +1167,7 @@ test('departure: validation — many departures no C03, tenure ends, successor o
   assert.ok(codesNo.includes('D01') && !codesNo.includes('R04') && !codesNo.includes('R05'), codesNo);
 });
 
-test('departure: latest lander stays holder after departure, successor then holds', () => {
+test('departure: latest lander leaving vacates, successor then holds', () => {
   const ctx = { console, Date, Math, JSON, String, Number, Array, Object, RegExp, Map, Set,
     localStorage: { getItem: () => null, setItem: () => {} },
     personNicknames: {}, personNotes: {}, personImages: {}, roleNotes: {}, records: [] };
@@ -1183,8 +1183,8 @@ test('departure: latest lander stays holder after departure, successor then hold
   const snapAfter = ctx.getOccupancySnapshot('20270402');
   const rowsAfter = ctx.occupancyToRows(snapAfter, 'to_post', 'asc');
   const so1After = rowsAfter.find((r) => r.to_post === 'SO(1)');
-  assert.ok(so1After && !so1After.isVacant && /CHAN/.test(so1After.name),
-    'latest lander still holder after departure (現任 rule): ' + JSON.stringify(so1After));
+  assert.ok(so1After && so1After.isVacant && !so1After.name,
+    'departure vacates latest lander (現任 rule): ' + JSON.stringify(so1After));
   assert.ok(!rowsAfter.some((r) => r.to_post === 'Retirement'), 'no fake Retirement post');
   const snapLater = ctx.getOccupancySnapshot('20270601');
   const so1Later = ctx.occupancyToRows(snapLater, 'to_post', 'asc').find((r) => r.to_post === 'SO(1)');
@@ -1466,7 +1466,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'4h-20261217'") && idx.includes('login-bootstrap.js?v=4h-20261217'));
+  assert.ok(boot.includes("'4i-20261223'") && idx.includes('login-bootstrap.js?v=4i-20261223'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2115,7 +2115,7 @@ test('obsolete tag: dept cards grey + pill, listings tagged, current already', (
   assert.ok(app.includes('已撤銷 (Obsolete)</span>'));
   // Dept rows carry the flag; card greys out, holder still shown.
   assert.ok(app.includes('clone.isObsolete = _isPostObsolete(cParts.title'));
-  assert.ok(app.includes("drObsolete ? 'bg-slate-50 border-slate-200' : 'bg-emerald-50 border-emerald-100'"));
+  assert.ok(app.includes("drObsolete ? 'bg-slate-50 border-slate-200' : dr.isVacant ? 'bg-amber-50 border-amber-200' : 'bg-emerald-50 border-emerald-100'"), 'dept card states');
   assert.ok(app.includes('_obsoleteTagHtml(dr.to_post'));
   assert.ok(app.includes('現職人員：'), 'holder info still shown on obsolete card');
   // Database (desktop+mobile) and history route post cells tagged.
@@ -2360,7 +2360,7 @@ test('cease-acting: destination is substantive post taken up (SO(PS2) case)', ()
     'none', 'same-post cease-acting only ends acting');
 });
 
-test('latest landing 現任: left/departed still holder, successor/as-of/tie', () => {
+test('latest landing 現任: holder leaving vacates, successor/as-of/tie', () => {
   const ctx = { console, Date, Math, JSON, String, Number, Array, Object, RegExp, Map, Set,
     localStorage: { getItem: () => null, setItem: () => {} },
     personNicknames: {}, personNotes: {}, personImages: {}, roleNotes: {}, records: [] };
@@ -2394,18 +2394,23 @@ test('latest landing 現任: left/departed still holder, successor/as-of/tie', (
     { _movementId: 'l7', name: 'Mr EEE Five', from_post: 'SO(9)', from_dept: 'GLD',
       to_post: 'SO(2)', to_dept: 'GLD', date: '01.02.2025', posting_notice: '3/2025', remark: '' }]);
   const rowsAt = (d) => ctx.occupancyToRows(ctx.getOccupancySnapshot(d), 'to_post', 'asc');
-  // As-of before BBB: AAA holds SO(1) even after leaving it.
+  // AAA landed SO(1) then left to SO(2), no successor yet: vacant,
+  // no fallback (Anny SSO(SD) shape).
   let so1 = rowsAt('20241201').find((r) => r.to_post === 'SO(1)');
+  assert.ok(so1 && so1.isVacant && !so1.name,
+    'latest lander left = vacant: ' + JSON.stringify(so1));
+  // Before AAA left, AAA held SO(1).
+  so1 = rowsAt('20240301').find((r) => r.to_post === 'SO(1)');
   assert.ok(so1 && /AAA/.test(so1.name) && !so1.isVacant,
-    'left holder remains: ' + JSON.stringify(so1));
-  // AAA is latest lander of SO(2) at that date too (multiple posts ok),
-  // until EEE lands there in 2025.
+    'holder before leaving: ' + JSON.stringify(so1));
+  // AAA is latest lander of SO(2) at that date too, until EEE lands
+  // there in 2025.
   let so2 = rowsAt('20241201').find((r) => r.to_post === 'SO(2)');
   assert.ok(so2 && /AAA/.test(so2.name), 'same person, second post');
-  // After BBB departure: BBB still SO(1) holder.
+  // After BBB departure: SO(1) vacant again (departure vacates).
   so1 = rowsAt('20251201').find((r) => r.to_post === 'SO(1)');
-  assert.ok(so1 && /BBB/.test(so1.name) && !so1.isVacant,
-    'departed latest lander remains: ' + JSON.stringify(so1));
+  assert.ok(so1 && so1.isVacant && !so1.name,
+    'departed latest lander vacates: ' + JSON.stringify(so1));
   so2 = rowsAt('20251201').find((r) => r.to_post === 'SO(2)');
   assert.ok(so2 && /EEE/.test(so2.name), 'successor latest landing wins');
   const so3 = rowsAt('20251201').find((r) => r.to_post === 'SO(3)');
@@ -2420,6 +2425,67 @@ test('latest landing 現任: left/departed still holder, successor/as-of/tie', (
   // Before any landing into SO(1): no occupied entry.
   const early = rowsAt('20231201').find((r) => r.to_post === 'SO(1)');
   assert.ok(!early || early.isVacant, 'no landing yet = vacant/absent');
+});
+
+test('latest landing 現任: leaving semantics (successor/no-pay/cease/acting)', () => {
+  const ctx = { console, Date, Math, JSON, String, Number, Array, Object, RegExp, Map, Set,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    personNicknames: {}, personNotes: {}, personImages: {}, roleNotes: {}, records: [] };
+  vm.createContext(ctx);
+  ['remark-parser.js', 'data-model.js', 'validation-engine.js', 'as-of-date-engine.js'].forEach((f) =>
+    vm.runInContext(fs.readFileSync(path.join(__dirname, f), 'utf8'), ctx));
+  const rec = (id, name, fp, fd, tp, td, date, pn, remark, extra) =>
+    Object.assign({ _movementId: id, name, from_post: fp, from_dept: fd,
+      to_post: tp, to_dept: td, date, posting_notice: pn, remark: remark || '' }, extra || {});
+  ctx.seedCanonicalFromFlat([
+    // Same-day successor: AAA leaves SO(1), BBB lands SO(1) same day/PN.
+    rec('s1', 'Mr AAA One', '', '', 'SO(1)', 'GLD', '01.01.2024', '1/2024'),
+    rec('s2', 'Mr AAA One', 'SO(1)', 'GLD', 'SO(2)', 'GLD', '01.06.2024', '2/2024'),
+    rec('s3', 'Ms BBB Two', '', '', 'SO(1)', 'GLD', '01.06.2024', '2/2024'),
+    // Earlier lander leaving after successor landed: no vacate.
+    rec('s4', 'Mr CCC Three', '', '', 'SO(3)', 'GLD', '01.01.2024', '1/2024'),
+    rec('s5', 'Ms DDD Four', '', '', 'SO(3)', 'GLD', '01.01.2025', '1/2025'),
+    rec('s6', 'Mr CCC Three', 'SO(3)', 'GLD', 'SO(4)', 'GLD', '01.06.2025', '2/2025'),
+    // No-pay leave same post: stays. No-pay to different post: vacates.
+    rec('s7', 'Ms EEE Five', '', '', 'SO(5)', 'GLD', '01.01.2024', '1/2024'),
+    rec('s8', 'Ms EEE Five', 'SO(5)', 'GLD', 'SO(5)', 'GLD', '01.06.2024', '2/2024',
+      'On no pay leave'),
+    rec('s9', 'Mr FFF Six', '', '', 'SO(6)', 'GLD', '01.01.2024', '1/2024'),
+    rec('s10', 'Mr FFF Six', 'SO(6)', 'GLD', 'SO(7)', 'ICAC', '01.06.2024', '2/2024',
+      'On no pay leave to ICAC'),
+    // Acting elsewhere stated from substantive post: leaves it.
+    rec('s11', 'Ms GGG Seven', '', '', 'SO(8)', 'GLD', '01.01.2024', '1/2024'),
+    rec('s12', 'Ms GGG Seven', 'SO(8)', 'GLD', 'PSO(1)', 'GLD', '01.06.2024', '2/2024',
+      'To act as PSO vice Mr AAA One'),
+    // Cease-acting same post: acting holder vacates, substantive stays.
+    rec('s13', 'Mr HHH Eight', '', '', 'SO(9)', 'GLD', '01.01.2024', '1/2024',
+      'To act as SO vice Ms BBB Two'),
+    rec('s14', 'Mr HHH Eight', 'SO(9)', 'GLD', 'SO(9)', 'GLD', '01.06.2024', '2/2024',
+      'To cease acting as SO(9)'),
+    rec('s15', 'Ms III Nine', '', '', 'SO(10)', 'GLD', '01.01.2024', '1/2024'),
+    rec('s16', 'Ms III Nine', 'SO(10)', 'GLD', 'SO(10)', 'GLD', '01.06.2024', '2/2024',
+      'To cease acting as SO(10)'),
+    // Transfer-out vacates.
+    rec('s17', 'Mr JJJ Ten', '', '', 'SO(11)', 'GLD', '01.01.2024', '1/2024'),
+    rec('s18', 'Mr JJJ Ten', 'SO(11)', 'GLD', 'SO(12)', 'FSD', '01.06.2024', '2/2024',
+      'Transfer out to FSD')]);
+  const rows = ctx.occupancyToRows(ctx.getOccupancySnapshot('20241201'), 'to_post', 'asc');
+  const by = (post) => rows.find((r) => r.to_post === post);
+  assert.ok(by('SO(1)') && /BBB/.test(by('SO(1)').name) && !by('SO(1)').isVacant,
+    'same-day successor occupied: ' + JSON.stringify(by('SO(1)')));
+  const rows25 = ctx.occupancyToRows(ctx.getOccupancySnapshot('20251201'), 'to_post', 'asc');
+  const so3 = rows25.find((r) => r.to_post === 'SO(3)');
+  assert.ok(so3 && /DDD/.test(so3.name) && !so3.isVacant,
+    'earlier lander leaving does not vacate successor: ' + JSON.stringify(so3));
+  assert.ok(by('SO(5)') && /EEE/.test(by('SO(5)').name), 'no-pay same post stays');
+  assert.ok(by('SO(6)') && by('SO(6)').isVacant, 'no-pay to different post vacates');
+  assert.ok(by('SO(8)') && by('SO(8)').isVacant, 'acting elsewhere from post leaves');
+  assert.ok(by('PSO(1)') && /GGG/.test(by('PSO(1)').name) && by('PSO(1)').isActing,
+    'acting destination held');
+  assert.ok(by('SO(9)') && by('SO(9)').isVacant, 'cease-acting same post vacates acting holder');
+  assert.ok(by('SO(10)') && /III/.test(by('SO(10)').name),
+    'cease-acting same post keeps substantive holder');
+  assert.ok(by('SO(11)') && by('SO(11)').isVacant, 'transfer-out vacates');
 });
 
 test('name suffix 4b: , Nickname is part of name identity (Athena/Karen, FAN)', () => {
