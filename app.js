@@ -209,9 +209,13 @@ function _departureInfo(r) {
     return { movementType: 'Posting', departureReason: '' };
 }
 function _isDeparture(r) { return _departureInfo(r).movementType === 'Departure'; }
-// 現任 rule (2026-12-17): holder = latest LANDING into the post at
-// or before the as-of date, always; leaving/departure/out records
-// never vacate. Landing kinds mirror validation appointment kind.
+// 現任 rule (refined 2026-12-23): holder = latest LANDING into the
+// post at or before the as-of date, unless that holder then has a
+// later (still <= as-of) active movement leaving that post — then
+// vacant, no fallback to an earlier lander. Future movements never
+// affect the as-of view. Landing kinds mirror validation
+// appointment kind; leaving mirrors validation tenure-end,
+// kind-aware (see _isLeavingRecord).
 function _isLandingRecord(r) {
     if (!r || _isDeparture(r)) return false;
     if (!String(r.to_post || '').trim()) return false;
@@ -219,6 +223,42 @@ function _isLandingRecord(r) {
         return _validationAppointmentKind(r) !== 'none';
     }
     return true;
+}
+function _landingKindRecord(r) {
+    if (!_isLandingRecord(r)) return '';
+    return typeof _validationAppointmentKind === 'function'
+        ? _validationAppointmentKind(r) : 'substantive';
+}
+// Does flat record r leave canonical post fromCanonical, ending its
+// latest lander's tenure? holderKind is that lander's landing kind.
+// Departure/transfer-out leave; no-pay leave only to a different
+// post; cease-acting to a different post leaves, same post only
+// ends an acting holding; movement to the same canonical post is a
+// landing; anything else from the post (general/acting/attachment
+// elsewhere, unlinked retitle, blank destination) leaves.
+function _isLeavingRecord(r, fromCanonical, toCanonical, holderKind) {
+    if (!r || !fromCanonical || fromCanonical === '||') return false;
+    if (_isDeparture(r)) return true;
+    var remarkType = typeof _validationRemarkType === 'function'
+        ? _validationRemarkType(r)
+        : String(r.remarkType || 'general').toLowerCase();
+    if (remarkType === 'transfer-out') return true;
+    if (remarkType === 'no-pay-leave') {
+        return !!toCanonical && toCanonical !== '||' &&
+            toCanonical !== fromCanonical;
+    }
+    if (remarkType === 'cease-acting') {
+        return toCanonical !== fromCanonical || holderKind === 'acting';
+    }
+    if (toCanonical && toCanonical !== '||' &&
+        toCanonical === fromCanonical) return false;
+    return true;
+}
+function _recordOrderKey(r) {
+    var pn = String(r.posting_notice || '').match(/(\d+)\s*\/\s*(\d{4})/);
+    return (_cachedDateKey(r.date) || '') + '|' +
+        String(pn ? parseInt(pn[2]) * 10000 + parseInt(pn[1]) : 0)
+            .padStart(9, '0');
 }
 function _departureLabel(r) {
     var reason = _departureInfo(r).departureReason;
@@ -2069,7 +2109,8 @@ function _getMemoCurrentRows() {
             rows = occupancyToRows(snapshot, currentSortState.key, currentSortState.direction);
         } else {
             // Fallback: latest landing per post as of the selected
-            // date; leaving records never vacate (現任 rule).
+            // date; that holder's later leaving record (<= as-of)
+            // vacates, no fallback (現任 rule).
             var sortedRecs = records.slice().sort(function(a, b) {
                 var da = _cachedDateKey(a.date) || '';
                 var db = _cachedDateKey(b.date) || '';
@@ -2086,23 +2127,32 @@ function _getMemoCurrentRows() {
                 var dv = _cachedDateKey(r.date) || '';
                 if (dv > asOfDate) continue;
                 var fk = getRoleKey(r.from_post, r.from_dept);
+                var tk = getRoleKey(r.to_post, r.to_dept);
+                var tkCanon = tk !== '||' ? _canonicalPostIdentity(tk) : '||';
                 if (fk !== '||') {
-                    // From-only mention: known post, vacant unless a
-                    // landing exists; never overwrites a holder.
                     var fDisplay = _postDisplayKey(fk);
                     fk = _canonicalPostIdentity(fk);
                     var fParts = _splitPostKey(fDisplay);
                     var ex = postState.get(fk);
-                    if (!ex) postState.set(fk, { status: 'vacant', action: 'KNOWN', dateVal: dv, record: r, to_post: fParts.title, to_dept: fParts.dept, lastDate: r.date });
-                    else if (ex.status === 'vacant' && dv >= ex.dateVal) postState.set(fk, { status: 'vacant', action: 'KNOWN', dateVal: dv, record: r, to_post: fParts.title, to_dept: fParts.dept, lastDate: r.date });
+                    if (ex && ex.status === 'occupied' &&
+                        _samePerson(r.name, ex.record.name) &&
+                        _isLeavingRecord(r, fk, tkCanon, ex.kind)) {
+                        // Latest lander left: vacant, no fallback.
+                        postState.set(fk, { status: 'vacant', action: 'LEFT', dateVal: dv, record: r, to_post: ex.to_post, to_dept: ex.to_dept, lastDate: r.date });
+                    } else if (!ex) {
+                        // From-only mention: known post, vacant
+                        // unless a landing exists.
+                        postState.set(fk, { status: 'vacant', action: 'KNOWN', dateVal: dv, record: r, to_post: fParts.title, to_dept: fParts.dept, lastDate: r.date });
+                    } else if (ex.status === 'vacant' && dv >= ex.dateVal) {
+                        postState.set(fk, { status: 'vacant', action: 'KNOWN', dateVal: dv, record: r, to_post: fParts.title, to_dept: fParts.dept, lastDate: r.date });
+                    }
                 }
-                var tk = getRoleKey(r.to_post, r.to_dept);
                 if (tk !== '||' && _isLandingRecord(r)) {
                     var tDisplay = _postDisplayKey(tk);
-                    tk = _canonicalPostIdentity(tk);
+                    tk = tkCanon;
                     var tParts = _splitPostKey(tDisplay);
                     var ex2 = postState.get(tk);
-                    if (!ex2 || dv >= ex2.dateVal) postState.set(tk, { status: 'occupied', action: 'JOIN', dateVal: dv, record: r, to_post: tParts.title, to_dept: tParts.dept, lastDate: r.date });
+                    if (!ex2 || dv >= ex2.dateVal) postState.set(tk, { status: 'occupied', action: 'JOIN', dateVal: dv, record: r, kind: _landingKindRecord(r), to_post: tParts.title, to_dept: tParts.dept, lastDate: r.date });
                 }
             }
             rows = Array.from(postState.entries()).map(function(e) {
@@ -6474,9 +6524,11 @@ function renderHistoryView() {
             for (var di = 0; di < deptRows.length; di++) {
                 var dr = deptRows[di];
                 var drObsolete = dr.isObsolete || _isPostObsolete(dr.to_post + '||' + dr.to_dept);
-                html += '<div class="p-4 rounded-xl border ' + (drObsolete ? 'bg-slate-50 border-slate-200' : 'bg-emerald-50 border-emerald-100') + '">' +
+                html += '<div class="p-4 rounded-xl border ' + (drObsolete ? 'bg-slate-50 border-slate-200' : dr.isVacant ? 'bg-amber-50 border-amber-200' : 'bg-emerald-50 border-emerald-100') + '">' +
                     '<div class="font-bold ' + (drObsolete ? 'text-slate-500' : 'text-slate-800') + ' text-sm cursor-pointer hover:underline" onclick="viewHistory(\'role\', \'' + escapeJsHtml(dr.to_post) + '\', \'' + escapeJsHtml(dr.to_dept) + '\')">' + escapeHtml(dr.to_post) + ' (' + escapeHtml(dr.to_dept) + ')' + (drObsolete ? _obsoleteTagHtml(dr.to_post + '||' + dr.to_dept) : '') + '</div>' +
-                    '<div class="text-slate-600 mt-2 text-sm">現職人員：<span class="font-semibold ' + (drObsolete ? 'text-slate-500' : 'text-emerald-700') + ' cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(dr.name) + '\')">' + escapeHtml(_displayName(dr.name)) + '</span></div>' +
+                    (dr.isVacant && !drObsolete
+                        ? '<div class="text-amber-700 mt-2 text-sm font-semibold">空缺 Vacant</div>'
+                        : '<div class="text-slate-600 mt-2 text-sm">現職人員：<span class="font-semibold ' + (drObsolete ? 'text-slate-500' : 'text-emerald-700') + ' cursor-pointer hover:underline" onclick="viewHistory(\'name\', \'' + escapeJsHtml(dr.name) + '\')">' + escapeHtml(_displayName(dr.name)) + '</span></div>') +
                     '<div class="text-[11px] text-slate-400 mt-2">生效日期：' + escapeHtml(dr.date) + ' ・ PN：<span class="cursor-pointer hover:underline" onclick="viewHistory(\'pn\', \'' + escapeJsHtml(dr.posting_notice) + '\')">' + escapeHtml(dr.posting_notice) + '</span></div>' +
                 '</div>';
             }
@@ -6627,32 +6679,67 @@ function _computeDerivedStatuses(filtered, targetType) {
 }
 
 function _getMemoHistoryDeptRows(deptName) {
+    // Department 現職 cards follow the 現任 rule at the as-of date:
+    // latest landing <= as-of holds, unless that holder then left
+    // (<= as-of) — then the post shows vacant, no fallback.
+    var asOfDate = typeof getAsOfDateKey === 'function'
+        ? getAsOfDateKey() : '99999999';
     var latestByRole = {};
     for (var i = 0; i < records.length; i++) {
         var r = records[i];
-        if (!_isLandingRecord(r)) continue;  // latest landing only
-        var d = (r.to_dept || '').trim();
-        var p = (r.to_post || '').trim();
-        if (!p) continue;
-        // Collapse alias titles / spelling variants into the one
-        // post; the row belongs to the display dept (and stays
-        // findable from any dept spelling / old dept name), displayed
-        // under the display title.
-        var canonical = _canonicalPostIdentity(p + '||' + d);
-        var cParts = _splitPostKey(_postDisplayKey(p + '||' + d));
-        var deptIdentity = _searchIdentityText(deptName);
-        if (_searchIdentityText(d) !== deptIdentity &&
-            _searchIdentityText(cParts.dept) !== deptIdentity) continue;
+        if (r.supersededFlag || r.cancelledFlag) continue;
         var dk = _cachedDateKey(r.date || '');
-        var ex = latestByRole[canonical];
-        if (!ex || dk > _cachedDateKey(ex.date || '')) {
-            var clone = Object.assign({}, r);
-            clone.to_post = cParts.title;
-            clone.to_dept = cParts.dept;
-            clone.isObsolete = _isPostObsolete(cParts.title + '||' + cParts.dept);
-            latestByRole[canonical] = clone;
+        if (!dk || dk > asOfDate) continue;
+        if (_isLandingRecord(r)) {
+            var d = (r.to_dept || '').trim();
+            var post = (r.to_post || '').trim();
+            if (!post) continue;
+            // Collapse alias titles / spelling variants into the one
+            // post; the row belongs to the display dept (and stays
+            // findable from any dept spelling / old dept name),
+            // displayed under the display title.
+            var canonical = _canonicalPostIdentity(post + '||' + d);
+            var cParts = _splitPostKey(_postDisplayKey(post + '||' + d));
+            var deptIdentity = _searchIdentityText(deptName);
+            if (_searchIdentityText(d) !== deptIdentity &&
+                _searchIdentityText(cParts.dept) !== deptIdentity) continue;
+            var ex = latestByRole[canonical];
+            if (!ex || _recordOrderKey(r) >= _recordOrderKey(ex)) {
+                var clone = Object.assign({}, r);
+                clone.to_post = cParts.title;
+                clone.to_dept = cParts.dept;
+                clone.isObsolete = _isPostObsolete(cParts.title + '||' + cParts.dept);
+                clone.isVacant = false;
+                clone._landingKind = _landingKindRecord(r);
+                latestByRole[canonical] = clone;
+            }
         }
     }
+    // Leaving pass: latest lander's later leaving record vacates.
+    Object.keys(latestByRole).forEach(function(canonical) {
+        var holder = latestByRole[canonical];
+        var leaving = null;
+        for (var j = 0; j < records.length; j++) {
+            var r = records[j];
+            if (r.supersededFlag || r.cancelledFlag) continue;
+            var dk = _cachedDateKey(r.date || '');
+            if (!dk || dk > asOfDate) continue;
+            if (!_samePerson(r.name, holder.name)) continue;
+            if (_recordOrderKey(r) <= _recordOrderKey(holder)) continue;
+            var fk = getRoleKey(r.from_post, r.from_dept);
+            if (fk === '||' || _canonicalPostIdentity(fk) !== canonical) continue;
+            var tk = getRoleKey(r.to_post, r.to_dept);
+            var tkCanon = tk !== '||' ? _canonicalPostIdentity(tk) : '||';
+            if (!_isLeavingRecord(r, canonical, tkCanon, holder._landingKind)) continue;
+            if (!leaving || _recordOrderKey(r) >= _recordOrderKey(leaving)) leaving = r;
+        }
+        if (leaving && !holder.isObsolete) {
+            holder.isVacant = true;
+            holder.name = '';
+            holder.date = leaving.date;
+            holder.posting_notice = leaving.posting_notice;
+        }
+    });
     var rows = Object.values(latestByRole);
     rows.sort(function(a, b) { return (a.to_post || '').localeCompare(b.to_post || '', 'en') || (a.name || '').localeCompare(b.name || '', 'en'); });
     return rows;
@@ -6874,9 +6961,19 @@ async function exportToExcel() {
             // spelling. Records sheet above keeps original strings.
             const fromKey = getRoleKey(r.from_post, r.from_dept);
             const toKey = getRoleKey(r.to_post, r.to_dept);
-            // Latest landing holds; leaving never vacates.
-            if (fromKey !== '||' && !postState.has(_canonicalPostIdentity(fromKey))) postState.set(_canonicalPostIdentity(fromKey), { status: 'vacant', holder: '', record: r, displayKey: _postDisplayKey(fromKey) });
-            if (_isLandingRecord(r) && toKey !== '||') postState.set(_canonicalPostIdentity(toKey), { status: 'occupied', holder: r.name, record: r, displayKey: _postDisplayKey(toKey) });
+            // Latest landing holds, unless that holder then left
+            // the post — then vacant, no fallback (現任 rule).
+            var fromCanon = fromKey !== '||' ? _canonicalPostIdentity(fromKey) : '||';
+            var toCanon = toKey !== '||' ? _canonicalPostIdentity(toKey) : '||';
+            var fromState = fromCanon !== '||' ? postState.get(fromCanon) : null;
+            if (fromState && fromState.status === 'occupied' &&
+                _samePerson(r.name, fromState.holder) &&
+                _isLeavingRecord(r, fromCanon, toCanon, fromState.kind)) {
+                postState.set(fromCanon, { status: 'vacant', holder: '', record: r, displayKey: fromState.displayKey });
+            } else if (fromCanon !== '||' && !postState.has(fromCanon)) {
+                postState.set(fromCanon, { status: 'vacant', holder: '', record: r, displayKey: _postDisplayKey(fromKey) });
+            }
+            if (_isLandingRecord(r) && toCanon !== '||') postState.set(toCanon, { status: 'occupied', holder: r.name, record: r, kind: _landingKindRecord(r), displayKey: _postDisplayKey(toKey) });
         });
 
         const allPostIdentities = new Set([...postState.keys(),
