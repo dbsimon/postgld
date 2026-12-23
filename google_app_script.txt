@@ -3276,6 +3276,7 @@ function applyOpsUnderLock_(payload) {
           var st = normaliseTitle_(sv), pt = normaliseTitle_(pv);
           if ((st === 'Miss' || st === 'Ms') && (pt === 'Miss' || pt === 'Ms')) continue;
         }
+        if (field === 'Name' && samePersonName_(sv, pv)) continue;
         if (sv !== pv) return false;
       }
       return true;
@@ -3340,6 +3341,20 @@ function applyOpsUnderLock_(payload) {
           if (mergeClean) {
             op.entityId = String(prow[0]);
             baseVersion = serverVersion;
+            if (patchEqualsServer_()) {
+              // Same photo already on the real row (imageUpload landed,
+              // save re-sent it under a derived ID): no-op, no bump.
+              applied.push({ opId: op.opId, entityType: op.entityType,
+                entityId: op.entityId, newVersion: serverVersion,
+                noop: true,
+                imageVersion: idx.ImageVersion !== undefined
+                  ? (parseInt(prow[idx.ImageVersion], 10) || 0) : 0,
+                imageHash: idx.ImageHash !== undefined
+                  ? String(prow[idx.ImageHash] || '') : '',
+                imageFileId: idx.ImageFileId !== undefined
+                  ? String(prow[idx.ImageFileId] || '') : '' });
+              return;
+            }
             if (plainHeadMatch) {
               delete op.patch.Name;
               delete op.patch.Nickname;
@@ -4765,7 +4780,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.22-photo-gone',
+        version: '3.23-photo-conflict-yip',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
