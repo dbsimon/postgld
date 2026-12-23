@@ -3272,6 +3272,10 @@ function applyOpsUnderLock_(payload) {
           sv = dateOnlyText_(serverVal);
           pv = dateOnlyText_(patchVal);
         }
+        if (field === 'Title') {
+          var st = normaliseTitle_(sv), pt = normaliseTitle_(pv);
+          if ((st === 'Miss' || st === 'Ms') && (pt === 'Miss' || pt === 'Ms')) continue;
+        }
         if (sv !== pv) return false;
       }
       return true;
@@ -3294,8 +3298,43 @@ function applyOpsUnderLock_(payload) {
         if (!prow[0] || String(prow[0]) === String(op.entityId)) continue;
         if (idx.DeletedAt !== undefined && prow[idx.DeletedAt]) continue;
         if (samePersonName_(prow[idx.Name], op.patch.Name)) {
-          row = prow;
+          row = prow; rowIndex = pi2;
           serverVersion = parseInt(prow[idx.Version], 10) || 0;
+          // Photo/nickname save for a colleague whose local ID is a
+          // derived hash (no server meta loaded): merging into the
+          // existing row is the user's intent, not a conflict, when
+          // every patched field is blank/equal on the server (photo:
+          // no photo yet or identical body). A differing nickname/
+          // notes/photo still conflicts for a human choice.
+          var mergeClean = op.patch.imageData !== undefined;
+          Object.keys(op.patch).forEach(function(f) {
+            if (!mergeClean) return;
+            if (f === 'imageThumbData') return;
+            if (f === 'imageData') {
+              var mb = op.patch[f] ? String(op.patch[f]) : '';
+              var mh = idx.ImageHash !== undefined ? String(prow[idx.ImageHash] || '') : '';
+              if (mb && mh && hashContent_(mb) !== mh) mergeClean = false;
+              if (!mb && mh) mergeClean = false;
+              return;
+            }
+            if (['Name', 'Title', 'Nickname', 'Notes', 'Contact URL',
+                 'Image Filename'].indexOf(f) === -1) { mergeClean = false; return; }
+            var sv2 = idx[f] !== undefined ? String(prow[idx[f]] || '') : '';
+            var pv2 = String(op.patch[f] || '');
+            if (!sv2 || sv2 === pv2) return;
+            if (f === 'Name' && samePersonName_(sv2, pv2)) return;
+            if (f === 'Title') {
+              var st2 = normaliseTitle_(sv2), pt2 = normaliseTitle_(pv2);
+              if ((st2 === 'Miss' || st2 === 'Ms') &&
+                  (pt2 === 'Miss' || pt2 === 'Ms')) return;
+            }
+            mergeClean = false;
+          });
+          if (mergeClean) {
+            op.entityId = String(prow[0]);
+            baseVersion = serverVersion;
+            break;
+          }
           conflict('identity-exists');
           return;
         }
@@ -3341,6 +3380,10 @@ function applyOpsUnderLock_(payload) {
       if (field === 'Effective Date' || field === 'Current Since' ||
           field === 'EffectiveDate') return dateOnlyText_(v);
       if (field === 'Name') return stripTitlePrefix_(s).toLowerCase();
+      if (field === 'Title') {
+        var t = normaliseTitle_(s);
+        return (t === 'Miss' || t === 'Ms') ? 'Ms' : t;
+      }
       if (field === 'Superseded' || field === 'Cancelled' ||
           field === 'Acting Flag') return s.toUpperCase() === 'TRUE' || s === '1' ? 'TRUE' : 'FALSE';
       return s.trim();
@@ -3368,6 +3411,22 @@ function applyOpsUnderLock_(payload) {
         if (serverCanon !== canonField_(f, bv[f])) return false;
       }
       return true;
+    }
+    // Photo concurrency is ImageVersion, not entity Version:
+    // imageUpload bumps only ImageVersion, so a delta photo patch
+    // based on an older photo would otherwise silently overwrite a
+    // concurrent upload. Identical body / already-deleted is a no-op
+    // (patchEqualsServer_ above); anything else must match base.
+    if (row && !serverDeleted && op.entityType === 'person' &&
+        op.kind === 'upsert' && op.patch &&
+        op.patch.imageData !== undefined &&
+        op.baseImageVersion !== undefined && op.baseImageVersion !== null) {
+      var serverImageVersion = idx.ImageVersion !== undefined
+        ? (parseInt(row[idx.ImageVersion], 10) || 0) : 0;
+      if (Number(op.baseImageVersion) !== serverImageVersion &&
+          !patchEqualsServer_()) {
+        conflict('image-version-mismatch'); return;
+      }
     }
     if (op.entityType !== 'link') {
       if (row && baseVersion === 0 && op.kind === 'upsert' && !serverDeleted &&
@@ -3490,6 +3549,12 @@ function applyOpsUnderLock_(payload) {
     var appliedEntry = { opId: op.opId, entityType: op.entityType,
       entityId: op.entityId, newVersion: newVersion };
     if (imageStored) appliedEntry.imageStored = imageStored;
+    if (imageFeed) {
+      appliedEntry.imageVersion = imageFeed.imageVersion;
+      appliedEntry.imageHash = imageFeed.imageHash;
+      appliedEntry.imageFileId = String(row[idx.ImageFileId] || '');
+      appliedEntry.imageThumbFileId = String(row[idx.ImageThumbFileId] || '');
+    }
     applied.push(appliedEntry);
     realApplied++;
     var feedPatch = {};
@@ -4682,7 +4747,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.20-latest-landing-leaving',
+        version: '3.21-photo-upload-conflict',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
