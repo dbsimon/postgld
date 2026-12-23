@@ -1913,9 +1913,6 @@
         delete diff.baseValues.Title;
         delete diff.localValues.Title;
       }
-      if (!b || !b.personId) {
-        diff.patch.Name = name; diff.localValues.Name = name;
-      }
       var photoChanged = (b ? b.imageMarker : '') !== l.imageMarker;
       if (photoChanged && /^imghash:/.test(l.imageMarker)) {
         // Local marker is the server hash itself (Drive photo adopted from
@@ -1941,8 +1938,13 @@
       var baseHasPhoto = !!((b && b.imageMarker) ||
         (l && (l.imageHash || l.imageFileId)) ||
         (b && (b.imageHash || b.imageFileId)));
-      if (photoChanged && options.photoDirtyNames && !photoDirty &&
-          baseHasPhoto && l.imageMarker) {
+      if (photoChanged && options.photoDirtyNames && !photoDirty) {
+        // Includes the deletion-shaped case (base imghash marker,
+        // local marker absent because meta/body was not loaded this
+        // session): a non-dirty disappearance is never a photo
+        // delete. Only removePersonImage/Excel import mark dirty.
+        // Saves on 2026-12-23 deleted 27 then 8 colleagues' photos
+        // this way after a single upload.
         photoChanged = false;
       }
       if (photoChanged) {
@@ -1981,6 +1983,16 @@
         }
       }
       if (Object.keys(diff.patch).length) {
+        // A base meta with version 0 is a local-only PersonStore
+        // entry, not proof a Colleagues row exists: without Name in
+        // the patch GAS created blank-name rows carrying only the
+        // photo (2026-12-23, 10 such rows). Name a possible create
+        // (only when a real patch exists, so a suppressed Title-only
+        // diff on old GAS stays suppressed).
+        if ((!b || !b.personId || !b.version) && !diff.patch.Name) {
+          diff.patch.Name = name;
+          diff.localValues.Name = diff.patch.Name;
+        }
         push({ entityType: 'person', entityId: entityId, kind: 'upsert',
                baseVersion: b ? (b.version || 0) : 0,
                baseImageVersion: b ? (b.imageVersion || 0) : 0,
