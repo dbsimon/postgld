@@ -766,6 +766,7 @@
     // same 4a derived leftover even when a plain-name row also exists:
     // drop it so it never patches the Nickname column (Puk: suffix
     // distinguishes in the Name, nothing to do with Nickname field).
+    var plainNickHints = {};
     Object.keys(out.nicknames).forEach(function(name) {
       if (extractNicknameSuffix(name)) return;
       var nick = str(out.nicknames[name]);
@@ -776,7 +777,12 @@
             personIdentityKey(name) &&
           extractNicknameSuffix(k).toLowerCase() === nick.toLowerCase();
       });
-      if (derived) delete out.nicknames[name];
+      if (derived) {
+        // Keep as orphan-merge hint (which suffix variant a plain-head
+        // photo belongs to) even though it never patches Nickname.
+        plainNickHints[name] = nick;
+        delete out.nicknames[name];
+      }
     });
     var orphanNames = {};
     ['nicknames', 'notes', 'images'].forEach(function(cat) {
@@ -791,7 +797,7 @@
             personIdentityKey(name);
       });
       if (!suffixNames.length) return;
-      var nick = str(out.nicknames[name]);
+      var nick = str(out.nicknames[name] || plainNickHints[name]);
       var target = suffixNames.filter(function(k) {
         return nick && extractNicknameSuffix(k).toLowerCase() ===
           nick.toLowerCase();
@@ -1933,7 +1939,32 @@
       var photoDirty = !!(options.photoDirtyNames &&
         (options.photoDirtyNames[name] ||
          Object.keys(options.photoDirtyNames).some(function(k) {
-           return options.photoDirtyNames[k] && samePersonName(k, name);
+           if (!options.photoDirtyNames[k]) return false;
+           if (samePersonName(k, name)) return true;
+           // Upload keyed by plain head ('MAK Ka-fai') for the sole
+           // suffix colleague ('MAK Ka-fai, Angus'): the dirty flag
+           // must still count, or the non-dirty suppression below
+           // silently drops the photo and save reports synced with
+           // zero ops (2026-12-23). Ambiguous plain head (Athena/
+           // Karen) matches only when the plain nickname names it.
+           if (!extractNicknameSuffix(name) || extractNicknameSuffix(k)) {
+             return false;
+           }
+           if (personIdentityKey(stripNicknameSuffix(name)) !==
+               personIdentityKey(k)) return false;
+           var suffixGroups = Object.keys(personGroups).filter(function(gk) {
+             var g = personGroups[gk];
+             var gn = g.localName || g.baseName || '';
+             return extractNicknameSuffix(gn) &&
+               personIdentityKey(stripNicknameSuffix(gn)) ===
+                 personIdentityKey(k);
+           });
+           if (suffixGroups.length === 1) return true;
+           var plainNick = str(((localSnapshot || {}).nicknames || {})[k] ||
+             ((baseSnapshot || {}).nicknames || {})[k]);
+           return !!plainNick &&
+             extractNicknameSuffix(name).toLowerCase() ===
+               plainNick.toLowerCase();
          })));
       var baseHasPhoto = !!((b && b.imageMarker) ||
         (l && (l.imageHash || l.imageFileId)) ||
