@@ -173,6 +173,41 @@
   }
   function isDepartureRecord(r) { return departureInfo(r).movementType === 'Departure'; }
 
+  // ---- history copy text ---------------------------------------------------
+  // Plain-text lines for WhatsApp / MS Word: name, movement path and
+  // effective date only (no PN). opts.nameOf(row) supplies the displayed
+  // title+name (incl. ', Nickname' suffix); default is the raw name.
+  var DEPARTURE_COPY_LABELS = { 'Retirement': '\u9000\u4f11 Retirement',
+    'Resignation': '\u8fad\u8077 Resignation',
+    'Transfer-out': '\u8abf\u51fa Transfer-out' };
+  function copyPostLabel(post, dept) {
+    post = str(post).trim(); dept = str(dept).trim();
+    if (post && dept) return post + ' (' + dept + ')';
+    return post || dept;
+  }
+  function formatHistoryCopyLine(r, opts) {
+    r = r || {}; opts = opts || {};
+    var name = typeof opts.nameOf === 'function'
+      ? str(opts.nameOf(r)).trim() : str(r.name).trim();
+    var from = copyPostLabel(r.from_post, r.from_dept);
+    var info = departureInfo(r);
+    var to = info.movementType === 'Departure'
+      ? (DEPARTURE_COPY_LABELS[info.departureReason] || '\u96e2\u8077 Departure')
+      : copyPostLabel(r.to_post, r.to_dept);
+    var path = from && to ? from + ' \u2192 ' + to : (from || to);
+    var parts = [];
+    if (name) parts.push(name);
+    if (path) parts.push(path);
+    var date = str(r.date).trim();
+    if (date) parts.push(date);
+    return parts.join(' \u2014 ');
+  }
+  function formatHistoryCopyText(rows, opts) {
+    return (rows || []).map(function (r) {
+      return formatHistoryCopyLine(r, opts);
+    }).filter(Boolean).join('\n');
+  }
+
   // ---- remark-only departures ---------------------------------------------
   // In GLD posting notices a resigning/retiring colleague often has NO line
   // of their own: they appear only in the successor's Remarks, e.g.
@@ -2900,6 +2935,8 @@
     departureReasonFromValue: departureReasonFromValue,
     normaliseDepartureReason: normaliseDepartureReason,
     departureInfo: departureInfo,
+    formatHistoryCopyLine: formatHistoryCopyLine,
+    formatHistoryCopyText: formatHistoryCopyText,
     isDepartureRecord: isDepartureRecord,
     parseRemarkDepartureMentions: parseRemarkDepartureMentions,
     isDuplicateDepartureRecord: isDuplicateDepartureRecord,
