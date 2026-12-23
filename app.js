@@ -6479,8 +6479,20 @@ function copyHistoryMovements() {
         showToast('沒有紀錄可複製', 'warning');
         return;
     }
+    var focusLabel = '';
+    if (historyTarget.type === 'name') {
+        focusLabel = _displayName(historyTarget.value);
+    } else if (historyTarget.type === 'role') {
+        // Current (canonical/display) title, not a retitle chain.
+        focusLabel = _postDisplayLabel(
+            getRoleKey(historyTarget.value, historyTarget.dept || ''));
+    } else if (historyTarget.type === 'pn') {
+        focusLabel = historyTarget.value || '';
+    }
     var text = (typeof PostgldSync !== 'undefined' && PostgldSync.formatHistoryCopyText)
         ? PostgldSync.formatHistoryCopyText(rows, {
+            focusType: historyTarget.type,
+            focusLabel: focusLabel,
             nameOf: function(r) { return _displayName(r.name); } })
         : '';
     if (!text) {
