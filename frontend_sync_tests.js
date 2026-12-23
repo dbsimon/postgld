@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'4l-20261223'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=4l-20261223'));
+  assert.ok(bootstrap.includes("'4m-20261223'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=4m-20261223'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1466,7 +1466,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'4l-20261223'") && idx.includes('login-bootstrap.js?v=4l-20261223'));
+  assert.ok(boot.includes("'4m-20261223'") && idx.includes('login-bootstrap.js?v=4m-20261223'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2905,4 +2905,42 @@ test('4l: photo upload then save — no false conflict ops', () => {
   assert.ok(app.includes('await Promise.allSettled(Array.from(_pendingPhotoOps))'));
   assert.ok(app.includes("rebased.baseImageVersion"));
   assert.ok(app.includes("entry.conflict.serverEntity['Person ID']"));
+});
+
+test('4m: plain-head dirty photo for sole suffix colleague ops to server row', () => {
+  // MAK Ka-fai, Angus (2026-12-23): upload keyed plain head, identity
+  // is suffix name. Was zero ops, save said synced, photo gone.
+  const body = 'data:image/jpeg;base64,' + 'A'.repeat(200);
+  const base = {
+    records: [rec({ name: 'Mr MAK Ka-fai, Angus' })],
+    colleaguesMeta: { 'MAK Ka-fai, Angus':
+      { personId: 'i7qfgw', version: 1, imageVersion: 0, title: 'Mr' } },
+    nicknames: { 'MAK Ka-fai': 'Angus' }, images: {}, notes: {} };
+  const local = JSON.parse(JSON.stringify(base));
+  local.images = { 'MAK Ka-fai': body };
+  const built = sync.buildOps(base, local, {
+    photoDirtyNames: { 'MAK Ka-fai': true },
+    imageBodies: { 'MAK Ka-fai': body } });
+  assert.deepStrictEqual(built.unsupported, []);
+  assert.strictEqual(built.ops.length, 1, JSON.stringify(built.ops));
+  assert.strictEqual(built.ops[0].entityId, 'i7qfgw');
+  assert.strictEqual(built.ops[0].baseVersion, 1);
+  assert.strictEqual(built.ops[0].patch.imageData, body);
+  // Ambiguous plain head (Athena/Karen): nickname hint picks one only.
+  const ambBase = {
+    colleaguesMeta: {
+      'CHAN Hoi-ting, Athena': { personId: 'pa', version: 1, imageVersion: 0 },
+      'CHAN Hoi-ting, Karen': { personId: 'pk', version: 1, imageVersion: 0 } },
+    nicknames: { 'CHAN Hoi-ting': 'Karen' }, images: {}, notes: {} };
+  const ambLocal = JSON.parse(JSON.stringify(ambBase));
+  ambLocal.images = { 'CHAN Hoi-ting': body };
+  const amb = sync.buildOps(ambBase, ambLocal, {
+    photoDirtyNames: { 'CHAN Hoi-ting': true },
+    imageBodies: { 'CHAN Hoi-ting': body } });
+  assert.strictEqual(amb.ops.length, 1, JSON.stringify(amb.ops));
+  assert.strictEqual(amb.ops[0].entityId, 'pk');
+  // Wiring: plain-head meta resolution + plain body display fallback.
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes('Plain-head lookup'));
+  assert.ok(app.includes('Body uploaded under the plain head'));
 });
