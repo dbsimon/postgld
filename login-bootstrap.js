@@ -1,5 +1,5 @@
 (function() {
-    var ASSET_VERSION = '4h-20261217';
+    var ASSET_VERSION = '4i-20261223';
     window.__postgldAssetVersion = ASSET_VERSION;
     var appScripts = [
         'sync-utils.js',
