@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'4m-20261223'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=4m-20261223'));
+  assert.ok(bootstrap.includes("'4n-20261223'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=4n-20261223'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1466,7 +1466,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'4m-20261223'") && idx.includes('login-bootstrap.js?v=4m-20261223'));
+  assert.ok(boot.includes("'4n-20261223'") && idx.includes('login-bootstrap.js?v=4n-20261223'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2904,7 +2904,7 @@ test('4l: photo upload then save — no false conflict ops', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   assert.ok(app.includes('await Promise.allSettled(Array.from(_pendingPhotoOps))'));
   assert.ok(app.includes("rebased.baseImageVersion"));
-  assert.ok(app.includes("entry.conflict.serverEntity['Person ID']"));
+  assert.ok(app.includes("conflict.serverEntity['Person ID']"));
 });
 
 test('4m: plain-head dirty photo for sole suffix colleague ops to server row', () => {
@@ -2943,4 +2943,44 @@ test('4m: plain-head dirty photo for sole suffix colleague ops to server row', (
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   assert.ok(app.includes('Plain-head lookup'));
   assert.ok(app.includes('Body uploaded under the plain head'));
+});
+
+
+test('4n: YIP derived ID never borrows server version; photo op carries Name', () => {
+  // YIP Lai-shan 2026-12-23: local meta carried derived PersonStore
+  // ID oypt6x, preserveSnapshotVersions transferred q87tq4's version
+  // token to it, buildOps sent imageData-only baseVersion>0, GAS
+  // 'person-name-required', cloud blank, rebase resend never worked.
+  const body = 'data:image/jpeg;base64,' + 'B'.repeat(200);
+  const old = { colleaguesMeta: { 'YIP Lai-shan':
+    { personId: 'q87tq4', version: 4, imageVersion: 6,
+      imageHash: 'HASH', imageFileId: 'f1', title: 'Ms' } },
+    images: { 'YIP Lai-shan': 'imghash:HASH' } };
+  const local = { colleaguesMeta: { 'YIP Lai-shan':
+    { personId: 'oypt6x', version: 0, imageVersion: 0, title: 'Ms' } },
+    images: { 'YIP Lai-shan': body } };
+  const folded = sync.preserveSnapshotVersions(local, old);
+  assert.strictEqual(folded.colleaguesMeta['YIP Lai-shan'].personId, 'q87tq4',
+    'server ID adopted, not version borrowed by derived ID');
+  assert.strictEqual(folded.colleaguesMeta['YIP Lai-shan'].version, 4);
+  assert.strictEqual(folded.colleaguesMeta['YIP Lai-shan'].imageVersion, 6);
+  // Even with a polluted base (derived ID + borrowed version, no
+  // photo identity), the photo op carries Name for identity merge.
+  const pollutedBase = { colleaguesMeta: { 'YIP Lai-shan':
+    { personId: 'oypt6x', version: 4, imageVersion: 6, title: 'Ms' } },
+    images: {} };
+  const built = sync.buildOps(pollutedBase, local, {
+    photoDirtyNames: { 'YIP Lai-shan': true },
+    imageBodies: { 'YIP Lai-shan': body } });
+  assert.strictEqual(built.ops.length, 1, JSON.stringify(built.ops));
+  assert.strictEqual(built.ops[0].patch.Name, 'YIP Lai-shan');
+  assert.strictEqual(built.ops[0].patch.imageData, body);
+  assert.strictEqual(built.ops[0].localValues.imageData, '(photo)');
+  // Rebase wiring: unknown entity gets Name, identity-exists retries
+  // onto server row, buttons disable + visible reason on failure.
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes("rebased.patch.Name = _bareName(op.label || '')"));
+  assert.ok(app.includes('Identity merge found the real row'));
+  assert.ok(app.includes("btn.textContent = '處理中…'"));
+  assert.ok(app.includes('保留本機失敗（'));
 });
