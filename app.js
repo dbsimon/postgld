@@ -803,6 +803,7 @@ var _photoFetchQueue = (typeof PostgldSync !== 'undefined' &&
     PostgldSync.createPhotoFetchQueue)
     ? PostgldSync.createPhotoFetchQueue(6) : null;
 var _photoDirtyNames = {};           // name -> true: local body is an unsaved edit
+var _pendingPhotoOps = new Set();    // in-flight imageUpload/imageDelete promises
 var _photoMigrationRunning = false;
 var _PHOTO_PLACEHOLDER_SRC = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
@@ -869,7 +870,9 @@ function _updatePersonMeta(name, updates) {
     if (!_lastRemoteMeta.colleaguesMeta) _lastRemoteMeta.colleaguesMeta = {};
     var meta = Object.assign({}, _personMeta(name) || {},
         { personId: (_personMeta(name) || {}).personId || _resolvePersonId(name) });
-    Object.assign(meta, updates || {});
+    Object.keys(updates || {}).forEach(function(k) {
+        if (updates[k] !== undefined) meta[k] = updates[k];
+    });
     Object.keys(_lastRemoteMeta.colleaguesMeta).forEach(function(k) {
         if (_samePerson(k, name)) delete _lastRemoteMeta.colleaguesMeta[k];
     });
@@ -1331,10 +1334,13 @@ function _postPhotoAction(url, payload) {
 // 'uploaded' | 'legacy' (old GAS / no identity: caller keeps local body for
 // the delta/snapshot path) | 'conflict' | 'error'.
 async function _uploadPersonPhoto(name, body, thumb) {
-    var personId = _resolvePersonId(name);
+    var meta = _personMeta(name) || {};
+    // Only a server Person ID can imageUpload; a derived PersonStore
+    // hash is unknown to GAS (PERSON_NOT_FOUND) and the save path
+    // creates/merges the Colleagues row with Name + photo instead.
+    var personId = meta.personId ? String(meta.personId) : '';
     var url = _gasScriptUrl();
     if (!personId || !url || typeof PostgldSync === 'undefined') return 'legacy';
-    var meta = _personMeta(name) || {};
     var actor = _actorIdentity();
     var imageHash = PostgldSync.imageMarker(body);
     var batchId = _pendingPhotoBatch('imageUpload|' + personId + '|' + imageHash);
@@ -1372,6 +1378,10 @@ async function _uploadPersonPhoto(name, body, thumb) {
         setGdriveStatus('✓ 相片已上載至 Drive（' + name + '，ImageVersion ' + newVersion + '）', 'text-emerald-600');
         return 'uploaded';
     }
+    if (result && result.code === 'PERSON_NOT_FOUND') {
+        _clearPendingPhotoBatch();
+        return 'legacy';
+    }
     if (_isUnknownActionResult(result)) {
         _clearPendingPhotoBatch();
         setGdriveStatus('⟳ GAS 未支援 imageUpload（舊版本）；相片保留在本機，儲存時以 delta op 附 chunks 上載（舊 GAS 會明確拒絕，不會整表覆蓋）。', 'text-amber-600');
@@ -1390,7 +1400,7 @@ async function _uploadPersonPhoto(name, body, thumb) {
 
 async function _deletePersonPhoto(name) {
     var meta = _personMeta(name) || {};
-    var personId = _resolvePersonId(name);
+    var personId = meta.personId ? String(meta.personId) : '';
     var url = _gasScriptUrl();
     var hasDrivePhoto = typeof PostgldSync !== 'undefined' &&
         PostgldSync.metaHasDrivePhoto(meta);
@@ -1420,6 +1430,10 @@ async function _deletePersonPhoto(name) {
         _clearPhotoDirty(name);
         setGdriveStatus('✓ Drive 相片已刪除（' + name + '）', 'text-emerald-600');
         return 'deleted';
+    }
+    if (result && result.code === 'PERSON_NOT_FOUND') {
+        _clearPendingPhotoBatch();
+        return 'legacy';
     }
     if (_isUnknownActionResult(result)) {
         _clearPendingPhotoBatch();
@@ -3228,17 +3242,29 @@ function _markAuditAccepted(accepted) {
     if (typeof _persistAuditLog === 'function') _persistAuditLog();
 }
 
-function _setEntityVersionInSnapshot(snapshot, op, newVersion) {
+function _setEntityVersionInSnapshot(snapshot, op, newVersion, applied) {
     if (!snapshot) return;
     if (op.entityType === 'movement') {
         snapshot.records.forEach(function(r) { if (r.id === op.entityId) r.version = newVersion; });
     } else if (op.entityType === 'person') {
         Object.keys(snapshot.colleaguesMeta || {}).forEach(function(name) {
-            if (String(snapshot.colleaguesMeta[name].personId) === op.entityId) {
-                snapshot.colleaguesMeta[name].version = newVersion;
-                if (op.patch && op.patch.imageData !== undefined) {
-                    snapshot.colleaguesMeta[name].imageVersion =
-                        (snapshot.colleaguesMeta[name].imageVersion || 0) + 1;
+            if (String(snapshot.colleaguesMeta[name].personId) === op.entityId ||
+                (applied && applied.entityId &&
+                 String(snapshot.colleaguesMeta[name].personId) === String(applied.entityId)) ||
+                _samePerson(name, op.label || '')) {
+                var meta = snapshot.colleaguesMeta[name];
+                meta.version = newVersion;
+                if (applied && applied.entityId) meta.personId = String(applied.entityId);
+                if (applied && applied.imageVersion !== undefined) {
+                    meta.imageVersion = applied.imageVersion;
+                    if (applied.imageHash !== undefined) meta.imageHash = applied.imageHash;
+                    if (applied.imageFileId !== undefined) meta.imageFileId = applied.imageFileId;
+                    if (applied.imageThumbFileId !== undefined) {
+                        meta.imageThumbFileId = applied.imageThumbFileId;
+                    }
+                } else if (op.patch && op.patch.imageData !== undefined &&
+                           !(applied && applied.noop)) {
+                    meta.imageVersion = (meta.imageVersion || 0) + 1;
                 }
             }
         });
@@ -3451,7 +3477,7 @@ function _cloudSnapshotForConflict(entry) {
         snap.nicknames[name] = server.Nickname || '';
         snap.notes[name] = server.Notes || '';
         snap.colleaguesMeta[name] = {
-            personId: op.entityId, contactUrl: server['Contact URL'] || '',
+            personId: server['Person ID'] || op.entityId, contactUrl: server['Contact URL'] || '',
             title: server.Title !== undefined ? server.Title : undefined,
             inferredRank: server['Inferred Rank'] || '',
             imageFilename: server['Image Filename'] || '',
@@ -3540,6 +3566,15 @@ async function resolveOpConflict(index, choice) {
     if (!url) { showToast('請先設定 Apps Script 連結。', 'warning'); return; }
     var rebased = JSON.parse(JSON.stringify(op));
     rebased.baseVersion = entry.conflict.serverVersion;
+    if (op.entityType === 'person' && entry.conflict.serverEntity) {
+        if (entry.conflict.serverEntity['Person ID']) {
+            rebased.entityId = String(entry.conflict.serverEntity['Person ID']);
+        }
+        if (entry.conflict.serverEntity.ImageVersion !== undefined) {
+            rebased.baseImageVersion =
+                parseInt(entry.conflict.serverEntity.ImageVersion, 10) || 0;
+        }
+    }
     rebased.opId = _newOperationId();
     delete rebased.label; delete rebased.localValues;
     if (rebased.baseValues) delete rebased.baseValues.imageData;
@@ -3565,7 +3600,7 @@ async function resolveOpConflict(index, choice) {
                 ? { imageHash: keptHash } : { imageHash: '', imageFileId: '' });
         }
         var appliedOp = (result.applied || [])[0];
-        if (appliedOp) _setEntityVersionInSnapshot(newBase, op, appliedOp.newVersion);
+        if (appliedOp) _setEntityVersionInSnapshot(newBase, op, appliedOp.newVersion, appliedOp);
         _pendingOpConflicts.splice(index, 1);
         _rememberSyncBaseline(result.revision, newBase, newBase, result.snapshotHash);
         _broadcastSaved(_tabBaseRevision);
@@ -3726,7 +3761,7 @@ async function _tryDeltaSave(url, manualSave, options) {
         if (conflictByOpId[op.opId]) {
             newBase = PostgldSync.snapshotWithEntityFrom(newBase, _baseSnapshot, op);
         } else if (appliedByOpId[op.opId]) {
-            _setEntityVersionInSnapshot(newBase, op, appliedByOpId[op.opId].newVersion);
+            _setEntityVersionInSnapshot(newBase, op, appliedByOpId[op.opId].newVersion, appliedByOpId[op.opId]);
         }
     });
     built.ops.forEach(function(op) {
@@ -3736,8 +3771,16 @@ async function _tryDeltaSave(url, manualSave, options) {
             var appliedHash = op.patch.imageData
                 ? PostgldSync.imageMarker(op.patch.imageData) : '';
             if (appliedHash) _recordPhotoHash(op.label, appliedHash, op.patch.imageData);
-            _updatePersonMeta(op.label, appliedHash
-                ? { imageHash: appliedHash } : { imageHash: '', imageFileId: '' });
+            var appliedEntry = appliedByOpId[op.opId] || {};
+            _updatePersonMeta(op.label, {
+                personId: appliedEntry.entityId || undefined,
+                imageHash: appliedEntry.imageHash !== undefined
+                    ? appliedEntry.imageHash : appliedHash,
+                imageVersion: appliedEntry.imageVersion,
+                imageFileId: appliedEntry.imageFileId !== undefined
+                    ? appliedEntry.imageFileId : (appliedHash ? undefined : ''),
+                imageThumbFileId: appliedEntry.imageThumbFileId
+            });
             Object.keys(newBase.colleaguesMeta || {}).forEach(function(nm) {
                 if (String(newBase.colleaguesMeta[nm].personId) === op.entityId) {
                     newBase.colleaguesMeta[nm].imageHash = appliedHash;
@@ -3828,6 +3871,14 @@ async function doSaveToSheets(manualSave, options) {
     if (btn) { btn.textContent = '⏳ 儲存中…'; btn.disabled = true; }
     await new Promise(function(resolve) { setTimeout(resolve, 0); });
     try {
+        // A photo upload/delete is already writing to Drive/GAS:
+        // saving mid-flight would delta-send the same photo against
+        // a moving ImageVersion and manufacture a conflict. Wait for
+        // it to land (folded into base, dirty cleared) first; on
+        // legacy/error the dirty body still rides this save.
+        if (_pendingPhotoOps.size) {
+            await Promise.allSettled(Array.from(_pendingPhotoOps));
+        }
         // Network/unknown delta failure: keep pending batchId for a deduped
         // retry; never fall back to a full overwrite that could mask a
         // half-applied batch.
@@ -5343,7 +5394,9 @@ function handlePersonImageUpload(event) {
             syncPersonImages();
             updatePersonImagePanel();
             addLog(`已保存人物相片：${personName}（${Math.round(compressed.length/1024)}KB）`, 'info');
-            _uploadPersonPhoto(personName, compressed, thumb).then(function(outcome) {
+            var uploadPromise = _uploadPersonPhoto(personName, compressed, thumb);
+            _pendingPhotoOps.add(uploadPromise);
+            uploadPromise.then(function(outcome) {
                 if (outcome === 'conflict') {
                     // Someone else changed the photo: do not overwrite.
                     _personMapSet(personImages, personName, previousBody);
@@ -5368,7 +5421,7 @@ function handlePersonImageUpload(event) {
                     addLog('相片將於儲存時以舊格式上載：' + personName, 'info');
                 }
                 updatePersonImagePanel();
-            });
+            }).finally(function() { _pendingPhotoOps.delete(uploadPromise); });
         };
         img.src = e.target.result;
     };
@@ -5387,7 +5440,9 @@ function removePersonImage() {
     const input = document.getElementById('personImageInput');
     if (input) input.value = '';
     addLog(`已移除人物相片：${personName}`, 'info');
-    _deletePersonPhoto(personName).then(function(outcome) {
+    var deletePromise = _deletePersonPhoto(personName);
+    _pendingPhotoOps.add(deletePromise);
+    deletePromise.then(function(outcome) {
         if (outcome === 'conflict') {
             if (previousBody) _personMapSet(personImages, personName, previousBody);
             _clearPhotoDirty(personName);
@@ -5407,7 +5462,7 @@ function removePersonImage() {
             addLog('相片刪除將於儲存時以舊格式同步：' + personName, 'info');
         }
         updatePersonImagePanel();
-    });
+    }).finally(function() { _pendingPhotoOps.delete(deletePromise); });
 }
 
 function _persistActingOverrides() {
