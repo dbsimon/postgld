@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'4k-20261223'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=4k-20261223'));
+  assert.ok(bootstrap.includes("'4l-20261223'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=4l-20261223'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1466,7 +1466,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'4k-20261223'") && idx.includes('login-bootstrap.js?v=4k-20261223'));
+  assert.ok(boot.includes("'4l-20261223'") && idx.includes('login-bootstrap.js?v=4l-20261223'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2844,4 +2844,65 @@ test('4k: history copy button wiring', () => {
     'copy format follows the current focus');
   assert.ok(app.includes('_postDisplayLabel('),
     'post header uses the current display title');
+});
+
+
+test('4l: photo upload then save — no false conflict ops', () => {
+  const meta = { personId: 'p1', version: 3, imageVersion: 5,
+    imageHash: 'OLD', imageFileId: 'f1', title: 'Mr' };
+  const base = { images: { 'CHAN Tai-man': 'imghash:OLD' },
+    colleaguesMeta: { 'CHAN Tai-man': meta } };
+  // Immediate imageUpload landed + folded: save is a no-op.
+  const folded = { images: { 'CHAN Tai-man': 'imghash:NEW' },
+    colleaguesMeta: { 'CHAN Tai-man': { ...meta, imageVersion: 6,
+      imageHash: 'NEW', imageFileId: 'f2' } } };
+  assert.deepStrictEqual(sync.buildOps(base, folded,
+    { imageBodies: {}, photoDirtyNames: {} }).ops, []);
+  // New photo for existing colleague, folded: also no-op.
+  const baseNoPhoto = { colleaguesMeta: { 'CHAN Tai-man':
+    { personId: 'p1', version: 1, imageVersion: 0, title: 'Mr' } } };
+  const newPhoto = { images: { 'CHAN Tai-man': 'imghash:NEW' },
+    colleaguesMeta: { 'CHAN Tai-man': { personId: 'p1', version: 1,
+      imageVersion: 1, imageHash: 'NEW', imageFileId: 'f2', title: 'Mr' } } };
+  assert.deepStrictEqual(sync.buildOps(baseNoPhoto, newPhoto,
+    { imageBodies: {}, photoDirtyNames: {} }).ops, []);
+  // Replace via save (dirty): one op carrying baseImageVersion.
+  const body = 'data:image/jpeg;base64,REPLACEMENT';
+  const dirty = { images: { 'CHAN Tai-man': body },
+    colleaguesMeta: { 'CHAN Tai-man': meta } };
+  const built = sync.buildOps(base, dirty, {
+    imageBodies: { 'CHAN Tai-man': body },
+    photoDirtyNames: { 'CHAN Tai-man': true } });
+  assert.strictEqual(built.ops.length, 1);
+  assert.strictEqual(built.ops[0].baseVersion, 3);
+  assert.strictEqual(built.ops[0].baseImageVersion, 5);
+  assert.strictEqual(built.ops[0].patch.imageData, body);
+  // Explicit delete (dirty) still ops; non-dirty disappearance never
+  // deletes (2026-12-23 mass photo deletions on save after upload).
+  const gone = { colleaguesMeta: { 'CHAN Tai-man': meta } };
+  const del = sync.buildOps(base, gone, { imageBodies: {},
+    photoDirtyNames: { 'CHAN Tai-man': true } });
+  assert.strictEqual(del.ops.length, 1);
+  assert.strictEqual(del.ops[0].patch.imageData, '');
+  assert.deepStrictEqual(sync.buildOps(base, gone,
+    { imageBodies: {}, photoDirtyNames: {} }).ops, [],
+    'meta/body not loaded this session is not a delete');
+  // Local-only meta (version 0, derived ID): create patch carries
+  // Name, never a blank-name photo row.
+  const localOnlyBase = { colleaguesMeta: { 'CHAN Tai-man':
+    { personId: 'hashid', version: 0, imageVersion: 0, title: 'Mr' } } };
+  const localOnly = { images: { 'CHAN Tai-man': body },
+    colleaguesMeta: { 'CHAN Tai-man':
+      { personId: 'hashid', version: 0, imageVersion: 0, title: 'Mr' } } };
+  const created = sync.buildOps(localOnlyBase, localOnly, {
+    imageBodies: { 'CHAN Tai-man': body },
+    photoDirtyNames: { 'CHAN Tai-man': true } });
+  assert.strictEqual(created.ops.length, 1);
+  assert.strictEqual(created.ops[0].patch.Name, 'CHAN Tai-man');
+  assert.strictEqual(created.ops[0].patch.imageData, body);
+  // Wiring: save waits for in-flight upload; rebase uses server ID.
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  assert.ok(app.includes('await Promise.allSettled(Array.from(_pendingPhotoOps))'));
+  assert.ok(app.includes("rebased.baseImageVersion"));
+  assert.ok(app.includes("entry.conflict.serverEntity['Person ID']"));
 });
