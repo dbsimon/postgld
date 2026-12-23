@@ -3297,7 +3297,14 @@ function applyOpsUnderLock_(payload) {
         var prow = table.rows[pi2];
         if (!prow[0] || String(prow[0]) === String(op.entityId)) continue;
         if (idx.DeletedAt !== undefined && prow[idx.DeletedAt]) continue;
-        if (samePersonName_(prow[idx.Name], op.patch.Name)) {
+        var plainHeadMatch = !extractNicknameSuffix_(op.patch.Name) &&
+          extractNicknameSuffix_(prow[idx.Name]) &&
+          personIdentityKey_(stripNicknameSuffix_(prow[idx.Name])) ===
+            personIdentityKey_(op.patch.Name) &&
+          String(op.patch.Nickname || '').toLowerCase() ===
+            extractNicknameSuffix_(prow[idx.Name]).toLowerCase() &&
+          !!op.patch.Nickname;
+        if (samePersonName_(prow[idx.Name], op.patch.Name) || plainHeadMatch) {
           row = prow; rowIndex = pi2;
           serverVersion = parseInt(prow[idx.Version], 10) || 0;
           // Photo/nickname save for a colleague whose local ID is a
@@ -3322,7 +3329,7 @@ function applyOpsUnderLock_(payload) {
             var sv2 = idx[f] !== undefined ? String(prow[idx[f]] || '') : '';
             var pv2 = String(op.patch[f] || '');
             if (!sv2 || sv2 === pv2) return;
-            if (f === 'Name' && samePersonName_(sv2, pv2)) return;
+            if (f === 'Name' && (samePersonName_(sv2, pv2) || plainHeadMatch)) return;
             if (f === 'Title') {
               var st2 = normaliseTitle_(sv2), pt2 = normaliseTitle_(pv2);
               if ((st2 === 'Miss' || st2 === 'Ms') &&
@@ -3333,6 +3340,10 @@ function applyOpsUnderLock_(payload) {
           if (mergeClean) {
             op.entityId = String(prow[0]);
             baseVersion = serverVersion;
+            if (plainHeadMatch) {
+              delete op.patch.Name;
+              delete op.patch.Nickname;
+            }
             break;
           }
           conflict('identity-exists');
@@ -3362,6 +3373,13 @@ function applyOpsUnderLock_(payload) {
           return;
         }
       }
+    }
+    if (!row && op.entityType === 'person' && op.kind === 'upsert' &&
+        !(op.patch && String(op.patch.Name || '').trim())) {
+      // Never create a blank-name Colleagues row (11 such rows by
+      // 2026-12-23, photos stranded invisibly): a person create must
+      // carry Name so identity merge/display can find it.
+      conflict('person-name-required'); return;
     }
     if (!row && baseVersion !== 0) { conflict('unknown-entity'); return; }
     // Link edges are presence/absence facts (supersession, validation
@@ -4747,7 +4765,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.21-photo-upload-conflict',
+        version: '3.22-photo-gone',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
