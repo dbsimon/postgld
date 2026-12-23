@@ -6464,6 +6464,51 @@ function viewHistory(type, value, dept) {
     switchTab('history');
 }
 
+// Rows currently displayed in the history timeline (person / post /
+// PN focus, same order and filter as rendered) — the copy button
+// copies exactly these. Department cards are not movements: empty.
+var _currentHistoryRows = [];
+function _setHistoryCopyRows(rows) {
+    _currentHistoryRows = (rows || []).slice();
+    var btn = document.getElementById('historyCopyBtn');
+    if (btn) btn.disabled = _currentHistoryRows.length === 0;
+}
+function copyHistoryMovements() {
+    var rows = _currentHistoryRows || [];
+    if (!rows.length) {
+        showToast('沒有紀錄可複製', 'warning');
+        return;
+    }
+    var text = (typeof PostgldSync !== 'undefined' && PostgldSync.formatHistoryCopyText)
+        ? PostgldSync.formatHistoryCopyText(rows, {
+            nameOf: function(r) { return _displayName(r.name); } })
+        : '';
+    if (!text) {
+        showToast('複製失敗：沒有可複製內容', 'error');
+        return;
+    }
+    function done() { showToast('已複製 ' + rows.length + ' 筆', 'success'); }
+    function fallback() {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = false;
+        try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+        document.body.removeChild(ta);
+        if (ok) done();
+        else showToast('複製失敗，請再試一次', 'error');
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, fallback);
+    } else {
+        fallback();
+    }
+}
+
 function renderHistoryView() {
     if (!historyTarget.value) return;
 
@@ -6516,6 +6561,7 @@ function renderHistoryView() {
         var deptRows = _getMemoHistoryDeptRows(historyTarget.value);
         historyTitleEl.innerText = '部門相關崗位與現職人員';
         historyCountEl.innerText = deptRows.length + ' 個崗位';
+        _setHistoryCopyRows([]);
         historyTableContainerEl.classList.add('hidden');
         tbody.innerHTML = '';
 
@@ -6551,6 +6597,7 @@ function renderHistoryView() {
         ? _computeDerivedStatuses(filtered, historyTarget.type)
         : {};
     historyCountEl.innerText = filtered.length + ' 筆紀錄';
+    _setHistoryCopyRows(filtered);
     tbody.innerHTML = '';
 
     var histRecIndexMap = new Map();
