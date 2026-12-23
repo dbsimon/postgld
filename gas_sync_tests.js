@@ -1000,7 +1000,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.20-latest-landing-leaving');
+  assert.strictEqual(ping.version, '3.21-photo-upload-conflict');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1738,7 +1738,7 @@ test('ID backfill: blank/duplicate IDs in all masters get UUIDs, idempotent', ()
   assert.deepStrictEqual(mov.getDataRange().getValues().slice(1).map((r) => r[0]), ids);
   // Ping reports the new version.
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.20-latest-landing-leaving');
+  assert.strictEqual(ping.version, '3.21-photo-upload-conflict');
 });
 
 test('busy: readable trigger skips when lock held, keeps dirty flag, tryLock(0)', () => {
@@ -1863,7 +1863,7 @@ test('departure migration: legacy fake-post rows converted, idempotent, revision
   const mig2 = sandbox.migrateToSchemaV3_();
   assert.strictEqual(mig2.departuresConverted, 0);
   assert.strictEqual(parseInt(scriptProperties.WORKBOOK_REVISION, 10), revBefore + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.21-photo-upload-conflict');
 });
 
 test('departure applyOps: type/reason patch stored, destination cleared server-side', () => {
@@ -1996,7 +1996,7 @@ test('date-text 3.14: text + Date-cell round-trip x3, ISO patch stores text, res
   const grid3 = mov.getDataRange().getValues();
   assert.strictEqual(grid3[1][6], '18.04.2023', 'restore ISO -> text');
   assert.strictEqual(grid3[2][6], '18.04.2023', 'restore dmy -> padded text');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.21-photo-upload-conflict');
 });
 
 test('date-text 3.14: retitle link EffectiveDate stored text, read back ISO', () => {
@@ -2167,7 +2167,7 @@ test('records-reconcile: compare matching, delta distribution, ambiguous skip, i
   assert.strictEqual(again.success, true);
   assert.strictEqual(again.changed, 0);
   assert.strictEqual(again.revision, rev + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.21-photo-upload-conflict');
 });
 
 test('records-reconcile: missing Records tab and header mismatch are clear errors', () => {
@@ -2214,7 +2214,7 @@ test('validation dismissal: link op stored, canonical returns it, un-ignore/re-i
   canonical = get(sandbox, { mode: 'canonical' });
   assert.ok(canonical.validationDismissals['m0|C07|abc123'],
     'dismissal survives restore link rebuild');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.21-photo-upload-conflict');
 });
 
 test('post retitle: link stored, canonical returns it, cycle rejected, unlink/resurrect, restore preserves', () => {
@@ -2251,7 +2251,7 @@ test('post retitle: link stored, canonical returns it, cycle rejected, unlink/re
   assert.deepStrictEqual(r4.conflicts, [], JSON.stringify(r4));
   canonical = get(sandbox, { mode: 'canonical' });
   assert.ok(canonical.postRetitleLinks[oldKey], 're-link resurrects');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.21-photo-upload-conflict');
 });
 
 test('post identity: readable sheets merge variants; punct retitle no-op; duplicate post guard', () => {
@@ -2352,7 +2352,7 @@ test('post identity: readable sheets merge variants; punct retitle no-op; duplic
   assert.strictEqual(cycle.conflicts[0].reason, 'post-retitle-cycle');
   canonical = get(sandbox, { mode: 'canonical' });
   assert.strictEqual(canonical.postRetitleLinks[oldKey].retitledToKey, newKey);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.21-photo-upload-conflict');
 });
 
 test('post identity: Current View holder fallback merges variant Posts rows', () => {
@@ -2478,5 +2478,61 @@ test('latest landing 3.20: computeOccupancy holder leaving vacates', () => {
     'same-day successor occupied');
   assert.ok(Object.values(state).some((v) => /GGG/.test(v.holder)),
     'future leaving does not vacate as-of holder');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.21-photo-upload-conflict');
+});
+
+
+test('3.21 photo upload conflict: identity merge, ImageVersion guard', () => {
+  const { sandbox, ss } = createMockGasEnv();
+  seedColleagues(sandbox, [colleagueRow('p1', 'Miss CHAN Tai-man', '')]);
+  // Upload save with a derived local ID merges into the existing row
+  // (no photo yet) instead of identity-exists conflict.
+  const body = imgData('new-photo');
+  const merged = applyOps(sandbox, 'batch-merge-photo', [
+    { opId: 'm1', entityType: 'person', entityId: 'hashid', kind: 'upsert',
+      baseVersion: 0, baseImageVersion: 0,
+      patch: { Name: 'Ms CHAN Tai-man', Title: 'Ms', imageData: body } }
+  ]);
+  assert.deepStrictEqual(merged.conflicts, [], JSON.stringify(merged));
+  assert.strictEqual(merged.applied[0].entityId, 'p1');
+  assert.strictEqual(merged.applied[0].imageVersion, 1);
+  let row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row[23], sandbox.hashContent_(body));
+  assert.strictEqual(ss.getSheetByName('Colleagues')
+    .getDataRange().getValues().length, 2, 'no duplicate/blank row');
+  // Genuine concurrent replace: baseImageVersion stale, different
+  // body -> conflict, server photo untouched.
+  const stale = applyOps(sandbox, 'batch-stale-photo', [
+    { opId: 'm2', entityType: 'person', entityId: 'p1', kind: 'upsert',
+      baseVersion: 2, baseImageVersion: 0,
+      patch: { imageData: imgData('other-photo') } }
+  ]);
+  assert.strictEqual(stale.conflicts.length, 1);
+  assert.strictEqual(stale.conflicts[0].reason, 'image-version-mismatch');
+  row = colleagueSheetRow(ss, 'p1');
+  assert.strictEqual(row[23], sandbox.hashContent_(body));
+  // Identical body re-sent (upload landed, then save): no-op.
+  const same = applyOps(sandbox, 'batch-same-photo', [
+    { opId: 'm3', entityType: 'person', entityId: 'p1', kind: 'upsert',
+      baseVersion: 2, baseImageVersion: 0, patch: { imageData: body } }
+  ]);
+  assert.deepStrictEqual(same.conflicts, []);
+  assert.strictEqual(same.applied[0].noop, true);
+  // Replace at correct ImageVersion applies; delete likewise.
+  const replaced = applyOps(sandbox, 'batch-replace-photo', [
+    { opId: 'm4', entityType: 'person', entityId: 'p1', kind: 'upsert',
+      baseVersion: 2, baseImageVersion: 1,
+      patch: { imageData: imgData('replacement') } }
+  ]);
+  assert.deepStrictEqual(replaced.conflicts, [], JSON.stringify(replaced));
+  assert.strictEqual(replaced.applied[0].imageVersion, 2);
+  const deleted = applyOps(sandbox, 'batch-delete-photo', [
+    { opId: 'm5', entityType: 'person', entityId: 'p1', kind: 'upsert',
+      baseVersion: 3, baseImageVersion: 2, patch: { imageData: '' } }
+  ]);
+  assert.deepStrictEqual(deleted.conflicts, [], JSON.stringify(deleted));
+  assert.strictEqual(deleted.applied[0].imageVersion, 3);
+  assert.strictEqual(colleagueSheetRow(ss, 'p1')[23], '');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version,
+    '3.21-photo-upload-conflict');
 });
