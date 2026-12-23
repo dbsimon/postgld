@@ -1,13 +1,14 @@
 // ==========================================================================
 // Posting Manager — As-Of-Date Occupancy Engine
 // ==========================================================================
-// Reconstructs post occupancy at any selected date: the holder of a
-// post is ALWAYS the person of the latest LANDING movement into it
-// with effective date <= the selected date (Puk's rule, 2026-12-17).
-// Leaving / departure / out records never vacate a post in this view,
-// and earlier landers without a leave record are simply superseded
-// by the latest landing. A post is vacant only when no landing into
-// it exists on or before the selected date.
+// Reconstructs post occupancy at any selected date (Puk's rule,
+// refined 2026-12-23): the holder is the person of the latest
+// LANDING movement into the post with effective date <= the selected
+// date, UNLESS that holder then has a later (still <= selected date)
+// active movement leaving that post, in which case it is vacant —
+// no fallback to an earlier lander. Earlier landers without a leave
+// record are simply superseded by the latest landing, and future
+// landing/leaving movements (> selected date) never affect the view.
 //
 // Dependencies, loaded before this file:
 //   - data-model-4.js
@@ -393,6 +394,8 @@ function ensureEntry(state, key, movement, selectedDateKey, display) {
       substantiveHolder: null,
       actingHolder: null,
       futureIncoming: null,
+      landingMovement: null,
+      landingKind: '',
       isVacant: !isObsolete,
       isObsolete: isObsolete,
       lastMovement: movement || null,
@@ -456,6 +459,50 @@ function assignLatestLanding(entry, holder, movement, kind) {
   entry.isVacant = false;
   entry.heldSince = movement.effectiveDate || '';
   entry.lastMovement = movement;
+  entry.landingMovement = movement;
+  entry.landingKind = kind;
+}
+
+// Person identity for leaving checks: Person ID, or title-insensitive
+// name identity when duplicate Person IDs exist for one colleague
+// (', Nickname' suffix stays part of identity).
+function _occupancyPersonKey(movement) {
+  var person = PersonStore[movement.personId];
+  var name = person ? person.name || '' : '';
+  var bare = name.replace(/^\(\s*(?:miss|ms|mrs|mr|dr|madam)\.?\s*\)\s+/i, '')
+    .replace(/^(?:miss|ms|mrs|mr|dr|madam)\.?\s+/i, '');
+  var key = bare.toLowerCase()
+    .replace(/[^a-z0-9\u00C0-\u024F\u4E00-\u9FFF]+/g, '');
+  return key || ('id:' + (movement.personId || ''));
+}
+
+// Does this movement leave the canonical from-post, ending the
+// tenure of its latest lander? Mirrors validation tenure-end /
+// pre-4h replay semantics, kind-aware:
+// - Departure / transfer-out from the post: leaves.
+// - No-pay leave: leaves only to a different canonical post
+//   (same-post or destination-less no-pay leave does not).
+// - Cease-acting: to a different post leaves; same post only ends
+//   an ACTING holding (a substantive holder stays).
+// - Retitled/redeployed/general movement to the SAME canonical
+//   post (retitle link / spelling variant) is a landing, not leaving.
+// - Anything else stated from the post — general posting, acting
+//   or attachment appointment elsewhere, retitle to an unlinked new
+//   title, destination blank — leaves it.
+function _isLeavingMovement(movement, fromKey, toKey, landingKind) {
+  if (!fromKey) return false;
+  if (movement.movementType === 'Departure') return true;
+  var remarkType = String(
+    movement.parsedRemarkType || 'general').toLowerCase();
+  if (remarkType === 'transfer-out') return true;
+  if (remarkType === 'no-pay-leave') {
+    return !!toKey && toKey !== fromKey;
+  }
+  if (remarkType === 'cease-acting') {
+    return toKey !== fromKey || landingKind === 'acting';
+  }
+  if (toKey && toKey === fromKey) return false;
+  return true;
 }
 
 // Landing classification, mirroring validation's appointment kind
@@ -503,12 +550,13 @@ function getOccupancySnapshot(asOfDate) {
     movements, selectedDateKey);
 
   /*
-   * Latest landing wins. Movements are sorted by effective date,
-   * then PN (year, then number), then updated/created time; a full
-   * tie keeps source order and the later record in that order is
-   * the latest landing. Only landing movements at or before the
-   * selected date assign a holder; leaving/departure/out records
-   * are ignored entirely here.
+   * Latest landing wins, then its holder's own later leaving
+   * movement vacates. Movements are sorted by effective date, then
+   * PN (year, then number), then updated/created time; a full tie
+   * keeps source order and the later record in that order wins —
+   * so a same-day successor landing occupies, and a same-day
+   * leaving record ordered after the landing vacates. Only
+   * movements at or before the selected date count, either way.
    */
   for (var i = 0; i < movements.length; i++) {
     var movement = movements[i];
@@ -527,6 +575,29 @@ function getOccupancySnapshot(asOfDate) {
       ? null : getPostPair(movement, 'to');
     var fromKey = fromPair ? fromPair.key : '';
     var toKey = toPair ? toPair.key : '';
+
+    // Leaving: only the current latest lander's own later movement
+    // from this canonical post vacates it (no fallback). An earlier
+    // lander leaving after a successor landed changes nothing.
+    // Obsolete entries keep showing their latest lander, greyed.
+    if (fromKey && state[fromKey] && !state[fromKey].isObsolete) {
+      var fromEntry = state[fromKey];
+      var currentHolder = fromEntry.substantiveHolder ||
+        fromEntry.actingHolder;
+      if (currentHolder && fromEntry.landingMovement &&
+          _occupancyPersonKey(movement) ===
+            _occupancyPersonKey(fromEntry.landingMovement) &&
+          _isLeavingMovement(movement, fromKey, toKey,
+            fromEntry.landingKind)) {
+        fromEntry.substantiveHolder = null;
+        fromEntry.actingHolder = null;
+        fromEntry.landingMovement = null;
+        fromEntry.landingKind = '';
+        fromEntry.isVacant = true;
+        fromEntry.heldSince = movement.effectiveDate || '';
+        fromEntry.lastMovement = movement;
+      }
+    }
 
     var kind = _landingKind(movement, fromKey, toKey);
     if (!kind) continue;
