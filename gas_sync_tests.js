@@ -1000,7 +1000,7 @@ test('Step 2c imageUpload: Drive files verified, chunks cleared, fields + SyncOp
   assert.strictEqual(row[23], sandbox.hashContent_(legacy));
 
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.19-latest-landing');
+  assert.strictEqual(ping.version, '3.20-latest-landing-leaving');
 
   const full = imgData('new-full-photo-bytes-0123456789');
   const thumb = imgData('thumb-bytes');
@@ -1738,7 +1738,7 @@ test('ID backfill: blank/duplicate IDs in all masters get UUIDs, idempotent', ()
   assert.deepStrictEqual(mov.getDataRange().getValues().slice(1).map((r) => r[0]), ids);
   // Ping reports the new version.
   const ping = JSON.parse(sandbox.doGet({ parameter: { ping: '1' } }).getContent());
-  assert.strictEqual(ping.version, '3.19-latest-landing');
+  assert.strictEqual(ping.version, '3.20-latest-landing-leaving');
 });
 
 test('busy: readable trigger skips when lock held, keeps dirty flag, tryLock(0)', () => {
@@ -1863,7 +1863,7 @@ test('departure migration: legacy fake-post rows converted, idempotent, revision
   const mig2 = sandbox.migrateToSchemaV3_();
   assert.strictEqual(mig2.departuresConverted, 0);
   assert.strictEqual(parseInt(scriptProperties.WORKBOOK_REVISION, 10), revBefore + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.19-latest-landing');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
 });
 
 test('departure applyOps: type/reason patch stored, destination cleared server-side', () => {
@@ -1996,7 +1996,7 @@ test('date-text 3.14: text + Date-cell round-trip x3, ISO patch stores text, res
   const grid3 = mov.getDataRange().getValues();
   assert.strictEqual(grid3[1][6], '18.04.2023', 'restore ISO -> text');
   assert.strictEqual(grid3[2][6], '18.04.2023', 'restore dmy -> padded text');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.19-latest-landing');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
 });
 
 test('date-text 3.14: retitle link EffectiveDate stored text, read back ISO', () => {
@@ -2167,7 +2167,7 @@ test('records-reconcile: compare matching, delta distribution, ambiguous skip, i
   assert.strictEqual(again.success, true);
   assert.strictEqual(again.changed, 0);
   assert.strictEqual(again.revision, rev + 1);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.19-latest-landing');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
 });
 
 test('records-reconcile: missing Records tab and header mismatch are clear errors', () => {
@@ -2214,7 +2214,7 @@ test('validation dismissal: link op stored, canonical returns it, un-ignore/re-i
   canonical = get(sandbox, { mode: 'canonical' });
   assert.ok(canonical.validationDismissals['m0|C07|abc123'],
     'dismissal survives restore link rebuild');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.19-latest-landing');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
 });
 
 test('post retitle: link stored, canonical returns it, cycle rejected, unlink/resurrect, restore preserves', () => {
@@ -2251,7 +2251,7 @@ test('post retitle: link stored, canonical returns it, cycle rejected, unlink/re
   assert.deepStrictEqual(r4.conflicts, [], JSON.stringify(r4));
   canonical = get(sandbox, { mode: 'canonical' });
   assert.ok(canonical.postRetitleLinks[oldKey], 're-link resurrects');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.19-latest-landing');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
 });
 
 test('post identity: readable sheets merge variants; punct retitle no-op; duplicate post guard', () => {
@@ -2352,7 +2352,7 @@ test('post identity: readable sheets merge variants; punct retitle no-op; duplic
   assert.strictEqual(cycle.conflicts[0].reason, 'post-retitle-cycle');
   canonical = get(sandbox, { mode: 'canonical' });
   assert.strictEqual(canonical.postRetitleLinks[oldKey].retitledToKey, newKey);
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.19-latest-landing');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
 });
 
 test('post identity: Current View holder fallback merges variant Posts rows', () => {
@@ -2437,7 +2437,7 @@ test('name suffix 3.17: suffix preserved in Name; derived patch is noop', () => 
   assert.strictEqual(after2[26], vBefore, 'no version bump for derived churn');
 });
 
-test('latest landing 3.19: computeOccupancy ignores leaving/departure', () => {
+test('latest landing 3.20: computeOccupancy holder leaving vacates', () => {
   const { sandbox } = createMockGasEnv();
   const mov = (name, fp, tp, dateKey, pn, extra) => Object.assign({
     name, fromPost: fp, fromDept: fp ? 'GLD' : '', toPost: tp,
@@ -2452,13 +2452,20 @@ test('latest landing 3.19: computeOccupancy ignores leaving/departure', () => {
     mov('Ms BBB Two', 'SO(1)', '', '20250601', '2/2025',
       { movementType: 'Departure', departureReason: 'Resignation' }),
     mov('Mr CCC Three', 'SO(9)', 'SO(2)', '20250201', '3/2025'),
-    mov('Ms DDD Four', '', 'SO(3)', '20270101', '1/2027')
+    mov('Ms DDD Four', '', 'SO(3)', '20270101', '1/2027'),
+    // Same-day successor into SO(4); future leaving of SO(5) ignored.
+    mov('Mr EEE Five', '', 'SO(4)', '20240101', '1/2024'),
+    mov('Mr EEE Five', 'SO(4)', 'SO(6)', '20240601', '2/2024'),
+    mov('Ms FFF Six', '', 'SO(4)', '20240601', '2/2024'),
+    mov('Ms GGG Seven', '', 'SO(5)', '20230101', '11/2022'),
+    mov('Ms GGG Seven', 'SO(5)', 'PSO(1)', '20270104', '9/2026')
   ], [], '20261217', {});
-  const byPost = {};
-  Object.keys(state).forEach((k) => { byPost[k] = state[k]; });
-  const so1 = Object.values(state).find((v) => /BBB/.test(v.holder));
-  assert.ok(so1 && so1.status === 'Occupied',
-    'departed latest lander still holder: ' + JSON.stringify(state));
+  // BBB landed SO(1) then departed, no successor: SO(1) vacant,
+  // no fallback to AAA. AAA holds SO(2) until CCC lands there.
+  assert.ok(!Object.values(state).some((v) => /BBB/.test(v.holder)),
+    'departed latest lander vacates: ' + JSON.stringify(state));
+  assert.ok(!Object.values(state).some((v) => /AAA/.test(v.holder)),
+    'no fallback to earlier lander / superseded at SO(2)');
   assert.ok(Object.values(state).some((v) => /CCC/.test(v.holder)),
     'successor latest landing SO(2)');
   assert.ok(Object.values(state).some((v) => v.status === 'Vacant' && !v.holder),
@@ -2467,5 +2474,9 @@ test('latest landing 3.19: computeOccupancy ignores leaving/departure', () => {
     'future landing not holder yet');
   assert.ok(Object.values(state).some((v) => /DDD/.test(v.futureIncoming || '')),
     'future landing is incoming');
-  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.19-latest-landing');
+  assert.ok(Object.values(state).some((v) => /FFF/.test(v.holder)),
+    'same-day successor occupied');
+  assert.ok(Object.values(state).some((v) => /GGG/.test(v.holder)),
+    'future leaving does not vacate as-of holder');
+  assert.strictEqual(get(sandbox, { ping: '1' }).version, '3.20-latest-landing-leaving');
 });
