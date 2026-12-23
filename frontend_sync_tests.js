@@ -481,8 +481,8 @@ test('app.js/index 2c wiring (source assertions)', () => {
   assert.ok(app.includes("searchParams.set('mode', 'image')"), 'lazy image GET');
   assert.ok(app.includes('sys_pending_photo_op'), 'photo batchId persisted');
   assert.ok(index.includes('id="migratePhotosBtn"') && index.includes('遷移相片到 Drive'));
-  assert.ok(bootstrap.includes("'4j-20261223'"), 'cache-bust departure');
-  assert.ok(index.includes('login-bootstrap.js?v=4j-20261223'));
+  assert.ok(bootstrap.includes("'4k-20261223'"), 'cache-bust departure');
+  assert.ok(index.includes('login-bootstrap.js?v=4k-20261223'));
 });
 
 test('applyChangeOps: kind=image op does not corrupt entity Version', () => {
@@ -1466,7 +1466,7 @@ test('3l diagnostics + force download cloud wiring', () => {
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const idx = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   const boot = fs.readFileSync(path.join(__dirname, 'login-bootstrap.js'), 'utf8');
-  assert.ok(boot.includes("'4j-20261223'") && idx.includes('login-bootstrap.js?v=4j-20261223'));
+  assert.ok(boot.includes("'4k-20261223'") && idx.includes('login-bootstrap.js?v=4k-20261223'));
   assert.ok(boot.includes('window.__postgldAssetVersion = ASSET_VERSION'));
   assert.ok(idx.includes('id="syncDiagStatus"') && idx.includes('forceDownloadCloud()'));
   assert.ok(app.includes('async function forceDownloadCloud()'));
@@ -2739,52 +2739,94 @@ test('4f: dirty photo upload remaps plain-head body; delete still ops', () => {
   assert.strictEqual(del.ops[0].patch.imageData, '');
 });
 
-test('4j: history copy text — name, path, date only, no PN', () => {
+test('4k: history copy colleague format — exact, tabs preserved', () => {
   const rows = [
-    { name: 'WONG Kan-wai, Anny', from_post: 'SSO(SD)', from_dept: 'GLD',
-      to_post: 'SSO', to_dept: 'ITIB(OGCIO)', date: '04.01.2023',
-      posting_notice: '11/2022' },
-    { name: 'WONG Kan-wai, Anny', from_post: 'CSO(CM)', from_dept: 'LCSD',
-      to_post: 'SSO(SD)', to_dept: 'GLD', date: '23.11.2022',
-      posting_notice: '10/2022' }
+    { name: 'CHAN Hoi-ching', from_post: 'ASO(CM)', from_dept: 'LCSD',
+      to_post: 'ASO', to_dept: 'PlanD', date: '02.09.2025',
+      posting_notice: '9/2025' },
+    { name: 'CHAN Hoi-ching', from_post: 'ASO(SI)', from_dept: 'GLD',
+      to_post: 'ASO(CM)', to_dept: 'LCSD', date: '13.07.2022',
+      posting_notice: '7/2022' },
+    { name: 'CHAN Hoi-ching', from_post: 'New appointee', from_dept: '',
+      to_post: 'ASO(SI)', to_dept: 'GLD', date: '28.09.2020',
+      posting_notice: '5/2020' }
   ];
-  const text = sync.formatHistoryCopyText(rows,
-    { nameOf: r => 'Ms ' + r.name });
-  assert.strictEqual(text,
-    'Ms WONG Kan-wai, Anny — SSO(SD) (GLD) → SSO (ITIB(OGCIO)) — 04.01.2023\n' +
-    'Ms WONG Kan-wai, Anny — CSO(CM) (LCSD) → SSO(SD) (GLD) — 23.11.2022');
-  assert.ok(!text.includes('11/2022') && !text.includes('10/2022'),
-    'no PN in copy text');
-  // Default nameOf: raw name as stored.
-  assert.ok(sync.formatHistoryCopyLine(rows[0])
-    .startsWith('WONG Kan-wai, Anny — '));
+  const text = sync.formatHistoryCopyText(rows, {
+    focusType: 'name', focusLabel: 'Miss CHAN Hoi-ching',
+    nameOf: r => 'Miss ' + r.name });
+  assert.strictEqual(text, [
+    'Colleague:',
+    'Miss CHAN Hoi-ching',
+    '--------------------------------------------------',
+    '02.09.2025\tASO(CM) (LCSD)\t→\tASO (PlanD)',
+    '13.07.2022\tASO(SI) (GLD)\t→\tASO(CM) (LCSD)',
+    '28.09.2020\tNew appointee\t→\tASO(SI) (GLD)'
+  ].join('\n'));
+  assert.ok(!text.includes('9/2025'), 'no PN in copy text');
 });
 
-test('4j: history copy — departure label, blanks graceful', () => {
-  assert.strictEqual(sync.formatHistoryCopyLine({
+test('4k: history copy post format — exact, blank from keeps dash', () => {
+  const rows = [
+    { name: 'CHAN Yee-man', from_post: 'ASO(P&IB)', from_dept: 'GLD',
+      to_post: 'ASO(CM)', to_dept: 'LCSD', date: '02.09.2025' },
+    { name: 'CHAN Hoi-ching', from_post: 'ASO(SI)', from_dept: 'GLD',
+      to_post: 'ASO(CM)', to_dept: 'LCSD', date: '13.07.2022' },
+    { name: 'PUK Yui-san', from_post: 'ASO(Q)', from_dept: 'FSD',
+      to_post: 'ASO(CM)', to_dept: 'LCSD', date: '23.05.2019' },
+    { name: 'LAW Chi-yin', from_post: '', from_dept: '',
+      to_post: 'ASO(CM)', to_dept: 'LCSD', date: '17.12.2012' },
+    { name: 'YEUNG Garrick', from_post: '', from_dept: '',
+      to_post: 'ASO(CM)', to_dept: 'LCSD', date: '18.10.2012' }
+  ];
+  const titles = { 'CHAN Yee-man': 'Miss', 'CHAN Hoi-ching': 'Miss',
+    'PUK Yui-san': 'Mr', 'LAW Chi-yin': 'Ms', 'YEUNG Garrick': 'Mr' };
+  const text = sync.formatHistoryCopyText(rows, {
+    focusType: 'role', focusLabel: 'ASO(CM) (LCSD)',
+    nameOf: r => titles[r.name] + ' ' + r.name });
+  assert.strictEqual(text, [
+    'Post:',
+    'ASO(CM) (LCSD)',
+    '--------------------------------------------------',
+    '02.09.2025\tMiss CHAN Yee-man — ASO(P&IB) (GLD)',
+    '13.07.2022\tMiss CHAN Hoi-ching — ASO(SI) (GLD)',
+    '23.05.2019\tMr PUK Yui-san — ASO(Q) (FSD)',
+    '17.12.2012\tMs LAW Chi-yin —',
+    '18.10.2012\tMr YEUNG Garrick —'
+  ].join('\n'));
+});
+
+test('4k: history copy — departure destination, PN fallback, empty', () => {
+  // Colleague focus: departure reason is the destination cell.
+  assert.strictEqual(sync.formatHistoryCopyText([{
     name: 'Mr CHAN Tai-man', from_post: 'SO(Admin)', from_dept: 'GLD',
     to_post: '', to_dept: '', movementType: 'Departure',
-    departureReason: 'Retirement', date: '01.04.2026' }),
-    'Mr CHAN Tai-man — SO(Admin) (GLD) → 退休 Retirement — 01.04.2026');
+    departureReason: 'Retirement', date: '01.04.2026' }],
+    { focusType: 'name', focusLabel: 'Mr CHAN Tai-man' }), [
+    'Colleague:', 'Mr CHAN Tai-man',
+    '--------------------------------------------------',
+    '01.04.2026\tSO(Admin) (GLD)\t→\t退休 Retirement'
+  ].join('\n'));
   // Legacy fake-post departure row.
   assert.strictEqual(sync.formatHistoryCopyLine({
     name: 'Ms LAM Bik-kei, Peggie', from_post: 'ASO(2)', from_dept: 'RTHK',
-    to_post: 'Resignation', to_dept: '', date: '02.05.2023' }),
-    'Ms LAM Bik-kei, Peggie — ASO(2) (RTHK) → 辭職 Resignation — 02.05.2023');
-  // Blank from / blank dept / blank date: no dangling separators.
-  assert.strictEqual(sync.formatHistoryCopyLine({
+    to_post: 'Resignation', to_dept: '', date: '02.05.2023' },
+    { focusType: 'name' }),
+    '02.05.2023\tASO(2) (RTHK)\t→\t辭職 Resignation');
+  // PN focus: header plus previous generic lines.
+  assert.strictEqual(sync.formatHistoryCopyText([{
     name: 'Miss HO Yan', from_post: '', from_dept: '',
-    to_post: 'ASO(E1)', to_dept: '', date: '01.12.2025' }),
-    'Miss HO Yan — ASO(E1) — 01.12.2025');
-  assert.strictEqual(sync.formatHistoryCopyLine({
-    name: 'Miss HO Yan', from_post: 'ASO(E1)', from_dept: 'GLD',
-    to_post: '', to_dept: '', date: '' }),
-    'Miss HO Yan — ASO(E1) (GLD)');
+    to_post: 'ASO(E1)', to_dept: 'GLD', date: '01.12.2025',
+    posting_notice: '9/2025' }],
+    { focusType: 'pn', focusLabel: '9/2025' }), [
+    'Posting Notice:', '9/2025',
+    '--------------------------------------------------',
+    'Miss HO Yan — ASO(E1) (GLD) — 01.12.2025'
+  ].join('\n'));
   assert.strictEqual(sync.formatHistoryCopyText([]), '');
   assert.strictEqual(sync.formatHistoryCopyText(null), '');
 });
 
-test('4j: history copy button wiring', () => {
+test('4k: history copy button wiring', () => {
   const fs = require('fs');
   const index = fs.readFileSync(__dirname + '/index.html', 'utf8');
   const app = fs.readFileSync(__dirname + '/app.js', 'utf8');
@@ -2798,4 +2840,8 @@ test('4j: history copy button wiring', () => {
   assert.ok(app.includes('navigator.clipboard.writeText'));
   assert.ok(app.includes("document.execCommand('copy')"));
   assert.ok(app.includes('已複製 '));
+  assert.ok(app.includes('focusType: historyTarget.type'),
+    'copy format follows the current focus');
+  assert.ok(app.includes('_postDisplayLabel('),
+    'post header uses the current display title');
 });
