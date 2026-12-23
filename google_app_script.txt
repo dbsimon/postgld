@@ -1392,9 +1392,17 @@ function readSheetData(name) {
 
 function computeOccupancy(mov, posts, today, retitleLinks) {
   if (retitleLinks === undefined) retitleLinks = readPostRetitleLinks_();
-  // 現任 rule (2026-12-17): holder = latest LANDING into the post
-  // with effective date <= today, always; leaving/departure/out
-  // records never vacate. Vacant only when no landing exists yet.
+  // 現任 rule (refined 2026-12-23): holder = latest LANDING into
+  // the post with effective date <= today, unless that holder then
+  // has a later (still <= today) active movement leaving that
+  // post — then vacant, no fallback to an earlier lander. Future
+  // movements never affect today's view. Leaving mirrors
+  // validation tenure-end, kind-aware: departure/transfer-out
+  // leave; no-pay leave only to a different post; cease-acting to
+  // a different post leaves, same post only ends an acting
+  // holding; movement to the same canonical post is a landing;
+  // anything else from the post (general/acting/attachment
+  // elsewhere, unlinked retitle, blank destination) leaves.
   // Tie-break: effective date, then PN (year, then number), then
   // source order (later record wins), mirroring the frontend.
   function pnSortable_(pn) {
@@ -1452,6 +1460,29 @@ function computeOccupancy(mov, posts, today, retitleLinks) {
       }
       continue;
     }
+    // Leaving: only the current latest lander's own later movement
+    // from this canonical post vacates it (no fallback).
+    if (fromKey !== '||' && state[fromKey] &&
+        state[fromKey].status !== 'Vacant' &&
+        state[fromKey]._holderKey &&
+        state[fromKey]._holderKey === personIdentityKey_(m.name)) {
+      var leaves = false;
+      if (depOcc.movementType === 'Departure') leaves = true;
+      else if (rt === 'transfer-out') leaves = true;
+      else if (rt === 'no-pay-leave') {
+        leaves = toKey !== '||' && toKey !== fromKey;
+      } else if (rt === 'cease-acting') {
+        leaves = toKey !== fromKey ||
+          state[fromKey]._landingKind === 'Acting';
+      } else if (toKey === '||' || toKey !== fromKey) leaves = true;
+      if (leaves) {
+        var vacated = vacantEntry_();
+        vacated.since = m.effDate || '';
+        vacated.pn = m.pn || '';
+        vacated.futureIncoming = state[fromKey].futureIncoming || '';
+        state[fromKey] = vacated;
+      }
+    }
     // Known post from a from-mention: vacant unless landed into.
     if (fromKey !== '||' && !state[fromKey]) {
       state[fromKey] = vacantEntry_();
@@ -1465,9 +1496,15 @@ function computeOccupancy(mov, posts, today, retitleLinks) {
       pn: m.pn || '',
       holderType: kind === 'Attachment' ? 'Substantive' : kind,
       onAttachment: kind === 'Attachment' ? 'Yes' : '',
-      futureIncoming: prev.futureIncoming || ''
+      futureIncoming: prev.futureIncoming || '',
+      _holderKey: personIdentityKey_(m.name),
+      _landingKind: kind
     };
   }
+  Object.keys(state).forEach(function(k) {
+    delete state[k]._holderKey;
+    delete state[k]._landingKind;
+  });
   return state;
 }
 
@@ -4645,7 +4682,7 @@ function doGet(e) {
         success: true,
         ping: 'ok',
         time: new Date().toISOString(),
-        version: '3.19-latest-landing',
+        version: '3.20-latest-landing-leaving',
         schemaVersion: SERVER_SCHEMA_VERSION,
         scriptType: typeof SpreadsheetApp.getActiveSpreadsheet() === 'object' ? 'bound' : 'standalone'
       };
