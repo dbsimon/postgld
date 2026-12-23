@@ -3473,8 +3473,8 @@ function _renderOpConflicts() {
             '<table class="op-conflict-table"><thead><tr><th>欄位</th><th>原本</th><th>本機</th><th>雲端</th></tr></thead><tbody>' +
             rows + '</tbody></table>' +
             '<div class="sync-conflict-actions">' +
-            '<button type="button" class="conflict-cloud-btn" onclick="resolveOpConflict(' + i + ',\'cloud\')">採用雲端</button>' +
-            '<button type="button" class="conflict-local-btn" onclick="resolveOpConflict(' + i + ',\'local\')">保留本機</button>' +
+            '<button type="button" class="conflict-cloud-btn" onclick="resolveOpConflict(' + i + ',\'cloud\',this)">採用雲端</button>' +
+            '<button type="button" class="conflict-local-btn" onclick="resolveOpConflict(' + i + ',\'local\',this)">保留本機</button>' +
             '</div></div>';
     }).join('');
 }
@@ -3564,7 +3564,7 @@ function _cloudSnapshotForConflict(entry) {
     return PostgldSync.normaliseSnapshot(snap);
 }
 
-async function resolveOpConflict(index, choice) {
+async function resolveOpConflict(index, choice, btn) {
     var entry = _pendingOpConflicts[index];
     if (!entry) return;
     var op = entry.op;
@@ -3591,52 +3591,112 @@ async function resolveOpConflict(index, choice) {
         return;
     }
     // Keep local: rebase the op onto the server version and resend alone.
+    // A person op GAS does not know (derived PersonStore ID, no Name in
+    // patch) conflicts 'person-name-required' with serverEntity null:
+    // resending it unchanged can never succeed — repeated clicks looked
+    // like no reaction (YIP Lai-shan, 2026-12-23). Add Name so GAS
+    // identity-merges into the real row; if that surfaces the server
+    // row (identity-exists, differing photo), rebase onto it and retry
+    // once automatically. Every outcome is visible: buttons disable
+    // while sending, failures toast with the conflict reason.
     var url = document.getElementById('gdriveLink') ? document.getElementById('gdriveLink').value.trim() : '';
     if (!url) { showToast('請先設定 Apps Script 連結。', 'warning'); return; }
-    var rebased = JSON.parse(JSON.stringify(op));
-    rebased.baseVersion = entry.conflict.serverVersion;
-    if (op.entityType === 'person' && entry.conflict.serverEntity) {
-        if (entry.conflict.serverEntity['Person ID']) {
-            rebased.entityId = String(entry.conflict.serverEntity['Person ID']);
-        }
-        if (entry.conflict.serverEntity.ImageVersion !== undefined) {
-            rebased.baseImageVersion =
-                parseInt(entry.conflict.serverEntity.ImageVersion, 10) || 0;
-        }
-    }
-    rebased.opId = _newOperationId();
-    delete rebased.label; delete rebased.localValues;
-    if (rebased.baseValues) delete rebased.baseValues.imageData;
+    var itemEl = btn && btn.closest ? btn.closest('.op-conflict-item') : null;
+    var itemBtns = itemEl ? itemEl.querySelectorAll('button') : [];
+    itemBtns.forEach(function(b) { b.disabled = true; });
+    if (btn) btn.textContent = '處理中…';
+    setGdriveStatus('⟳ 保留本機版本處理中：' + (op.label || op.entityId) + '…', 'text-amber-600');
     var actor = _actorIdentity();
+    var conflict = entry.conflict;
     try {
-        var result = await _postAppsScriptJson(url, {
-            pwd: localStorage.getItem('sys_api_pwd') || '',
-            schemaVersion: 3, action: 'applyOps', batchId: _newOperationId(),
-            actorId: actor.actorId, actorName: actor.actorName,
-            baseRevision: _tabBaseRevision, ops: [rebased], auditEvents: []
-        }, '儲存');
-        if (!result.success || (result.conflicts && result.conflicts.length)) {
-            showToast('保留本機失敗：雲端版本又再改變，請重新同步後再選。', 'error', 7000);
+        for (var attempt = 0; attempt < 2; attempt++) {
+            var rebased = JSON.parse(JSON.stringify(op));
+            rebased.baseVersion = conflict.serverVersion || 0;
+            if (op.entityType === 'person') {
+                if (conflict.serverEntity &&
+                    conflict.serverEntity['Person ID']) {
+                    rebased.entityId =
+                        String(conflict.serverEntity['Person ID']);
+                    if (conflict.serverEntity.ImageVersion !== undefined) {
+                        rebased.baseImageVersion =
+                            parseInt(conflict.serverEntity.ImageVersion, 10) || 0;
+                    }
+                } else if (!rebased.patch || !rebased.patch.Name) {
+                    // Unknown entity: name it for identity merge.
+                    rebased.patch = rebased.patch || {};
+                    rebased.patch.Name = _bareName(op.label || '');
+                    var title = _personTitle(op.label || '');
+                    if (title && rebased.patch.Title === undefined) {
+                        rebased.patch.Title = title;
+                    }
+                    rebased.baseVersion = 0;
+                    rebased.baseImageVersion = 0;
+                }
+            }
+            rebased.opId = _newOperationId();
+            delete rebased.label; delete rebased.localValues;
+            if (rebased.baseValues) delete rebased.baseValues.imageData;
+            var result = await _postAppsScriptJson(url, {
+                pwd: localStorage.getItem('sys_api_pwd') || '',
+                schemaVersion: 3, action: 'applyOps', batchId: _newOperationId(),
+                actorId: actor.actorId, actorName: actor.actorName,
+                baseRevision: _tabBaseRevision, ops: [rebased], auditEvents: []
+            }, '儲存');
+            if (result.success && !(result.conflicts && result.conflicts.length)) {
+                var newBase = PostgldSync.snapshotWithEntityFrom(
+                    _baseSnapshot || {}, _localSyncSnapshot(), op);
+                if (op.entityType === 'person' && op.patch &&
+                    op.patch.imageData !== undefined) {
+                    _clearPhotoDirty(op.label);
+                    var keptHash = op.patch.imageData
+                        ? PostgldSync.imageMarker(op.patch.imageData) : '';
+                    var appliedEntry = (result.applied || [])[0] || {};
+                    if (keptHash) _recordPhotoHash(op.label, keptHash, op.patch.imageData);
+                    _updatePersonMeta(op.label, {
+                        personId: appliedEntry.entityId || undefined,
+                        imageHash: appliedEntry.imageHash !== undefined
+                            ? appliedEntry.imageHash : keptHash,
+                        imageVersion: appliedEntry.imageVersion,
+                        imageFileId: appliedEntry.imageFileId !== undefined
+                            ? appliedEntry.imageFileId
+                            : (keptHash ? undefined : '')
+                    });
+                }
+                var appliedOp = (result.applied || [])[0];
+                if (appliedOp) _setEntityVersionInSnapshot(
+                    newBase, op, appliedOp.newVersion, appliedOp);
+                _pendingOpConflicts.splice(index, 1);
+                _rememberSyncBaseline(result.revision, newBase, newBase,
+                    result.snapshotHash);
+                _broadcastSaved(_tabBaseRevision);
+                _renderOpConflicts();
+                if (!_pendingOpConflicts.length) setSyncStatus('synced', records.length);
+                setGdriveStatus('✓ 已保留本機版本：' + (op.label || op.entityId),
+                    'text-emerald-600');
+                showToast('已保留本機版本：' + (op.label || op.entityId), 'success', 5000);
+                return;
+            }
+            var nextConflict = result.conflicts && result.conflicts[0];
+            if (attempt === 0 && nextConflict && nextConflict.serverEntity) {
+                // Identity merge found the real row: rebase onto it.
+                conflict = nextConflict;
+                entry.conflict = nextConflict;
+                continue;
+            }
+            var reason = nextConflict
+                ? (nextConflict.reason || nextConflict.code || '')
+                : (result.message || result.error || '');
+            entry.conflict = nextConflict || entry.conflict;
+            _renderOpConflicts();
+            setGdriveStatus('⚠ 保留本機失敗（' + reason + '）：' +
+                (op.label || op.entityId) + '，請重新同步後再選。', 'text-red-500');
+            showToast('保留本機失敗（' + reason + '）：雲端版本又再改變，請重新同步後再選。',
+                'error', 7000);
             return;
         }
-        var newBase = PostgldSync.snapshotWithEntityFrom(_baseSnapshot || {}, _localSyncSnapshot(), op);
-        if (op.entityType === 'person' && op.patch && op.patch.imageData !== undefined) {
-            _clearPhotoDirty(op.label);
-            var keptHash = op.patch.imageData
-                ? PostgldSync.imageMarker(op.patch.imageData) : '';
-            if (keptHash) _recordPhotoHash(op.label, keptHash, op.patch.imageData);
-            _updatePersonMeta(op.label, keptHash
-                ? { imageHash: keptHash } : { imageHash: '', imageFileId: '' });
-        }
-        var appliedOp = (result.applied || [])[0];
-        if (appliedOp) _setEntityVersionInSnapshot(newBase, op, appliedOp.newVersion, appliedOp);
-        _pendingOpConflicts.splice(index, 1);
-        _rememberSyncBaseline(result.revision, newBase, newBase, result.snapshotHash);
-        _broadcastSaved(_tabBaseRevision);
-        _renderOpConflicts();
-        if (!_pendingOpConflicts.length) setSyncStatus('synced', records.length);
-        showToast('已保留本機版本：' + (op.label || op.entityId), 'success', 5000);
     } catch (e) {
+        _renderOpConflicts();
+        setGdriveStatus('⚠ 保留本機失敗：' + e.message, 'text-red-500');
         showToast('保留本機失敗：' + e.message, 'error', 7000);
     }
 }
